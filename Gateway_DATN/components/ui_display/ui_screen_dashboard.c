@@ -1,6 +1,7 @@
 #include "ui_screen_dashboard.h"
 #include "ui_theme.h"
 #include "ui_display.h"
+#include "ui_voice_overlay.h"
 #include "mesh_controller.h"
 #include "thread_commissioner.h"
 #include "thread_gateway.h"
@@ -62,6 +63,7 @@ static lv_timer_t *s_toast_timer = NULL;
 static lv_obj_t *s_lbl_sys_ip = NULL;
 static lv_obj_t *s_lbl_sys_cloud = NULL;
 static lv_obj_t *s_lbl_sys_mesh = NULL;
+static lv_obj_t *s_sw_tool_vfb = NULL;
 
 // Commissioning Modal Widgets (Phê duyệt thiết bị vào mạng)
 static lv_obj_t *s_modal_backdrop = NULL;
@@ -88,6 +90,9 @@ static char s_discovered_id_str[32] = {0};
 static lv_obj_t *s_modal_del_backdrop = NULL;
 static lv_obj_t *s_lbl_del_msg = NULL;
 static char s_del_target_id[32] = {0};
+
+// Modal xác nhận đổi Wi-Fi
+static lv_obj_t *s_modal_wifi_backdrop = NULL;
 
 // Trạng thái cục bộ phản hồi cảm ứng tức thì
 static bool s_relay_registered_local = false;
@@ -339,9 +344,6 @@ static void open_commissioning_modal(void) {
 static void btn_modal_cancel_event_cb(lv_event_t *e) {
     (void)e;
     close_commissioning_modal();
-    gateway_device_state_t cur_st;
-    gateway_state_get(&cur_st);
-    ui_screen_dashboard_update_state(&cur_st);
 }
 
 void ui_screen_dashboard_on_pairing_result(bool success, const char *dev_type_str) {
@@ -363,13 +365,7 @@ void ui_screen_dashboard_on_pairing_result(bool success, const char *dev_type_st
     if (success) {
         if (dev_type_str != NULL) {
             gateway_state_set_device_registered(dev_type_str, true);
-            if (strcmp(dev_type_str, "relay") == 0) {
-                gateway_state_set_node_presence(true, gateway_state_is_dimmer_online(), gateway_state_is_sensor_online());
-            } else if (strcmp(dev_type_str, "dimmer") == 0) {
-                gateway_state_set_node_presence(gateway_state_is_relay_online(), true, gateway_state_is_sensor_online());
-            } else if (strcmp(dev_type_str, "sensor") == 0) {
-                gateway_state_set_node_presence(gateway_state_is_relay_online(), gateway_state_is_dimmer_online(), true);
-            }
+            gateway_state_set_single_node_online(dev_type_str, true);
         }
 
         // Đồng bộ trạng thái và hiển thị ngay thẻ thiết bị ngầm dưới modal
@@ -433,7 +429,7 @@ void ui_screen_dashboard_on_pairing_result(bool success, const char *dev_type_st
 
 static void btn_approve_event_cb(lv_event_t *e) {
     (void)e;
-    if (strlen(s_discovered_id_str) == 0) return;
+    if (s_waiting_pairing || strlen(s_discovered_id_str) == 0) return;
 
     ESP_LOGI(TAG, "UI: Người dùng chấp nhận thiết bị: '%s'", s_discovered_id_str);
     thread_commissioner_approve_device(s_discovered_id_str);
@@ -469,7 +465,7 @@ void ui_screen_dashboard_on_device_discovered(commissioner_dev_type_t type, cons
         return;
     }
 
-    strncpy(s_discovered_id_str, id_str ? id_str : "", sizeof(s_discovered_id_str) - 1);
+    snprintf(s_discovered_id_str, sizeof(s_discovered_id_str), "%s", id_str ? id_str : "");
 
     // Ẩn spinner và các hướng dẫn quét
     if (s_badge_result) lv_obj_add_flag(s_badge_result, LV_OBJ_FLAG_HIDDEN);
@@ -533,17 +529,20 @@ static void toast_auto_close_cb(lv_timer_t *tmr) {
 
 static void show_sensor_warning_toast(void) {
     if (!s_toast_env) return;
+    bool already_visible = !lv_obj_has_flag(s_toast_env, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(s_toast_env, LV_OBJ_FLAG_HIDDEN);
     if (s_toast_timer) {
         lv_timer_del(s_toast_timer);
     }
     s_toast_timer = lv_timer_create(toast_auto_close_cb, 2000, NULL);
-    ESP_LOGI(TAG, "UI: Hiển thị cảnh báo chưa kết nối cảm biến DHT11");
+    if (!already_visible) {
+        ESP_LOGI(TAG, "UI: Hiển thị cảnh báo chưa kết nối cảm biến DHT11");
+    }
 }
 
 static void show_delete_confirm_modal(const char *target_id, const char *dev_name) {
     if (!target_id) return;
-    strncpy(s_del_target_id, target_id, sizeof(s_del_target_id) - 1);
+    snprintf(s_del_target_id, sizeof(s_del_target_id), "%s", target_id);
     if (!s_modal_del_backdrop || !s_lbl_del_msg) return;
     char msg[128];
     snprintf(msg, sizeof(msg), "Bạn có chắc muốn xóa\n%s khỏi mạng Thread?", dev_name);
@@ -583,6 +582,16 @@ static void tabview_event_cb(lv_event_t *e) {
 // =============================================================================
 
 static void btn_add_dev_event_cb(lv_event_t *e) {
+    (void)e;
+    static int64_t s_last_add_us = 0;
+    int64_t now_us = esp_timer_get_time();
+    if ((now_us - s_last_add_us) < 400000LL) {
+        return;
+    }
+    if (s_modal_backdrop && !lv_obj_has_flag(s_modal_backdrop, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    s_last_add_us = now_us;
     open_commissioning_modal();
 }
 
@@ -593,13 +602,13 @@ static void btn_del_confirm_cb(lv_event_t *e) {
         thread_gateway_remove_device(s_del_target_id);
         if (strstr(s_del_target_id, "relay") != NULL) {
             gateway_state_set_device_registered("relay", false);
-            gateway_state_set_node_presence(false, gateway_state_is_dimmer_online(), gateway_state_is_sensor_online());
+            gateway_state_set_single_node_online("relay", false);
         } else if (strstr(s_del_target_id, "dimmer") != NULL) {
             gateway_state_set_device_registered("dimmer", false);
-            gateway_state_set_node_presence(gateway_state_is_relay_online(), false, gateway_state_is_sensor_online());
+            gateway_state_set_single_node_online("dimmer", false);
         } else if (strstr(s_del_target_id, "sensor") != NULL) {
             gateway_state_set_device_registered("sensor", false);
-            gateway_state_set_node_presence(gateway_state_is_relay_online(), gateway_state_is_dimmer_online(), false);
+            gateway_state_set_single_node_online("sensor", false);
         }
         // Cập nhật lại giao diện ngay lập tức
         gateway_device_state_t cur_st;
@@ -735,9 +744,57 @@ static void dimmer_slider_event_cb(lv_event_t *e) {
     }
 }
 
-static void btn_softap_event_cb(lv_event_t *e) {
-    ESP_LOGW(TAG, "Touch UI: Người dùng kích hoạt Cài đặt Wi-Fi / SoftAP");
+static void btn_wifi_confirm_cb(lv_event_t *e) {
+    (void)e;
+    if (s_modal_wifi_backdrop) {
+        lv_obj_add_flag(s_modal_wifi_backdrop, LV_OBJ_FLAG_HIDDEN);
+    }
+    ESP_LOGW(TAG, "Touch UI: Người dùng xác nhận Đổi Wi-Fi -> Mở SoftAP QR");
     sys_core_reset_wifi();
+}
+
+static void btn_wifi_cancel_cb(lv_event_t *e) {
+    (void)e;
+    if (s_modal_wifi_backdrop) {
+        lv_obj_add_flag(s_modal_wifi_backdrop, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void btn_softap_event_cb(lv_event_t *e) {
+    (void)e;
+    static int64_t s_last_softap_us = 0;
+    int64_t now_us = esp_timer_get_time();
+    if ((now_us - s_last_softap_us) < 400000LL) {
+        return;
+    }
+    s_last_softap_us = now_us;
+    if (s_modal_wifi_backdrop) {
+        lv_obj_clear_flag(s_modal_wifi_backdrop, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void sw_tool_vfb_event_cb(lv_event_t *e) {
+    if (s_suppress_events) return;
+    lv_obj_t *sw = lv_event_get_target(e);
+    bool checked = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    ESP_LOGI(TAG, "Touch UI: Phản hồi lệnh -> %s", checked ? "BẬT (No-Mute)" : "TẮT (Im lặng)");
+    gateway_state_set_tool_voice_feedback(checked);
+}
+
+static void btn_ai_wake_event_cb(lv_event_t *e) {
+    (void)e;
+    static int64_t s_last_ai_btn_us = 0;
+    int64_t now_us = esp_timer_get_time();
+    if ((now_us - s_last_ai_btn_us) < 500000LL) {
+        return; // Chống dội phím 500ms
+    }
+    if (ui_voice_overlay_is_visible()) {
+        return;
+    }
+    s_last_ai_btn_us = now_us;
+    ESP_LOGI(TAG, "Touch UI: Người dùng chạm nút 'AI' -> Kích hoạt trợ lý giọng nói thủ công!");
+    ui_display_swallow_touch_until_release();
+    ui_display_trigger_wake();
 }
 
 void ui_screen_dashboard_select_tab(uint16_t tab_idx) {
@@ -746,6 +803,34 @@ void ui_screen_dashboard_select_tab(uint16_t tab_idx) {
         if (tab_idx == 1 && !s_sensor_valid_local) {
             show_sensor_warning_toast();
         }
+    }
+}
+
+static void tab_btns_pressed_event_cb(lv_event_t *e) {
+    lv_obj_t *btns = lv_event_get_target(e);
+    static int64_t s_last_tab_press_us = 0;
+    int64_t now_us = esp_timer_get_time();
+    if ((now_us - s_last_tab_press_us) < 180000LL) {
+        return;
+    }
+    uint16_t btn_id = lv_btnmatrix_get_selected_btn(btns);
+    if (btn_id == LV_BTNMATRIX_BTN_NONE || btn_id >= 3) {
+        lv_indev_t *indev = lv_indev_get_act();
+        if (indev) {
+            lv_point_t p;
+            lv_indev_get_point(indev, &p);
+            int32_t idx = (p.x * 3) / UI_LCD_H_RES;
+            if (idx < 0) idx = 0;
+            if (idx > 2) idx = 2;
+            btn_id = (uint16_t)idx;
+        } else {
+            return;
+        }
+    }
+    s_last_tab_press_us = now_us;
+    if (s_tabview && lv_tabview_get_tab_act(s_tabview) != btn_id) {
+        ui_screen_dashboard_select_tab(btn_id);
+        ESP_LOGI(TAG, "Touch UI: Chuyển nhanh sang Tab %u", (unsigned)btn_id);
     }
 }
 
@@ -841,9 +926,9 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_label_set_text(icon_hdr_plus, LV_SYMBOL_PLUS);
 
     // =========================================================================
-    // 2. TAB VIEW (Chiều cao 204px: Y=36 đến Y=240)
+    // 2. TAB VIEW (Chiều cao 204px: Y=36 đến Y=240, thanh Tab cao 40px)
     // =========================================================================
-    s_tabview = lv_tabview_create(s_screen_dash, LV_DIR_BOTTOM, 36);
+    s_tabview = lv_tabview_create(s_screen_dash, LV_DIR_BOTTOM, 40);
     lv_obj_set_size(s_tabview, UI_LCD_H_RES, UI_LCD_V_RES - 36);
     lv_obj_align(s_tabview, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_bg_color(s_tabview, UI_COLOR_BG, 0);
@@ -858,14 +943,20 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_border_color(tab_btns, UI_COLOR_CARD_BORDER, 0);
     lv_obj_set_style_border_width(tab_btns, 1, 0);
     lv_obj_set_style_border_side(tab_btns, LV_BORDER_SIDE_TOP, 0);
+    lv_obj_set_style_pad_all(tab_btns, 0, 0);
+    lv_obj_set_style_pad_column(tab_btns, 0, 0);
+    lv_obj_set_style_pad_row(tab_btns, 0, 0);
+    lv_obj_set_style_bg_color(tab_btns, lv_color_hex(0xE5E7EB), LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_ext_click_area(tab_btns, 6);
+    lv_obj_add_event_cb(tab_btns, tab_btns_pressed_event_cb, LV_EVENT_PRESSED, NULL);
 
     s_tab_devices       = lv_tabview_add_tab(s_tabview, "Thiết bị");
     lv_obj_t *tab_env   = lv_tabview_add_tab(s_tabview, "Môi trường");
     lv_obj_t *tab_system = lv_tabview_add_tab(s_tabview, "Hệ thống");
 
-    lv_obj_set_style_pad_all(s_tab_devices, 8, 0);
-    lv_obj_set_style_pad_all(tab_env, 8, 0);
-    lv_obj_set_style_pad_all(tab_system, 8, 0);
+    lv_obj_set_style_pad_all(s_tab_devices, 6, 0);
+    lv_obj_set_style_pad_all(tab_env, 6, 0);
+    lv_obj_set_style_pad_all(tab_system, 6, 0);
 
     // -------------------------------------------------------------------------
     // TAB 1: THIẾT BỊ
@@ -909,7 +1000,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
 
     // ==================== Card 1: Công tắc (Trái) ====================
     s_card_relay = lv_obj_create(s_tab_devices);
-    lv_obj_set_size(s_card_relay, 144, 135);
+    lv_obj_set_size(s_card_relay, 144, 120);
     lv_obj_align(s_card_relay, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_set_style_bg_color(s_card_relay, UI_COLOR_CARD_BG, 0);
     lv_obj_set_style_border_color(s_card_relay, UI_COLOR_CARD_BORDER, 0);
@@ -947,14 +1038,14 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_label_set_text(s_lbl_relay_state, "Tắt");
 
     s_lbl_relay_title = lv_label_create(s_card_relay);
-    lv_obj_align(s_lbl_relay_title, LV_ALIGN_TOP_LEFT, 0, 54);
+    lv_obj_align(s_lbl_relay_title, LV_ALIGN_TOP_LEFT, 0, 50);
     lv_obj_set_style_text_font(s_lbl_relay_title, &ui_font_vn_14, 0);
     lv_obj_set_style_text_color(s_lbl_relay_title, UI_COLOR_TEXT_MAIN, 0);
     lv_label_set_text(s_lbl_relay_title, "Công tắc");
 
     // ==================== Card 2: Đèn chiếu sáng (Phải) ====================
     s_card_dimmer = lv_obj_create(s_tab_devices);
-    lv_obj_set_size(s_card_dimmer, 144, 135);
+    lv_obj_set_size(s_card_dimmer, 144, 120);
     lv_obj_align(s_card_dimmer, LV_ALIGN_TOP_RIGHT, 0, 0);
     lv_obj_set_style_bg_color(s_card_dimmer, UI_COLOR_CARD_BG, 0);
     lv_obj_set_style_border_color(s_card_dimmer, UI_COLOR_CARD_BORDER, 0);
@@ -1006,14 +1097,14 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_label_set_text(s_lbl_dimmer_val, "Tắt");
 
     s_lbl_dimmer_title = lv_label_create(s_card_dimmer);
-    lv_obj_align(s_lbl_dimmer_title, LV_ALIGN_TOP_LEFT, 0, 54);
+    lv_obj_align(s_lbl_dimmer_title, LV_ALIGN_TOP_LEFT, 0, 50);
     lv_obj_set_style_text_font(s_lbl_dimmer_title, &ui_font_vn_14, 0);
     lv_obj_set_style_text_color(s_lbl_dimmer_title, UI_COLOR_TEXT_MAIN, 0);
     lv_label_set_text(s_lbl_dimmer_title, "Đèn");
 
     s_slider_dimmer = lv_slider_create(s_card_dimmer);
     lv_obj_set_size(s_slider_dimmer, 116, 8);
-    lv_obj_align(s_slider_dimmer, LV_ALIGN_BOTTOM_MID, 0, -8);
+    lv_obj_align(s_slider_dimmer, LV_ALIGN_BOTTOM_MID, 0, -6);
     lv_slider_set_range(s_slider_dimmer, 0, 100);
     lv_obj_set_style_pad_hor(s_slider_dimmer, 2, LV_PART_MAIN);
     lv_obj_set_style_bg_color(s_slider_dimmer, lv_color_hex(0xE5E5EA), LV_PART_MAIN);
@@ -1022,6 +1113,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_border_color(s_slider_dimmer, UI_COLOR_LIGHT_WARM, LV_PART_KNOB);
     lv_obj_set_style_border_width(s_slider_dimmer, 1, LV_PART_KNOB);
     lv_obj_set_style_pad_all(s_slider_dimmer, 3, LV_PART_KNOB);
+    lv_obj_set_ext_click_area(s_slider_dimmer, 8);
     lv_obj_add_event_cb(s_slider_dimmer, dimmer_slider_event_cb, LV_EVENT_ALL, NULL);
 
     // ==================== Card 3: Nút '+' đã được chuyển lên thanh Header ====================
@@ -1031,7 +1123,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     // TAB 2: MÔI TRƯỜNG (DHT11)
     // -------------------------------------------------------------------------
     s_card_temp = lv_obj_create(tab_env);
-    lv_obj_set_size(s_card_temp, 144, 150);
+    lv_obj_set_size(s_card_temp, 144, 136);
     lv_obj_align(s_card_temp, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_set_style_bg_color(s_card_temp, UI_COLOR_CARD_BG, 0);
     lv_obj_set_style_border_color(s_card_temp, UI_COLOR_CARD_BORDER, 0);
@@ -1080,7 +1172,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
 
     // Card Phải: Độ ẩm
     s_card_hum = lv_obj_create(tab_env);
-    lv_obj_set_size(s_card_hum, 144, 150);
+    lv_obj_set_size(s_card_hum, 144, 136);
     lv_obj_align(s_card_hum, LV_ALIGN_TOP_RIGHT, 0, 0);
     lv_obj_set_style_bg_color(s_card_hum, UI_COLOR_CARD_BG, 0);
     lv_obj_set_style_border_color(s_card_hum, UI_COLOR_CARD_BORDER, 0);
@@ -1138,7 +1230,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     // TAB 3: HỆ THỐNG
     // -------------------------------------------------------------------------
     lv_obj_t *card_sys = lv_obj_create(tab_system);
-    lv_obj_set_size(card_sys, 300, 120);
+    lv_obj_set_size(card_sys, 300, 144);
     lv_obj_align(card_sys, LV_ALIGN_CENTER, 0, 0);
     lv_obj_set_style_bg_color(card_sys, UI_COLOR_CARD_BG, 0);
     lv_obj_set_style_border_color(card_sys, UI_COLOR_CARD_BORDER, 0);
@@ -1162,9 +1254,23 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_text_font(s_lbl_sys_mesh, &ui_font_vn_14, 0);
     lv_label_set_text(s_lbl_sys_mesh, "Mạng Thread: 0 nút");
 
+    lv_obj_t *lbl_vfb = lv_label_create(card_sys);
+    lv_obj_align(lbl_vfb, LV_ALIGN_TOP_LEFT, 4, 62);
+    lv_obj_set_style_text_font(lbl_vfb, &ui_font_vn_14, 0);
+    lv_label_set_text(lbl_vfb, "Phản hồi lệnh:");
+
+    s_sw_tool_vfb = lv_switch_create(card_sys);
+    lv_obj_set_size(s_sw_tool_vfb, 40, 22);
+    lv_obj_align_to(s_sw_tool_vfb, lbl_vfb, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
+    lv_obj_set_style_bg_color(s_sw_tool_vfb, UI_COLOR_ACCENT_BLUE, LV_PART_INDICATOR | LV_STATE_CHECKED);
+    if (gateway_state_get_tool_voice_feedback()) {
+        lv_obj_add_state(s_sw_tool_vfb, LV_STATE_CHECKED);
+    }
+    lv_obj_add_event_cb(s_sw_tool_vfb, sw_tool_vfb_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
     lv_obj_t *btn_softap = lv_btn_create(card_sys);
-    lv_obj_set_size(btn_softap, 150, 28);
-    lv_obj_align(btn_softap, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+    lv_obj_set_size(btn_softap, 110, 28);
+    lv_obj_align(btn_softap, LV_ALIGN_BOTTOM_LEFT, 4, 0);
     lv_obj_set_style_bg_color(btn_softap, UI_COLOR_ACCENT_BLUE, 0);
     lv_obj_set_style_radius(btn_softap, UI_RADIUS_BUTTON, 0);
     lv_obj_add_event_cb(btn_softap, btn_softap_event_cb, LV_EVENT_CLICKED, NULL);
@@ -1172,7 +1278,49 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_t *lbl_btn = lv_label_create(btn_softap);
     lv_obj_center(lbl_btn);
     lv_obj_set_style_text_font(lbl_btn, &ui_font_vn_14, 0);
-    lv_label_set_text(lbl_btn, "Đổi Wi-Fi / API Key");
+    lv_label_set_text(lbl_btn, "Đổi Wi-Fi");
+
+    // Nút gọi thẳng AI thủ công dạng cung tròn khuyết (Quarter-Circle Corner Dock) sát góc dưới-phải ngay trên thanh Tab
+    lv_obj_t *cont_ai_corner = lv_obj_create(s_screen_dash);
+    lv_obj_set_size(cont_ai_corner, 46, 46);
+    lv_obj_align(cont_ai_corner, LV_ALIGN_BOTTOM_RIGHT, 0, -40);
+    lv_obj_set_style_bg_opa(cont_ai_corner, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(cont_ai_corner, 0, 0);
+    lv_obj_set_style_pad_all(cont_ai_corner, 0, 0);
+    lv_obj_set_style_radius(cont_ai_corner, 0, 0);
+    lv_obj_clear_flag(cont_ai_corner, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(cont_ai_corner, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *btn_ai_wake = lv_btn_create(cont_ai_corner);
+    lv_obj_set_size(btn_ai_wake, 88, 88);
+    lv_obj_align(btn_ai_wake, LV_ALIGN_TOP_LEFT, 2, 2);
+    lv_obj_set_style_radius(btn_ai_wake, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(btn_ai_wake, UI_COLOR_ACCENT_BLUE, 0);
+    lv_obj_set_style_bg_color(btn_ai_wake, lv_color_hex(0x005BB5), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(btn_ai_wake, 2, 0);
+    lv_obj_set_style_border_color(btn_ai_wake, UI_COLOR_SIRI_CYAN, 0);
+    lv_obj_set_style_shadow_width(btn_ai_wake, 6, 0);
+    lv_obj_set_style_shadow_color(btn_ai_wake, UI_COLOR_ACCENT_BLUE, 0);
+    lv_obj_set_style_shadow_opa(btn_ai_wake, LV_OPA_30, 0);
+    lv_obj_set_style_pad_all(btn_ai_wake, 0, 0);
+    lv_obj_clear_flag(btn_ai_wake, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_ext_click_area(btn_ai_wake, 4);
+    lv_obj_add_event_cb(btn_ai_wake, btn_ai_wake_event_cb, LV_EVENT_PRESSED, NULL);
+
+    lv_obj_t *dot_ai = lv_obj_create(btn_ai_wake);
+    lv_obj_set_size(dot_ai, 5, 5);
+    lv_obj_align(dot_ai, LV_ALIGN_TOP_LEFT, 23, 10);
+    lv_obj_set_style_radius(dot_ai, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(dot_ai, UI_COLOR_SIRI_CYAN, 0);
+    lv_obj_set_style_border_width(dot_ai, 0, 0);
+    lv_obj_set_style_pad_all(dot_ai, 0, 0);
+    lv_obj_clear_flag(dot_ai, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *lbl_ai = lv_label_create(btn_ai_wake);
+    lv_obj_align(lbl_ai, LV_ALIGN_TOP_LEFT, 17, 19);
+    lv_obj_set_style_text_font(lbl_ai, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(lbl_ai, lv_color_white(), 0);
+    lv_label_set_text(lbl_ai, "AI");
 
     // =========================================================================
     // 3. COMMISSIONING & APPROVAL MODAL DIALOG (Popup phê duyệt thiết bị)
@@ -1366,6 +1514,67 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_text_color(lbl_del_cancel, UI_COLOR_TEXT_MAIN, 0);
     lv_label_set_text(lbl_del_cancel, "Hủy");
 
+    // =========================================================================
+    // 5. WI-FI PROVISIONING CONFIRMATION MODAL (Hộp thoại xác nhận đổi Wi-Fi)
+    // =========================================================================
+    s_modal_wifi_backdrop = lv_obj_create(s_screen_dash);
+    lv_obj_set_size(s_modal_wifi_backdrop, UI_LCD_H_RES, UI_LCD_V_RES);
+    lv_obj_center(s_modal_wifi_backdrop);
+    lv_obj_set_style_bg_color(s_modal_wifi_backdrop, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_modal_wifi_backdrop, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(s_modal_wifi_backdrop, 0, 0);
+    lv_obj_set_style_pad_all(s_modal_wifi_backdrop, 0, 0);
+    lv_obj_clear_flag(s_modal_wifi_backdrop, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_modal_wifi_backdrop, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *wifi_box = lv_obj_create(s_modal_wifi_backdrop);
+    lv_obj_set_size(wifi_box, 260, 150);
+    lv_obj_center(wifi_box);
+    lv_obj_set_style_bg_color(wifi_box, UI_COLOR_CARD_BG, 0);
+    lv_obj_set_style_border_color(wifi_box, UI_COLOR_CARD_BORDER, 0);
+    lv_obj_set_style_border_width(wifi_box, 1, 0);
+    lv_obj_set_style_radius(wifi_box, UI_RADIUS_CARD, 0);
+    lv_obj_set_style_pad_all(wifi_box, 10, 0);
+    lv_obj_clear_flag(wifi_box, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lbl_wifi_hdr = lv_label_create(wifi_box);
+    lv_obj_align(lbl_wifi_hdr, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_text_font(lbl_wifi_hdr, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(lbl_wifi_hdr, UI_COLOR_ACCENT_BLUE, 0);
+    lv_label_set_text(lbl_wifi_hdr, "Đổi mạng Wi-Fi");
+
+    lv_obj_t *lbl_wifi_msg = lv_label_create(wifi_box);
+    lv_obj_align(lbl_wifi_msg, LV_ALIGN_CENTER, 0, -10);
+    lv_obj_set_style_text_font(lbl_wifi_msg, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(lbl_wifi_msg, UI_COLOR_TEXT_MAIN, 0);
+    lv_obj_set_style_text_align(lbl_wifi_msg, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(lbl_wifi_msg, "Mở mã QR cài đặt Wi-Fi mới?\n(Giữ nguyên thiết bị Thread)");
+
+    lv_obj_t *btn_wifi_ok = lv_btn_create(wifi_box);
+    lv_obj_set_size(btn_wifi_ok, 105, 32);
+    lv_obj_align(btn_wifi_ok, LV_ALIGN_BOTTOM_LEFT, 5, 0);
+    lv_obj_set_style_bg_color(btn_wifi_ok, UI_COLOR_ACCENT_BLUE, 0);
+    lv_obj_set_style_radius(btn_wifi_ok, UI_RADIUS_BUTTON, 0);
+    lv_obj_add_event_cb(btn_wifi_ok, btn_wifi_confirm_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl_wifi_ok = lv_label_create(btn_wifi_ok);
+    lv_obj_center(lbl_wifi_ok);
+    lv_obj_set_style_text_font(lbl_wifi_ok, &ui_font_vn_14, 0);
+    lv_label_set_text(lbl_wifi_ok, "Đồng ý");
+
+    lv_obj_t *btn_wifi_cancel = lv_btn_create(wifi_box);
+    lv_obj_set_size(btn_wifi_cancel, 105, 32);
+    lv_obj_align(btn_wifi_cancel, LV_ALIGN_BOTTOM_RIGHT, -5, 0);
+    lv_obj_set_style_bg_color(btn_wifi_cancel, lv_color_hex(0xE5E5EA), 0);
+    lv_obj_set_style_radius(btn_wifi_cancel, UI_RADIUS_BUTTON, 0);
+    lv_obj_add_event_cb(btn_wifi_cancel, btn_wifi_cancel_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl_wifi_cancel = lv_label_create(btn_wifi_cancel);
+    lv_obj_center(lbl_wifi_cancel);
+    lv_obj_set_style_text_font(lbl_wifi_cancel, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(lbl_wifi_cancel, UI_COLOR_TEXT_MAIN, 0);
+    lv_label_set_text(lbl_wifi_cancel, "Hủy");
+
     return s_screen_dash;
 }
 
@@ -1470,11 +1679,23 @@ void ui_screen_dashboard_update_state(const gateway_device_state_t *state) {
     lv_label_set_text(s_lbl_header_mesh, mesh_buf);
     lv_label_set_text(s_lbl_sys_mesh, mesh_buf);
 
+    if (s_sw_tool_vfb) {
+        if (state->tool_voice_feedback) {
+            lv_obj_add_state(s_sw_tool_vfb, LV_STATE_CHECKED);
+        } else {
+            lv_obj_clear_state(s_sw_tool_vfb, LV_STATE_CHECKED);
+        }
+    }
+
     s_suppress_events = false;
 }
 
 void ui_screen_dashboard_update_time(const struct tm *timeinfo) {
     if (!s_lbl_header_time || !timeinfo) return;
+    if (timeinfo->tm_year < 120) {
+        lv_label_set_text(s_lbl_header_time, "--:--:--");
+        return;
+    }
     char time_str[24];
     snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d",
              timeinfo->tm_hour, timeinfo->tm_min, timeinfo->tm_sec);

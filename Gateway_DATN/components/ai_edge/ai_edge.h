@@ -16,6 +16,7 @@ typedef enum {
 void ai_edge_init(void);
 void ai_edge_stop_recording(void);
 void ai_edge_abort(void);
+void ai_edge_trigger_wake(void);
 void ai_edge_finish_speaking(void);
 bool ai_edge_is_recording(void);
 bool ai_edge_is_busy(void);

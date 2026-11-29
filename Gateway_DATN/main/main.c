@@ -8,10 +8,9 @@
 #include "ai_cloud.h"
 #include "iot_cloud.h"
 #include "mesh_controller.h"
+#include "thread_gateway.h"
 #include "ui_display.h"
-#include "format_wav.h"
 #include "esp_log.h"
-#include "nvs_flash.h"
 #include "gateway_state_manager.h"
 
 static const char *TAG = "main";
@@ -42,30 +41,31 @@ void app_main(void)
     // -------------------------------------------------------------
     ui_display_update_boot_progress(25, "Kết nối Thread RCP (ESP32-H2)...");
     mesh_controller_init();
-    ui_display_update_boot_progress(45, "Thread Mesh sẵn sàng (Leader PanID 0xa05e)");
+    if (thread_gateway_is_rcp_connected()) {
+        ui_display_update_boot_progress(45, "Thread Mesh sẵn sàng");
+    } else {
+        ui_display_update_boot_progress(45, "Chế độ độc lập (Không có RCP)");
+    }
     vTaskDelay(pdMS_TO_TICKS(150));
 
     // -------------------------------------------------------------
-    // GIAI ĐOẠN 3: PHẦN CỨNG ÂM THANH & TRỢ LÝ GIỌNG NÓI EDGE AI (45% -> 70%)
-    // (Sau khi Mesh đã sẵn sàng, kích hoạt Audio HAL và nạp Model nhận diện 'Hey Cherry')
+    // GIAI ĐOẠN 3: PHẦN CỨNG ÂM THANH AUDIO HAL (45% -> 70%)
+    // (Cấp phát sớm I2S DMA trong Internal DRAM trước khi bật Wi-Fi)
     // -------------------------------------------------------------
     ui_display_update_boot_progress(50, "Khởi tạo Audio HAL (I2S DMA & VAD)...");
     audio_hal_init();
-
-    ui_display_update_boot_progress(60, "Nạp mô hình Edge AI 'Hey Cherry'...");
-    ai_edge_init();
-    ui_display_set_abort_callback(ai_edge_abort);
-    ui_display_set_finish_callback(ai_edge_finish_speaking);
-    ui_display_update_boot_progress(70, "Trợ lý giọng nói Edge AI sẵn sàng");
+    ui_display_update_boot_progress(70, "Audio HAL sẵn sàng");
     vTaskDelay(pdMS_TO_TICKS(150));
 
     // -------------------------------------------------------------
     // GIAI ĐOẠN 4: KẾT NỐI WI-FI & MẠNG IP (70% -> 90%)
-    // (Khởi động Wi-Fi STA, mDNS Border Router, đồng bộ giờ SNTP)
+    // (Khởi động Wi-Fi STA hoặc SoftAP QR Provisioning, mDNS, SNTP)
     // -------------------------------------------------------------
     ui_display_update_boot_progress(75, "Đang kết nối mạng Wi-Fi...");
     sys_core_init();
-    if (sys_core_is_wifi_connected()) {
+    if (sys_core_is_provisioning()) {
+        ui_display_update_boot_progress(90, "Mở chế độ cài đặt Wi-Fi (QR)...");
+    } else if (sys_core_is_wifi_connected()) {
         char ip_str[24];
         sys_core_get_ip_str(ip_str, sizeof(ip_str));
         char status_buf[64];
@@ -77,23 +77,25 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(150));
 
     // -------------------------------------------------------------
-    // GIAI ĐOẠN 5: DỊCH VỤ ĐÁM MÂY & TRỢ LÝ THÔNG MINH (90% -> 100%)
+    // GIAI ĐOẠN 5: DỊCH VỤ ĐÁM MÂY & TRỢ LÝ GIỌNG NÓI EDGE AI (90% -> 100%)
     // -------------------------------------------------------------
     ui_display_update_boot_progress(95, "Khởi tạo ThingsBoard & Gemini Live...");
     iot_cloud_init();
     ai_cloud_init();
+    ui_display_set_abort_callback(ai_edge_abort);
+    ui_display_set_finish_callback(ai_edge_finish_speaking);
 
     ui_display_update_boot_progress(100, "Khởi động hoàn tất! Sẵn sàng.");
-    vTaskDelay(pdMS_TO_TICKS(500)); // Dừng 500ms để người dùng thấy thanh 100% hoàn hảo
+    vTaskDelay(pdMS_TO_TICKS(350));
 
     // -------------------------------------------------------------
-    // HOÀN TẤT: CHUYỂN SANG MÀN HÌNH CHỜ (IDLE AMBIENT CLOCK)
+    // HOÀN TẤT: CHUYỂN SANG MÀN HÌNH CHỜ & KÍCH HOẠT EDGE AI
     // -------------------------------------------------------------
     ui_display_finish_splash();
+    ai_edge_init();
 
     ESP_LOGI(TAG, "Initialization complete. Gateway running in Standby Mode.");
     sys_core_print_memory_stats("BOOT_COMPLETE");
-    sys_core_print_memory_stats("AFTER_OPTIMIZATION");
 
     // Xóa task main vì các subsystem đều chạy trên các FreeRTOS worker tasks
     vTaskDelete(NULL);

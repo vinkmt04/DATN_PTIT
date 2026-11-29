@@ -2,6 +2,7 @@
 #include "ui_theme.h"
 #include "ui_display.h"
 #include <stdio.h>
+#include <string.h>
 
 static lv_obj_t *s_screen_idle = NULL;
 static lv_obj_t *s_label_time = NULL;
@@ -264,7 +265,7 @@ lv_obj_t* ui_screen_idle_init(void) {
     s_lbl_idle_temp = lv_label_create(pill_flex);
     lv_obj_set_style_text_color(s_lbl_idle_temp, UI_COLOR_STANDBY_TEXT, 0);
     lv_obj_set_style_text_font(s_lbl_idle_temp, &ui_font_vn_14, 0);
-    lv_label_set_text(s_lbl_idle_temp, "28.5 °C");
+    lv_label_set_text(s_lbl_idle_temp, "--.- °C");
 
     lv_obj_t *lbl_sep = lv_label_create(pill_flex);
     lv_obj_set_style_text_color(lbl_sep, UI_COLOR_STANDBY_MUTED, 0);
@@ -279,7 +280,7 @@ lv_obj_t* ui_screen_idle_init(void) {
     s_lbl_idle_hum = lv_label_create(pill_flex);
     lv_obj_set_style_text_color(s_lbl_idle_hum, UI_COLOR_STANDBY_TEXT, 0);
     lv_obj_set_style_text_font(s_lbl_idle_hum, &ui_font_vn_14, 0);
-    lv_label_set_text(s_lbl_idle_hum, "65 %");
+    lv_label_set_text(s_lbl_idle_hum, "-- %");
 
     return s_screen_idle;
 }
@@ -287,31 +288,44 @@ lv_obj_t* ui_screen_idle_init(void) {
 void ui_screen_idle_update_time(const struct tm *timeinfo) {
     if (!s_label_time || !s_label_date || !timeinfo) return;
 
+    static char s_last_time[16] = "";
+    static char s_last_date[48] = "";
+
     char time_str[16];
     char date_str[48];
 
-    // Format HH:MM
-    snprintf(time_str, sizeof(time_str), "%02d:%02d", timeinfo->tm_hour, timeinfo->tm_min);
-    lv_label_set_text(s_label_time, time_str);
+    if (timeinfo->tm_year < 120) {
+        snprintf(time_str, sizeof(time_str), "--:--");
+        snprintf(date_str, sizeof(date_str), "Chờ đồng bộ giờ...");
+    } else {
+        // Format HH:MM
+        snprintf(time_str, sizeof(time_str), "%02d:%02d", timeinfo->tm_hour, timeinfo->tm_min);
 
-    // Format Ngày/Tháng tiếng Việt
-    const char *wday_names[] = {"Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"};
-    snprintf(date_str, sizeof(date_str), "%s, %02d/%02d/%04d",
-             wday_names[timeinfo->tm_wday % 7],
-             timeinfo->tm_mday, timeinfo->tm_mon + 1, timeinfo->tm_year + 1900);
-    lv_label_set_text(s_label_date, date_str);
+        // Format Ngày/Tháng tiếng Việt
+        const char *wday_names[] = {"Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"};
+        snprintf(date_str, sizeof(date_str), "%s, %02d/%02d/%04d",
+                 wday_names[timeinfo->tm_wday % 7],
+                 timeinfo->tm_mday, timeinfo->tm_mon + 1, timeinfo->tm_year + 1900);
 
-    // Cập nhật biểu tượng thời tiết đồ họa (Mặt trời ban ngày / Mặt trăng ban đêm)
-    if (s_weather_sun_cont && s_weather_moon_cont) {
-        if (timeinfo->tm_hour >= 6 && timeinfo->tm_hour < 18) {
-            // Ban ngày: Hiện "Ông Mặt Trời" toả nắng, Ẩn Mặt trăng
-            lv_obj_clear_flag(s_weather_sun_cont, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(s_weather_moon_cont, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            // Ban đêm: Hiện Mặt trăng khuyết, Ẩn Mặt trời
-            lv_obj_add_flag(s_weather_sun_cont, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(s_weather_moon_cont, LV_OBJ_FLAG_HIDDEN);
+        // Cập nhật biểu tượng thời tiết đồ họa (Mặt trời ban ngày / Mặt trăng ban đêm)
+        if (s_weather_sun_cont && s_weather_moon_cont) {
+            if (timeinfo->tm_hour >= 6 && timeinfo->tm_hour < 18) {
+                lv_obj_clear_flag(s_weather_sun_cont, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(s_weather_moon_cont, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_weather_sun_cont, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_clear_flag(s_weather_moon_cont, LV_OBJ_FLAG_HIDDEN);
+            }
         }
+    }
+
+    if (strcmp(s_last_time, time_str) != 0) {
+        snprintf(s_last_time, sizeof(s_last_time), "%s", time_str);
+        lv_label_set_text(s_label_time, time_str);
+    }
+    if (strcmp(s_last_date, date_str) != 0) {
+        snprintf(s_last_date, sizeof(s_last_date), "%s", date_str);
+        lv_label_set_text(s_label_date, date_str);
     }
 }
 
@@ -340,12 +354,16 @@ void ui_screen_idle_update_status(bool wifi_ok, bool cloud_ok, uint8_t online_no
         }
     }
     if (s_lbl_idle_mesh) {
+        static char s_last_mesh[32] = "";
         char buf[32];
         if (total_nodes == 0) {
             snprintf(buf, sizeof(buf), "Mạng: 0 thiết bị");
         } else {
             snprintf(buf, sizeof(buf), "Mạng: %u/%u kết nối", online_nodes, total_nodes);
         }
-        lv_label_set_text(s_lbl_idle_mesh, buf);
+        if (strcmp(s_last_mesh, buf) != 0) {
+            snprintf(s_last_mesh, sizeof(s_last_mesh), "%s", buf);
+            lv_label_set_text(s_lbl_idle_mesh, buf);
+        }
     }
 }

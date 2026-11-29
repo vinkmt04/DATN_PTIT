@@ -70,6 +70,11 @@ typedef void (*ui_display_finish_cb_t)(void);
 void ui_display_set_finish_callback(ui_display_finish_cb_t cb);
 void ui_display_trigger_finish(void);
 
+// Đăng ký callback khi người dùng chạm nút 'AI' để kích hoạt trợ lý giọng nói thủ công
+typedef void (*ui_display_wake_cb_t)(void);
+void ui_display_set_wake_callback(ui_display_wake_cb_t cb);
+void ui_display_trigger_wake(void);
+
 #include "thread_commissioner.h"
 
 // Lấy trạng thái màn hình hiện tại đang là Idle (true) hay Dashboard (false)
@@ -83,6 +88,9 @@ void ui_display_notify_pair_result(bool success, const char *id_str);
 
 // Đánh thức màn hình từ Idle lên Dashboard (100% đèn nền)
 void ui_display_wake_up(void);
+
+// Nuốt toàn bộ sự kiện chạm cho đến khi người dùng nhấc tay khỏi mặt kính cảm ứng
+void ui_display_swallow_touch_until_release(void);
 
 // =============================================================================
 // QUẢN LÝ MÀN HÌNH CHỜ TIẾN TRÌNH KHỞI ĐỘNG (SPLASH PROGRESS SCREEN)

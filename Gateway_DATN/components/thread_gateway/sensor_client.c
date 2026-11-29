@@ -14,6 +14,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -53,6 +54,8 @@ typedef struct {
 
 static QueueHandle_t     s_sensor_queue = NULL;
 static QueueHandle_t     s_snapshot_queue = NULL;
+static SemaphoreHandle_t s_sensor_mutex = NULL;
+static volatile int64_t  s_next_retry_after_ms = 0;
 static sensor_callback_t s_sensor_callback = NULL;
 
 static sensor_client_data_t s_sensor_data = {
@@ -176,13 +179,19 @@ static void sensor_process_response(const sensor_event_t *event)
     }
 
     if (event->code != OT_COAP_CODE_CONTENT) {
-        s_sensor_data.state = SENSOR_STATE_RESP_ERROR;
+        if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+            s_sensor_data.state = SENSOR_STATE_RESP_ERROR;
+            xSemaphoreGive(s_sensor_mutex);
+        }
         return;
     }
 
     cJSON *root = cJSON_Parse(event->payload);
     if (root == NULL) {
-        s_sensor_data.state = SENSOR_STATE_RESP_ERROR;
+        if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+            s_sensor_data.state = SENSOR_STATE_RESP_ERROR;
+            xSemaphoreGive(s_sensor_mutex);
+        }
         return;
     }
 
@@ -193,22 +202,28 @@ static void sensor_process_response(const sensor_event_t *event)
     cJSON *j_stale = cJSON_GetObjectItem(root, "stale");
 
     if (j_temp && cJSON_IsNumber(j_temp) && j_hum && cJSON_IsNumber(j_hum)) {
-        s_sensor_data.has_valid_sample = true;
-        s_sensor_data.temperature_c = (float)j_temp->valuedouble;
-        s_sensor_data.humidity_pct = (float)j_hum->valuedouble;
-        s_sensor_data.sample_seq = (j_seq && cJSON_IsNumber(j_seq)) ? (uint32_t)j_seq->valuedouble : 0;
-        s_sensor_data.last_rx_time_ms = event->rx_time_ms;
-        s_sensor_data.last_read_ok = (j_ok && cJSON_IsBool(j_ok)) ? cJSON_IsTrue(j_ok) : true;
-        s_sensor_data.stale = (j_stale && cJSON_IsBool(j_stale)) ? cJSON_IsTrue(j_stale) : false;
-        s_sensor_data.state = s_sensor_data.stale ? SENSOR_STATE_STALE : SENSOR_STATE_GOOD;
-        strncpy(s_sensor_data.node_id, SENSOR_NODE_ID, sizeof(s_sensor_data.node_id) - 1);
+        sensor_client_data_t snap = {0};
+        if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+            s_sensor_data.has_valid_sample = true;
+            s_sensor_data.temperature_c = (float)j_temp->valuedouble;
+            s_sensor_data.humidity_pct = (float)j_hum->valuedouble;
+            s_sensor_data.sample_seq = (j_seq && cJSON_IsNumber(j_seq)) ? (uint32_t)j_seq->valuedouble : 0;
+            s_sensor_data.last_rx_time_ms = event->rx_time_ms;
+            s_sensor_data.last_read_ok = (j_ok && cJSON_IsBool(j_ok)) ? cJSON_IsTrue(j_ok) : true;
+            s_sensor_data.stale = (j_stale && cJSON_IsBool(j_stale)) ? cJSON_IsTrue(j_stale) : false;
+            s_sensor_data.state = s_sensor_data.stale ? SENSOR_STATE_STALE : SENSOR_STATE_GOOD;
+            strncpy(s_sensor_data.node_id, SENSOR_NODE_ID, sizeof(s_sensor_data.node_id) - 1);
+            s_next_retry_after_ms = 0;
+            snap = s_sensor_data;
+            xSemaphoreGive(s_sensor_mutex);
+        }
         device_registry_record_activity("sensor");
 
         ESP_LOGI(TAG, "SENSOR_RX: temp=%.1f C, hum=%.1f %%, seq=%" PRIu32,
-                 s_sensor_data.temperature_c, s_sensor_data.humidity_pct, s_sensor_data.sample_seq);
+                 snap.temperature_c, snap.humidity_pct, snap.sample_seq);
 
         if (s_sensor_callback != NULL) {
-            s_sensor_callback(&s_sensor_data);
+            s_sensor_callback(&snap);
         }
     }
 
@@ -225,6 +240,7 @@ static void sensor_poll_task(void *pvParameters)
     }
 
     bool request_pending = false;
+    int64_t request_sent_ms = 0;
 
     // Chờ 2 giây sau khi Thread stack sẵn sàng, chủ động lấy mẫu đầu tiên ngay lập tức
     vTaskDelay(pdMS_TO_TICKS(2000));
@@ -232,8 +248,10 @@ static void sensor_poll_task(void *pvParameters)
         if (esp_openthread_lock_acquire(pdMS_TO_TICKS(1000))) {
             otDeviceRole role = otThreadGetDeviceRole(instance);
             if (role >= OT_DEVICE_ROLE_CHILD) {
-                sensor_send_get_locked(instance);
-                request_pending = true;
+                if (sensor_send_get_locked(instance) == OT_ERROR_NONE) {
+                    request_pending = true;
+                    request_sent_ms = esp_timer_get_time() / 1000;
+                }
             }
             esp_openthread_lock_release();
         }
@@ -243,34 +261,59 @@ static void sensor_poll_task(void *pvParameters)
         vTaskDelay(pdMS_TO_TICKS(3000)); // Kiểm tra chu kỳ 3 giây để phát hiện nhanh
 
         int64_t now_ms = esp_timer_get_time() / 1000;
+        if (request_pending && (now_ms - request_sent_ms > 105000)) {
+            ESP_LOGW(TAG, "Sensor request_pending watchdog expired (>105s), resetting");
+            request_pending = false;
+        }
+
+        int64_t last_rx_ms = 0;
+        int64_t retry_after_ms = 0;
+        if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+            last_rx_ms = s_sensor_data.last_rx_time_ms;
+            retry_after_ms = s_next_retry_after_ms;
+            xSemaphoreGive(s_sensor_mutex);
+        }
+
         // Gửi CoAP GET nếu Node Sensor đã đăng ký VÀ chưa có dữ liệu hoặc quá 20s không có bản tin push
-        if (device_registry_is_registered("sensor") &&
-            (s_sensor_data.last_rx_time_ms == 0 || (now_ms - s_sensor_data.last_rx_time_ms > SENSOR_WATCHDOG_MS))) {
+        if (!request_pending &&
+            now_ms >= retry_after_ms &&
+            device_registry_is_registered("sensor") &&
+            (last_rx_ms == 0 || (now_ms - last_rx_ms > SENSOR_WATCHDOG_MS))) {
 
-            if (!request_pending) {
-                if (esp_openthread_lock_acquire(portMAX_DELAY)) {
-                    otDeviceRole role = otThreadGetDeviceRole(instance);
-                    bool in_network = (role == OT_DEVICE_ROLE_CHILD ||
-                                       role == OT_DEVICE_ROLE_ROUTER ||
-                                       role == OT_DEVICE_ROLE_LEADER);
+            if (esp_openthread_lock_acquire(portMAX_DELAY)) {
+                otDeviceRole role = otThreadGetDeviceRole(instance);
+                bool in_network = (role == OT_DEVICE_ROLE_CHILD ||
+                                   role == OT_DEVICE_ROLE_ROUTER ||
+                                   role == OT_DEVICE_ROLE_LEADER);
 
-                    if (in_network) {
-                        if (sensor_send_get_locked(instance) == OT_ERROR_NONE) {
-                            request_pending = true;
-                        }
+                if (in_network) {
+                    if (sensor_send_get_locked(instance) == OT_ERROR_NONE) {
+                        request_pending = true;
+                        request_sent_ms = now_ms;
                     }
-                    esp_openthread_lock_release();
                 }
+                esp_openthread_lock_release();
             }
         }
 
         sensor_event_t event;
         if (xQueueReceive(s_sensor_queue, &event, pdMS_TO_TICKS(500)) == pdTRUE) {
             request_pending = false;
+            if (event.type == SENSOR_EVENT_TIMEOUT || event.type == SENSOR_EVENT_ERROR) {
+                if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+                    s_next_retry_after_ms = (esp_timer_get_time() / 1000) + 45000;
+                    xSemaphoreGive(s_sensor_mutex);
+                }
+            }
             sensor_process_response(&event);
 
             if (s_snapshot_queue != NULL) {
-                xQueueOverwrite(s_snapshot_queue, &s_sensor_data);
+                sensor_client_data_t snap = {0};
+                if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+                    snap = s_sensor_data;
+                    xSemaphoreGive(s_sensor_mutex);
+                }
+                xQueueOverwrite(s_snapshot_queue, &snap);
             }
         }
     }
@@ -298,8 +341,9 @@ esp_err_t sensor_client_start(void)
 {
     if (s_sensor_queue != NULL) return ESP_ERR_INVALID_STATE;
 
+    s_sensor_mutex = xSemaphoreCreateMutex();
     s_sensor_queue = xQueueCreate(1, sizeof(sensor_event_t));
-    if (s_sensor_queue == NULL) return ESP_ERR_NO_MEM;
+    if (s_sensor_mutex == NULL || s_sensor_queue == NULL) return ESP_ERR_NO_MEM;
 
     s_snapshot_queue = xQueueCreate(1, sizeof(sensor_client_data_t));
     if (s_snapshot_queue == NULL) {
@@ -323,22 +367,28 @@ esp_err_t sensor_client_get_snapshot(sensor_client_data_t *out)
 void sensor_client_notify_report_rx(float temp, float hum, bool is_data)
 {
     int64_t now_ms = esp_timer_get_time() / 1000;
-    s_sensor_data.last_rx_time_ms = now_ms;
-    if (is_data) {
-        s_sensor_data.has_valid_sample = true;
-        s_sensor_data.temperature_c = temp;
-        s_sensor_data.humidity_pct = hum;
-        s_sensor_data.last_read_ok = true;
-        s_sensor_data.stale = false;
-        s_sensor_data.state = SENSOR_STATE_GOOD;
-    } else {
-        if (s_sensor_data.state == SENSOR_STATE_TIMEOUT || s_sensor_data.state == SENSOR_STATE_NO_DATA) {
-            s_sensor_data.state = s_sensor_data.has_valid_sample ? SENSOR_STATE_GOOD : SENSOR_STATE_NO_DATA;
+    sensor_client_data_t snap = {0};
+    if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+        s_sensor_data.last_rx_time_ms = now_ms;
+        s_next_retry_after_ms = 0;
+        if (is_data) {
+            s_sensor_data.has_valid_sample = true;
+            s_sensor_data.temperature_c = temp;
+            s_sensor_data.humidity_pct = hum;
+            s_sensor_data.last_read_ok = true;
+            s_sensor_data.stale = false;
+            s_sensor_data.state = SENSOR_STATE_GOOD;
+        } else {
+            if (s_sensor_data.state == SENSOR_STATE_TIMEOUT || s_sensor_data.state == SENSOR_STATE_NO_DATA) {
+                s_sensor_data.state = s_sensor_data.has_valid_sample ? SENSOR_STATE_GOOD : SENSOR_STATE_NO_DATA;
+            }
         }
+        strncpy(s_sensor_data.node_id, SENSOR_NODE_ID, sizeof(s_sensor_data.node_id) - 1);
+        snap = s_sensor_data;
+        xSemaphoreGive(s_sensor_mutex);
     }
-    strncpy(s_sensor_data.node_id, SENSOR_NODE_ID, sizeof(s_sensor_data.node_id) - 1);
     if (s_snapshot_queue != NULL) {
-        xQueueOverwrite(s_snapshot_queue, &s_sensor_data);
+        xQueueOverwrite(s_snapshot_queue, &snap);
     }
 }
 
@@ -366,6 +416,7 @@ esp_err_t sensor_send_unpair(void)
     }
 
     otCoapMessageInit(msg, OT_COAP_TYPE_CONFIRMABLE, OT_COAP_CODE_POST);
+    otCoapMessageGenerateToken(msg, OT_COAP_DEFAULT_TOKEN_LENGTH);
     otCoapMessageAppendUriPathOptions(msg, "unpair");
     otError err = otCoapSendRequest(instance, msg, &message_info, NULL, NULL);
     if (err != OT_ERROR_NONE) {

@@ -14,7 +14,7 @@ static const char *TAG = "st7789v_driver";
 
 esp_err_t st7789v_driver_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_io_handle_t *out_io,
                              esp_lcd_panel_io_color_trans_done_cb_t on_color_trans_done, void *user_ctx) {
-    ESP_LOGI(TAG, "Initializing SPI2 bus for ST7789V (SCLK:%d, MOSI:%d, CS:%d, DC:%d, RST:%d, BL:%d @ 40MHz)",
+    ESP_LOGI(TAG, "Initializing SPI2 bus for ST7789V (SCLK:%d, MOSI:%d, CS:%d, DC:%d, RST:%d, BL:%d @ 20MHz)",
              LCD_PIN_SCLK, LCD_PIN_MOSI, LCD_PIN_CS, LCD_PIN_DC, LCD_PIN_RST, LCD_PIN_BL);
 
     // 1. Cấu hình SPI2 Bus cho màn hình
@@ -37,7 +37,7 @@ esp_err_t st7789v_driver_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_i
     esp_lcd_panel_io_spi_config_t io_config = {
         .dc_gpio_num = LCD_PIN_DC,
         .cs_gpio_num = LCD_PIN_CS,
-        .pclk_hz = 40 * 1000 * 1000, // 40MHz - Tốc độ cao chuẩn ST7789V, triệt tiêu hiện tượng quét hiển thị chậm
+        .pclk_hz = 20 * 1000 * 1000, // 20MHz - Ổn định trên dây Dupont chống rớt xung DMA SPI2
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
         .spi_mode = 0,
@@ -102,7 +102,7 @@ esp_err_t st7789v_driver_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_i
     if (out_panel) *out_panel = panel_handle;
     if (out_io) *out_io = io_handle;
 
-    ESP_LOGI(TAG, "ST7789V Driver initialized successfully (320x240 Landscape @ 40MHz DMA)");
+    ESP_LOGI(TAG, "ST7789V Driver initialized successfully (320x240 Landscape @ 20MHz DMA)");
     return ESP_OK;
 }
 

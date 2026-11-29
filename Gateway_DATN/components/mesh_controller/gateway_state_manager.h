@@ -41,6 +41,9 @@ typedef struct {
     float humidity;                 // Độ ẩm (%RH)
     uint16_t light_lux;             // Cường độ ánh sáng (Lux)
     bool sensor_valid;
+
+    // Tùy chọn phản hồi giọng nói khi thực thi lệnh thành công (false = Im lặng mặc định, true = Đọc xác nhận)
+    bool tool_voice_feedback;
 } gateway_device_state_t;
 
 // Kiểu callback thông báo thay đổi trạng thái (dùng cho ThingsBoard Telemetry & Gemini Prompt & UI Display)
@@ -73,6 +76,7 @@ void gateway_state_get(gateway_device_state_t *out_state);
 
 // Cập nhật trạng thái trực tuyến của các Node Thread Mesh
 void gateway_state_set_node_presence(bool relay_online, bool dimmer_online, bool sensor_online);
+void gateway_state_set_single_node_online(const char *dev_type, bool online);
 
 // Cập nhật tổng số Node trong mạng Thread
 void gateway_state_set_mesh_count(uint8_t count);
@@ -87,6 +91,10 @@ void gateway_state_set_power(float watts);
 // Cập nhật số liệu cảm biến môi trường từ Node Thread
 void gateway_state_set_sensor(float temperature, float humidity);
 void gateway_state_set_light(uint16_t lux);
+
+// Bật / tắt phản hồi giọng nói khi điều khiển thiết bị qua trợ lý ảo (Persisted in NVS)
+bool gateway_state_get_tool_voice_feedback(void);
+void gateway_state_set_tool_voice_feedback(bool enabled);
 
 // Đăng ký callback theo dõi sự kiện thay đổi trạng thái
 void gateway_state_register_callback(gateway_state_change_cb_t cb);

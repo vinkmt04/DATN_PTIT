@@ -57,6 +57,7 @@ typedef struct {
     otCoapCode            code;
     otError               error;
     int64_t               rx_time_ms;
+    uint32_t              seq_id;
     uint16_t              payload_len;
     char                  payload[ACTUATOR_PAYLOAD_MAX];
 } actuator_event_t;
@@ -65,6 +66,7 @@ static QueueHandle_t       s_cmd_queue = NULL;
 static QueueHandle_t       s_evt_queue = NULL;
 static SemaphoreHandle_t   s_snapshot_mutex = NULL;
 static actuator_callback_t s_callback = NULL;
+static uint32_t            s_req_seq = 0;
 
 static actuator_snapshot_t s_relay_snapshot = {
     .has_confirmed_value = false,
@@ -101,9 +103,11 @@ static void actuator_response_handler(void *context,
 {
     (void)message_info;
 
+    uintptr_t ctx = (uintptr_t)context;
     actuator_event_t event;
     memset(&event, 0, sizeof(event));
-    event.device = (actuator_device_t)(intptr_t)context;
+    event.device = (actuator_device_t)(ctx & 0xFFU);
+    event.seq_id = (uint32_t)(ctx >> 8);
     event.rx_time_ms = esp_timer_get_time() / 1000;
     event.error = result;
 
@@ -144,7 +148,7 @@ static void actuator_response_handler(void *context,
     actuator_publish_event(&event);
 }
 
-static otError actuator_send_request_locked(otInstance *instance, const actuator_command_t *cmd)
+static otError actuator_send_request_locked(otInstance *instance, const actuator_command_t *cmd, uint32_t cur_seq_id)
 {
     const char   *uri       = (cmd->device == ACTUATOR_RELAY) ? RELAY_URI : DIMMER_URI;
     otCoapCode    coap_code = cmd->is_get ? OT_COAP_CODE_GET : OT_COAP_CODE_PUT;
@@ -184,7 +188,8 @@ static otError actuator_send_request_locked(otInstance *instance, const actuator
         otMessageAppend(msg, payload, (uint16_t)strlen(payload));
     }
 
-    otError err = otCoapSendRequest(instance, msg, &message_info, actuator_response_handler, (void *)(intptr_t)cmd->device);
+    uintptr_t ctx = ((uintptr_t)(cur_seq_id & 0xFFFFFFU) << 8) | ((uintptr_t)cmd->device & 0xFFU);
+    otError err = otCoapSendRequest(instance, msg, &message_info, actuator_response_handler, (void *)ctx);
     if (err != OT_ERROR_NONE) {
         otMessageFree(msg);
         ESP_LOGE(TAG, "Failed to send CoAP request: %d", (int)err);
@@ -278,6 +283,7 @@ static void actuator_task(void *pvParameters)
 
         // 1. Reset s_evt_queue de xoa hoan toan bat ky event ton dong nao tu truoc
         xQueueReset(s_evt_queue);
+        uint32_t cur_seq_id = ++s_req_seq;
 
         if (xSemaphoreTake(s_snapshot_mutex, portMAX_DELAY) == pdTRUE) {
             actuator_snapshot_t *snap = (cmd.device == ACTUATOR_RELAY) ? &s_relay_snapshot : &s_dimmer_snapshot;
@@ -295,7 +301,7 @@ static void actuator_task(void *pvParameters)
                                role == OT_DEVICE_ROLE_ROUTER ||
                                role == OT_DEVICE_ROLE_LEADER);
             if (in_network) {
-                if (actuator_send_request_locked(instance, &cmd) == OT_ERROR_NONE) {
+                if (actuator_send_request_locked(instance, &cmd, cur_seq_id) == OT_ERROR_NONE) {
                     sent = true;
                 }
             } else {
@@ -326,12 +332,13 @@ static void actuator_task(void *pvParameters)
             if (remain_ms <= 0) break;
 
             if (xQueueReceive(s_evt_queue, &evt, pdMS_TO_TICKS(remain_ms)) == pdTRUE) {
-                if (evt.device == cmd.device) {
+                if (evt.device == cmd.device && evt.seq_id == (cur_seq_id & 0xFFFFFFU)) {
                     got_evt = true;
                     actuator_verify_and_update(&cmd, &evt);
                     break;
                 } else {
-                    ESP_LOGW(TAG, "Actuator event discarded due to device mismatch (expected %d, got %d)", (int)cmd.device, (int)evt.device);
+                    ESP_LOGW(TAG, "Actuator event discarded due to seq/device mismatch (expected dev=%d seq=%lu, got dev=%d seq=%lu)",
+                             (int)cmd.device, (unsigned long)(cur_seq_id & 0xFFFFFFU), (int)evt.device, (unsigned long)evt.seq_id);
                 }
             } else {
                 break;
@@ -343,6 +350,7 @@ static void actuator_task(void *pvParameters)
                 .device = cmd.device,
                 .type   = ACTUATOR_EVT_TIMEOUT,
                 .error  = OT_ERROR_RESPONSE_TIMEOUT,
+                .seq_id = (cur_seq_id & 0xFFFFFFU),
             };
             actuator_verify_and_update(&cmd, &timeout_evt);
         }
@@ -480,6 +488,7 @@ esp_err_t actuator_send_unpair(actuator_device_t device)
     }
 
     otCoapMessageInit(msg, OT_COAP_TYPE_CONFIRMABLE, OT_COAP_CODE_POST);
+    otCoapMessageGenerateToken(msg, OT_COAP_DEFAULT_TOKEN_LENGTH);
     otCoapMessageAppendUriPathOptions(msg, "unpair");
     otError err = otCoapSendRequest(instance, msg, &message_info, NULL, NULL);
     if (err != OT_ERROR_NONE) {

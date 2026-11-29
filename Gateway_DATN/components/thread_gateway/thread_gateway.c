@@ -85,7 +85,23 @@ void thread_gateway_set_report_callback(thread_report_callback_t cb)
 static void report_request_handler(void *aContext, otMessage *aMessage,
                                    const otMessageInfo *aMessageInfo)
 {
-    (void)aContext;
+    otInstance *instance = (aContext != NULL) ? (otInstance *)aContext : esp_openthread_get_instance();
+
+    if (instance != NULL && aMessageInfo != NULL &&
+        otCoapMessageGetType(aMessage) == OT_COAP_TYPE_CONFIRMABLE &&
+        aMessageInfo->mSockAddr.mFields.m8[0] != 0xff) {
+        otMessage *ack = otCoapNewMessage(instance, NULL);
+        if (ack != NULL) {
+            if (otCoapMessageInitResponse(ack, aMessage, OT_COAP_TYPE_ACKNOWLEDGMENT, OT_COAP_CODE_CHANGED) == OT_ERROR_NONE) {
+                if (otCoapSendResponse(instance, ack, aMessageInfo) != OT_ERROR_NONE) {
+                    otMessageFree(ack);
+                }
+            } else {
+                otMessageFree(ack);
+            }
+        }
+    }
+
     char payload[64] = {0};
     uint16_t offset = otMessageGetOffset(aMessage);
     uint16_t length = otMessageGetLength(aMessage) - offset;
@@ -129,8 +145,12 @@ static void report_request_handler(void *aContext, otMessage *aMessage,
                         otMessage *unpair_msg = otCoapNewMessage(instance, NULL);
                         if (unpair_msg != NULL) {
                             otCoapMessageInit(unpair_msg, OT_COAP_TYPE_CONFIRMABLE, OT_COAP_CODE_POST);
+                            otCoapMessageGenerateToken(unpair_msg, OT_COAP_DEFAULT_TOKEN_LENGTH);
                             otCoapMessageAppendUriPathOptions(unpair_msg, "unpair");
-                            otError err = otCoapSendRequest(instance, unpair_msg, aMessageInfo, NULL, NULL);
+                            otMessageInfo unpair_info = {0};
+                            unpair_info.mPeerAddr = aMessageInfo->mPeerAddr;
+                            unpair_info.mPeerPort = OT_DEFAULT_COAP_PORT;
+                            otError err = otCoapSendRequest(instance, unpair_msg, &unpair_info, NULL, NULL);
                             if (err != OT_ERROR_NONE) {
                                 otMessageFree(unpair_msg);
                             } else {
@@ -168,6 +188,7 @@ static esp_err_t thread_coap_server_start(void)
         memset(&s_report_resource, 0, sizeof(s_report_resource));
         s_report_resource.mUriPath = "report";
         s_report_resource.mHandler = report_request_handler;
+        s_report_resource.mContext = instance;
         otCoapAddResource(instance, &s_report_resource);
     }
     esp_openthread_lock_release();
@@ -399,15 +420,7 @@ uint8_t thread_gateway_get_node_count(void)
     if (!s_rcp_connected) {
         return 0;
     }
-    uint8_t count = 0;
-    if (esp_openthread_lock_acquire(portMAX_DELAY)) {
-        otInstance *instance = esp_openthread_get_instance();
-        if (instance != NULL) {
-            count = device_registry_count_active_locked(instance);
-        }
-        esp_openthread_lock_release();
-    }
-    return count;
+    return device_registry_count_active_locked(NULL);
 }
 
 bool thread_gateway_is_relay_online(void)
@@ -415,13 +428,7 @@ bool thread_gateway_is_relay_online(void)
     if (!s_rcp_connected) {
         return false;
     }
-    bool online = false;
-    if (esp_openthread_lock_acquire(portMAX_DELAY)) {
-        otInstance *instance = esp_openthread_get_instance();
-        online = device_registry_is_node_online(instance, "relay");
-        esp_openthread_lock_release();
-    }
-    return online;
+    return device_registry_is_node_online(NULL, "relay");
 }
 
 bool thread_gateway_is_dimmer_online(void)
@@ -429,13 +436,7 @@ bool thread_gateway_is_dimmer_online(void)
     if (!s_rcp_connected) {
         return false;
     }
-    bool online = false;
-    if (esp_openthread_lock_acquire(portMAX_DELAY)) {
-        otInstance *instance = esp_openthread_get_instance();
-        online = device_registry_is_node_online(instance, "dimmer");
-        esp_openthread_lock_release();
-    }
-    return online;
+    return device_registry_is_node_online(NULL, "dimmer");
 }
 
 bool thread_gateway_is_sensor_online(void)
@@ -443,13 +444,7 @@ bool thread_gateway_is_sensor_online(void)
     if (!s_rcp_connected) {
         return false;
     }
-    bool online = false;
-    if (esp_openthread_lock_acquire(portMAX_DELAY)) {
-        otInstance *instance = esp_openthread_get_instance();
-        online = device_registry_is_node_online(instance, "sensor");
-        esp_openthread_lock_release();
-    }
-    return online;
+    return device_registry_is_node_online(NULL, "sensor");
 }
 
 void thread_gateway_set_sensor_callback(sensor_callback_t cb)

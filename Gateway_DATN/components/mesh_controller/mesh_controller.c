@@ -16,7 +16,7 @@
 static const char *TAG = "mesh_controller";
 
 // Bộ đệm bảo vệ chống nhảy trạng thái (In-flight command guard):
-// Bỏ qua các bản tin heartbeat phản ánh trạng thái cũ đến trong vòng 2.5s sau khi Gateway vừa gửi lệnh điều khiển
+// Bỏ qua các bản tin heartbeat phản ánh trạng thái cũ đến trong vòng 3.6s sau khi Gateway vừa gửi lệnh điều khiển
 static int64_t s_relay_cmd_in_flight_until_ms = 0;
 static bool    s_relay_target_state = false;
 static int     s_relay_fail_count = 0;
@@ -34,11 +34,7 @@ static void on_thread_sensor_snapshot(const sensor_client_data_t *data) {
         thread_commissioner_notify_report_received(COMMISSIONER_DEV_SENSOR);
         if (gateway_state_is_sensor_registered()) {
             gateway_state_set_sensor(data->temperature_c, data->humidity_pct);
-            gateway_state_set_node_presence(
-                gateway_state_is_relay_online(),
-                gateway_state_is_dimmer_online(),
-                true
-            );
+            gateway_state_set_single_node_online("sensor", true);
         }
         ESP_LOGI(TAG, "Sensor DHT11 updated from Thread Mesh: Temp=%.1f C, Hum=%.1f %%",
                  data->temperature_c, data->humidity_pct);
@@ -46,11 +42,7 @@ static void on_thread_sensor_snapshot(const sensor_client_data_t *data) {
         if (gateway_state_is_sensor_registered()) {
             // Chi danh dau Offline neu SRP & Registry cung xac nhan Sensor khong con online (khong co hb trong 70s)
             if (!thread_gateway_is_sensor_online()) {
-                gateway_state_set_node_presence(
-                    gateway_state_is_relay_online(),
-                    gateway_state_is_dimmer_online(),
-                    false
-                );
+                gateway_state_set_single_node_online("sensor", false);
                 ESP_LOGW(TAG, "Sensor node unreachable or timed out");
             }
         }
@@ -67,7 +59,7 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
             device_registry_record_activity("relay");
             if (gateway_state_is_relay_registered()) {
                 gateway_state_set_relay(on);
-                gateway_state_set_node_presence(true, gateway_state_is_dimmer_online(), gateway_state_is_sensor_online());
+                gateway_state_set_single_node_online("relay", true);
             }
             ESP_LOGI(TAG, "Relay state confirmed from Thread Mesh: %s", on ? "ON" : "OFF");
         } else if (device == ACTUATOR_DIMMER) {
@@ -77,7 +69,7 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
             device_registry_record_activity("dimmer");
             if (gateway_state_is_dimmer_registered()) {
                 gateway_state_set_dimmer(on, (uint8_t)confirmed_value);
-                gateway_state_set_node_presence(gateway_state_is_relay_online(), true, gateway_state_is_sensor_online());
+                gateway_state_set_single_node_online("dimmer", true);
             }
             ESP_LOGI(TAG, "Dimmer brightness confirmed from Thread Mesh: %d%%", confirmed_value);
         }
@@ -99,7 +91,7 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
         if (s_relay_fail_count >= 1) {
             ESP_LOGW(TAG, "Relay command TIMEOUT -> Marking OFFLINE immediately");
             device_registry_mark_type_offline(THREAD_DEV_RELAY);
-            gateway_state_set_node_presence(false, gateway_state_is_dimmer_online(), gateway_state_is_sensor_online());
+            gateway_state_set_single_node_online("relay", false);
         }
     } else if (device == ACTUATOR_DIMMER) {
         s_dimmer_cmd_in_flight_until_ms = 0;
@@ -113,7 +105,7 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
         if (s_dimmer_fail_count >= 1) {
             ESP_LOGW(TAG, "Dimmer command TIMEOUT -> Marking OFFLINE immediately");
             device_registry_mark_type_offline(THREAD_DEV_DIMMER);
-            gateway_state_set_node_presence(gateway_state_is_relay_online(), false, gateway_state_is_sensor_online());
+            gateway_state_set_single_node_online("dimmer", false);
         }
     }
 }
@@ -130,7 +122,7 @@ static void on_thread_report(const char *payload) {
         if (gateway_state_is_relay_registered()) {
             device_registry_record_activity("relay");
             s_relay_fail_count = 0;
-            gateway_state_set_node_presence(true, gateway_state_is_dimmer_online(), gateway_state_is_sensor_online());
+            gateway_state_set_single_node_online("relay", true);
 
             // Nếu vừa gửi lệnh điều khiển mà bản tin heartbeat cũ đang bay trên mạng mang giá trị đối nghịch:
             if (now_ms < s_relay_cmd_in_flight_until_ms && on != s_relay_target_state) {
@@ -150,7 +142,7 @@ static void on_thread_report(const char *payload) {
         if (gateway_state_is_dimmer_registered()) {
             device_registry_record_activity("dimmer");
             s_dimmer_fail_count = 0;
-            gateway_state_set_node_presence(gateway_state_is_relay_online(), true, gateway_state_is_sensor_online());
+            gateway_state_set_single_node_online("dimmer", true);
 
             // Nếu vừa kéo slider hoặc bật tắt đèn mà heartbeat cũ gửi giá trị khác:
             if (now_ms < s_dimmer_cmd_in_flight_until_ms && abs(bri - (int)s_dimmer_target_bri) > 5) {
@@ -167,7 +159,7 @@ static void on_thread_report(const char *payload) {
         if (gateway_state_is_sensor_registered()) {
             device_registry_record_activity("sensor");
             sensor_client_notify_report_rx(0.0f, 0.0f, false);
-            gateway_state_set_node_presence(gateway_state_is_relay_online(), gateway_state_is_dimmer_online(), true);
+            gateway_state_set_single_node_online("sensor", true);
         }
     } else if (strncmp(payload, "sensor:data:", 12) == 0 || strncmp(payload, "temp:", 5) == 0) {
         float temp = 0.0f, hum = 0.0f;
@@ -180,7 +172,7 @@ static void on_thread_report(const char *payload) {
                 device_registry_record_activity("sensor");
                 sensor_client_notify_report_rx(temp, hum, true);
                 gateway_state_set_sensor(temp, hum);
-                gateway_state_set_node_presence(gateway_state_is_relay_online(), gateway_state_is_dimmer_online(), true);
+                gateway_state_set_single_node_online("sensor", true);
             }
         }
     }
@@ -296,12 +288,12 @@ void mesh_controller_set_dimmer(bool on, uint8_t brightness) {
             gateway_state_get(&st);
             brightness = st.dimmer_last_brightness > 0 ? st.dimmer_last_brightness : 80;
         }
-        s_dimmer_cmd_in_flight_until_ms = now_ms + 2500;
+        s_dimmer_cmd_in_flight_until_ms = now_ms + 3600;
         s_dimmer_target_bri = brightness;
         gateway_state_set_dimmer(true, brightness);
         thread_gateway_set_dimmer(brightness);
     } else {
-        s_dimmer_cmd_in_flight_until_ms = now_ms + 2500;
+        s_dimmer_cmd_in_flight_until_ms = now_ms + 3600;
         s_dimmer_target_bri = 0;
         gateway_state_set_dimmer(false, 0);
         thread_gateway_set_dimmer(0);
@@ -314,7 +306,7 @@ void mesh_controller_set_relay(bool on) {
         return;
     }
     int64_t now_ms = esp_timer_get_time() / 1000;
-    s_relay_cmd_in_flight_until_ms = now_ms + 2500;
+    s_relay_cmd_in_flight_until_ms = now_ms + 3600;
     s_relay_target_state = on;
     gateway_state_set_relay(on);
     thread_gateway_set_relay(on);

@@ -6,6 +6,7 @@ idf_component_register(
         "ui_screen_splash.c"
         "ui_screen_idle.c"
         "ui_screen_dashboard.c"
+        "ui_screen_prov.c"
         "ui_voice_overlay.c"
         "ui_font_vn_14.c"
     INCLUDE_DIRS "."

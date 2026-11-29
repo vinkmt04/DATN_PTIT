@@ -511,7 +511,12 @@ esp_err_t device_registry_resolve_address_locked(
     }
     device_registry_init();
 
-    if (s_entries[type].deleted_runtime) {
+    bool is_deleted = false;
+    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
+        is_deleted = s_entries[type].deleted_runtime;
+        xSemaphoreGive(s_reg_mutex);
+    }
+    if (is_deleted) {
         return ESP_ERR_NOT_FOUND;
     }
 
@@ -541,6 +546,7 @@ esp_err_t device_registry_resolve_address_locked(
                                memcmp(&s_entries[type].cached_ip, out_addr, sizeof(otIp6Address)) != 0);
             s_entries[type].cached_ip = *out_addr;
             s_entries[type].has_cached_ip = true;
+            s_entries[type].last_seen_ms = now_ms;
 
             if (ip_changed) {
                 schedule_or_run_nvs_ip_save(desc->nvs_ip_key, out_addr, esp_ptr_external_ram(&type));

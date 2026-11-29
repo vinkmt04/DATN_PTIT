@@ -116,9 +116,12 @@ static void countdown_timer_cb(TimerHandle_t xTimer)
         if (s_pairing_ticks >= 60) {
             s_pairing_active = false;
             s_joiner_finalized = false;
+            s_coap_probe_sent = false;
             ESP_LOGW(TAG, ">>> Background Pairing TIMEOUT after 30s! Node did not register via SRP <<<");
-            if (s_pair_result_cb != NULL) {
-                s_pair_result_cb(false, NULL);
+            commissioner_pair_result_cb_t cb = s_pair_result_cb;
+            thread_commissioner_stop();
+            if (cb != NULL) {
+                cb(false, NULL);
             }
         }
     }
@@ -187,6 +190,10 @@ commissioner_dev_type_t thread_commissioner_poll_joined_device(void)
                                 : 12000;
 
     // Chỉ tìm thiết bị khi Joiner đã hoàn tất bắt tay DTLS
+    if (!s_joiner_finalized) {
+        s_probe_start_ms = 0;
+    }
+
     if (s_joiner_finalized) {
         // Ưu tiên 0: Nếu đã nhận trực tiếp bản tin CoAP /report từ node vừa gắn kết
         if (s_reported_pairing_type != COMMISSIONER_DEV_UNKNOWN) {
@@ -330,6 +337,7 @@ commissioner_dev_type_t thread_commissioner_poll_joined_device(void)
     device_registry_set_type_registered(matched_type, true);
 
     s_joiner_finalized = false;
+    s_probe_start_ms = 0;
     s_coap_probe_sent = false;
     s_probing_type = THREAD_DEV_UNKNOWN;
     s_reported_pairing_type = COMMISSIONER_DEV_UNKNOWN;
@@ -366,6 +374,7 @@ static void commissioner_joiner_event_cb(otCommissionerJoinerEvent aEvent,
     if (aEvent == OT_COMMISSIONER_JOINER_FINALIZE) {
         s_joiner_finalized = true;
         s_probe_start_ms = esp_timer_get_time() / 1000;
+        s_coap_probe_sent = false;
         ESP_LOGI(TAG, ">>> Joiner finalized for [%s]! <<<", id_str);
 
         otInstance *instance = esp_openthread_get_instance();
@@ -486,17 +495,18 @@ esp_err_t thread_commissioner_start_scan(uint32_t timeout_sec)
 esp_err_t thread_commissioner_stop(void)
 {
     s_scanning = false;
+    s_pairing_active = false;
     s_remaining_sec = 0;
-    if (!s_pairing_active) {
-        s_joiner_finalized = false;
-        s_coap_probe_sent = false;
-        s_probing_type = THREAD_DEV_UNKNOWN;
-        s_reported_pairing_type = COMMISSIONER_DEV_UNKNOWN;
-    }
-    if (s_countdown_timer != NULL && !s_pairing_active) {
+    s_joiner_finalized = false;
+    s_coap_probe_sent = false;
+    s_probing_type = THREAD_DEV_UNKNOWN;
+    s_reported_pairing_type = COMMISSIONER_DEV_UNKNOWN;
+    s_probe_start_ms = 0;
+
+    if (s_countdown_timer != NULL) {
         xTimerStop(s_countdown_timer, 0);
     }
-    if (esp_openthread_lock_acquire(pdMS_TO_TICKS(500))) {
+    if (esp_openthread_lock_acquire(pdMS_TO_TICKS(100))) {
         otInstance *instance = esp_openthread_get_instance();
         if (instance != NULL && otCommissionerGetState(instance) == OT_COMMISSIONER_STATE_ACTIVE) {
             otCommissionerRemoveJoiner(instance, NULL);

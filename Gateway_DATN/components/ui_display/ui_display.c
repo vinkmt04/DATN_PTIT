@@ -6,6 +6,7 @@
 #include "ui_screen_dashboard.h"
 #include "ui_voice_overlay.h"
 #include "ui_screen_splash.h"
+#include "ui_screen_prov.h"
 
 #include "sys_core.h"
 #include "iot_cloud.h"
@@ -29,6 +30,7 @@ static QueueHandle_t s_ui_event_queue = NULL;
 static lv_obj_t *s_scr_splash = NULL;
 static lv_obj_t *s_scr_idle = NULL;
 static lv_obj_t *s_scr_dash = NULL;
+static lv_obj_t *s_scr_prov = NULL;
 static lv_timer_t *s_toast_hide_timer = NULL;
 
 static volatile bool s_in_splash = true;
@@ -38,9 +40,14 @@ static esp_lcd_panel_handle_t s_panel_handle = NULL;
 static esp_lcd_panel_io_handle_t s_io_handle = NULL;
 static ui_display_abort_cb_t s_abort_cb = NULL;
 static ui_display_finish_cb_t s_finish_cb = NULL;
+static ui_display_wake_cb_t s_wake_cb = NULL;
 static lv_disp_drv_t s_disp_drv;
 
+static volatile int64_t s_flush_start_us = 0;
+static volatile bool s_flush_in_progress = false;
+
 static bool notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx) {
+    s_flush_in_progress = false;
     lv_disp_drv_t *disp_driver = (lv_disp_drv_t *)user_ctx;
     lv_disp_flush_ready(disp_driver);
     return false;
@@ -51,7 +58,6 @@ typedef enum {
     UI_EVT_STATE_CHANGED,
     UI_EVT_VOICE_SHOW,
     UI_EVT_VOICE_HIDE,
-    UI_EVT_VOICE_RMS,
     UI_EVT_COMMAND_DONE,
     UI_EVT_CLOUD_SPEAKING,
     UI_EVT_DISCOVERY_DEVICE,
@@ -64,7 +70,6 @@ typedef struct {
     ui_event_type_t type;
     union {
         gateway_device_state_t state;
-        uint16_t rms;
         struct {
             char cmd_name[32];
             uint32_t latency;
@@ -88,17 +93,53 @@ typedef struct {
 
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map) {
     esp_lcd_panel_handle_t panel = (esp_lcd_panel_handle_t)drv->user_data;
-    esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, color_map);
+    s_flush_start_us = esp_timer_get_time();
+    s_flush_in_progress = true;
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, color_map);
+    if (err != ESP_OK) {
+        s_flush_in_progress = false;
+        ESP_LOGE(TAG, "esp_lcd_panel_draw_bitmap failed: %s", esp_err_to_name(err));
+        lv_disp_flush_ready(drv);
+    }
     // lv_disp_flush_ready() được gọi bất đồng bộ từ callback on_color_trans_done khi SPI DMA truyền xong
 }
 
-static bool s_waking_up = false;
+static void lvgl_wait_cb(lv_disp_drv_t *drv) {
+    if (s_flush_in_progress && (esp_timer_get_time() - s_flush_start_us) > 200000LL) {
+        ESP_LOGW(TAG, "SPI DMA flush timeout (>200ms) -> forcing lv_disp_flush_ready() recovery");
+        s_flush_in_progress = false;
+        lv_disp_flush_ready(drv);
+        return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
+}
+
+static volatile bool s_waking_up = false;
+static volatile bool s_pending_wake_to_dash = false;
+static int64_t s_waking_up_since_us = 0;
+static volatile uint16_t s_latest_voice_rms = 0;
+static volatile bool s_voice_rms_dirty = false;
+static int16_t s_last_tx = 0;
+static int16_t s_last_ty = 0;
+static bool s_last_pressed = false;
+static uint8_t s_glitch_hold = 0;
+
+void ui_display_swallow_touch_until_release(void) {
+    s_waking_up = true;
+    s_waking_up_since_us = esp_timer_get_time();
+    s_last_pressed = false;
+    s_glitch_hold = 0;
+}
 
 static void on_user_interaction(void) {
     s_last_interaction_us = esp_timer_get_time();
 }
 
 static void lvgl_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
+    if (s_waking_up && (esp_timer_get_time() - s_waking_up_since_us) > 1500000LL) {
+        s_waking_up = false;
+    }
+
     int16_t tx = 0, ty = 0;
     bool pressed = xpt2046_read(&tx, &ty);
     if (pressed) {
@@ -110,29 +151,46 @@ static void lvgl_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
             return;
         }
 
-        // Nếu màn hình đang ở chế độ chờ (Idle):
-        // Cú chạm đầu tiên chỉ dùng để đánh thức và mở Tab Thiết bị, nuốt sự kiện để không ấn nhầm nút
-        if (s_is_idle) {
-            s_is_idle = false;
-            s_waking_up = true;
-            st7789v_set_backlight(100); // Bừng sáng màn hình 100%
-            ui_screen_dashboard_select_tab(0); // Tự động chọn Tab Thiết bị đầu tiên
-            lv_scr_load(s_scr_dash);
-            ESP_LOGI(TAG, "Touch UI: Đánh thức từ Màn hình chờ -> Mở Tab Thiết bị (Nuốt sự kiện chạm)");
-        }
-
         if (s_waking_up) {
-            // Trong suốt thời gian ngón tay chưa nhấc ra từ cú chạm đánh thức, báo RELEASED để tránh click nhầm
+            // Trong suốt thời gian ngón tay chưa nhấc ra từ cú chạm vừa kích hoạt, báo RELEASED để tránh click nhầm
             data->state = LV_INDEV_STATE_REL;
             return;
         }
+
+        // Nếu màn hình đang ở chế độ chờ (Idle):
+        // Cú chạm đầu tiên chỉ dùng để đánh thức và mở Tab Thiết bị qua ui_display_task, nuốt sự kiện để không ấn nhầm nút
+        if (s_is_idle && !ui_voice_overlay_is_visible()) {
+            s_is_idle = false;
+            s_waking_up = true;
+            s_waking_up_since_us = esp_timer_get_time();
+            s_pending_wake_to_dash = true;
+            ESP_LOGI(TAG, "Touch UI: Đánh thức từ Màn hình chờ -> Chờ mở Tab Thiết bị (Nuốt sự kiện chạm)");
+            data->state = LV_INDEV_STATE_REL;
+            return;
+        }
+
+        s_last_tx = tx;
+        s_last_ty = ty;
+        s_last_pressed = true;
+        s_glitch_hold = 0;
 
         data->state = LV_INDEV_STATE_PR;
         data->point.x = tx;
         data->point.y = ty;
     } else {
-        data->state = LV_INDEV_STATE_REL;
-        s_waking_up = false; // Ngón tay đã nhấc ra, các lần chạm tiếp theo sẽ điều khiển Dashboard bình thường!
+        if (s_last_pressed && !s_in_splash && (!s_is_idle || ui_voice_overlay_is_visible()) && !s_waking_up && xpt2046_is_irq_active() && s_glitch_hold < 2) {
+            s_glitch_hold++;
+            data->state = LV_INDEV_STATE_PR;
+            data->point.x = s_last_tx;
+            data->point.y = s_last_ty;
+        } else {
+            s_last_pressed = false;
+            s_glitch_hold = 0;
+            data->state = LV_INDEV_STATE_REL;
+            if (!xpt2046_is_irq_active()) {
+                s_waking_up = false; // Chỉ mở khóa khi ngón tay đã nhấc thật khỏi mặt kính
+            }
+        }
     }
 }
 
@@ -151,6 +209,9 @@ static void cancel_toast_hide_timer(void) {
 static void auto_hide_toast_cb(lv_timer_t *tmr) {
     s_toast_hide_timer = NULL;
     ui_voice_overlay_hide();
+    if (s_is_idle) {
+        st7789v_set_backlight(30);
+    }
     lv_timer_del(tmr);
 }
 
@@ -172,6 +233,10 @@ static void ui_display_task(void *pvParameters) {
     gateway_state_get(&init_state);
     if (xSemaphoreTake(s_gui_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         ui_screen_dashboard_update_state(&init_state);
+        bool init_sensor_ok = init_state.sensor_registered &&
+                              init_state.sensor_node_online &&
+                              init_state.sensor_valid;
+        ui_screen_idle_update_sensors(init_state.temperature, init_state.humidity, init_sensor_ok);
         xSemaphoreGive(s_gui_mutex);
     }
 
@@ -184,10 +249,14 @@ static void ui_display_task(void *pvParameters) {
         while (xQueueReceive(s_ui_event_queue, &msg, 0) == pdTRUE) {
             if (xSemaphoreTake(s_gui_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                 switch (msg.type) {
-                    case UI_EVT_STATE_CHANGED:
+                    case UI_EVT_STATE_CHANGED: {
                         ui_screen_dashboard_update_state(&msg.data.state);
-                        ui_screen_idle_update_sensors(msg.data.state.temperature, msg.data.state.humidity, msg.data.state.sensor_valid);
+                        bool idle_sensor_ok = msg.data.state.sensor_registered &&
+                                              msg.data.state.sensor_node_online &&
+                                              msg.data.state.sensor_valid;
+                        ui_screen_idle_update_sensors(msg.data.state.temperature, msg.data.state.humidity, idle_sensor_ok);
                         break;
+                    }
                     case UI_EVT_VOICE_SHOW:
                         cancel_toast_hide_timer();
                         st7789v_set_backlight(100);
@@ -196,10 +265,10 @@ static void ui_display_task(void *pvParameters) {
                     case UI_EVT_VOICE_HIDE:
                         cancel_toast_hide_timer();
                         ui_voice_overlay_hide();
+                        if (s_is_idle) {
+                            st7789v_set_backlight(30);
+                        }
                         s_last_interaction_us = esp_timer_get_time();
-                        break;
-                    case UI_EVT_VOICE_RMS:
-                        ui_voice_overlay_set_rms(msg.data.rms);
                         break;
                     case UI_EVT_COMMAND_DONE: {
                         cancel_toast_hide_timer();
@@ -244,18 +313,39 @@ static void ui_display_task(void *pvParameters) {
                         break;
                     case UI_EVT_BOOT_FINISH:
                         s_in_splash = false;
-                        s_is_idle = true;
                         s_last_interaction_us = esp_timer_get_time();
-                        lv_scr_load_anim(s_scr_idle, LV_SCR_LOAD_ANIM_FADE_ON, 350, 0, false);
-                        ESP_LOGI(TAG, "Boot complete: Transitioned to Idle Screen (Ambient Clock)");
+                        if (sys_core_is_provisioning()) {
+                            s_is_idle = false;
+                            if (!s_scr_prov) {
+                                s_scr_prov = ui_screen_prov_init();
+                            }
+                            st7789v_set_backlight(100);
+                            lv_scr_load_anim(s_scr_prov, LV_SCR_LOAD_ANIM_FADE_ON, 350, 0, false);
+                            ESP_LOGI(TAG, "Boot complete: Entering SoftAP QR Provisioning Screen");
+                        } else {
+                            s_is_idle = true;
+                            lv_scr_load_anim(s_scr_idle, LV_SCR_LOAD_ANIM_FADE_ON, 350, 0, false);
+                            ESP_LOGI(TAG, "Boot complete: Transitioned to Idle Screen (Ambient Clock)");
+                        }
                         break;
                 }
                 xSemaphoreGive(s_gui_mutex);
             }
         }
 
-        // 2. Chạy LVGL handler
+        // 2. Xử lý đánh thức Dashboard, RMS sóng âm và chạy LVGL handler dưới s_gui_mutex
         if (xSemaphoreTake(s_gui_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (s_pending_wake_to_dash) {
+                s_pending_wake_to_dash = false;
+                st7789v_set_backlight(100);
+                ui_screen_dashboard_select_tab(0);
+                lv_scr_load(s_scr_dash);
+                ESP_LOGI(TAG, "Touch UI: Đánh thức từ Màn hình chờ -> Mở Tab Thiết bị");
+            }
+            if (s_voice_rms_dirty) {
+                s_voice_rms_dirty = false;
+                ui_voice_overlay_set_rms(s_latest_voice_rms);
+            }
             lv_timer_handler();
             xSemaphoreGive(s_gui_mutex);
         }
@@ -285,9 +375,32 @@ static void ui_display_task(void *pvParameters) {
                 ui_screen_dashboard_update_time(&timeinfo);
                 ui_screen_dashboard_update_network(wifi_ok, ip_str, rssi, cloud_ok);
 
-                // Kiểm tra Idle Timeout: 90 giây không chạm và không có voice
+                static bool s_was_provisioning = false;
+                bool is_prov = sys_core_is_provisioning();
+                if (is_prov) {
+                    if (!s_scr_prov) {
+                        s_scr_prov = ui_screen_prov_init();
+                    }
+                    if (!s_was_provisioning && !s_in_splash && lv_scr_act() != s_scr_prov) {
+                        s_is_idle = false;
+                        lv_scr_load(s_scr_prov);
+                    }
+                    ui_screen_prov_update_status(sys_core_get_prov_status_text());
+                    st7789v_set_backlight(100);
+                    s_last_interaction_us = esp_timer_get_time();
+                } else if (s_was_provisioning) {
+                    s_is_idle = false;
+                    s_last_interaction_us = esp_timer_get_time();
+                    st7789v_set_backlight(100);
+                    lv_scr_load_anim(s_scr_dash, LV_SCR_LOAD_ANIM_FADE_ON, 300, 0, false);
+                    ui_screen_dashboard_select_tab(0);
+                    ESP_LOGI(TAG, "Provisioning complete -> Transitioned to Dashboard");
+                }
+                s_was_provisioning = is_prov;
+
+                // Kiểm tra Idle Timeout: 90 giây không chạm và không có voice (bỏ qua khi đang provisioning)
                 int64_t now_us = esp_timer_get_time();
-                if (!s_in_splash && !s_is_idle && !ui_voice_overlay_is_visible()) {
+                if (!s_in_splash && !s_is_idle && !is_prov && !ui_voice_overlay_is_visible()) {
                     if ((now_us - s_last_interaction_us) > ((int64_t)UI_IDLE_TIMEOUT_SECONDS * 1000000LL)) {
                         s_is_idle = true;
                         lv_scr_load(s_scr_idle);
@@ -352,6 +465,7 @@ void ui_display_init(void) {
     s_disp_drv.hor_res = UI_LCD_H_RES;
     s_disp_drv.ver_res = UI_LCD_V_RES;
     s_disp_drv.flush_cb = lvgl_flush_cb;
+    s_disp_drv.wait_cb = lvgl_wait_cb;
     s_disp_drv.draw_buf = &disp_buf;
     s_disp_drv.user_data = s_panel_handle;
     lv_disp_drv_register(&s_disp_drv);
@@ -361,8 +475,12 @@ void ui_display_init(void) {
     lv_indev_drv_init(&indev_drv);
     indev_drv.type = LV_INDEV_TYPE_POINTER;
     indev_drv.read_cb = lvgl_touch_read_cb;
+    indev_drv.scroll_limit = 24;
     indev_drv.long_press_time = 1500; // Nhấn giữ 1.5s để kích hoạt xóa thiết bị
-    lv_indev_drv_register(&indev_drv);
+    lv_indev_t *indev = lv_indev_drv_register(&indev_drv);
+    if (indev && indev->driver && indev->driver->read_timer) {
+        lv_timer_set_period(indev->driver->read_timer, 15);
+    }
 
     // 5. Cấu hình định thời 5ms cho LVGL Tick bằng esp_timer
     const esp_timer_create_args_t periodic_timer_args = {
@@ -377,6 +495,7 @@ void ui_display_init(void) {
     s_scr_splash = ui_screen_splash_init();
     s_scr_idle = ui_screen_idle_init();
     s_scr_dash = ui_screen_dashboard_init();
+    s_scr_prov = NULL;
     ui_voice_overlay_init();
 
     // Mặc định nạp màn hình Splash và đặt độ sáng đèn nền 100%
@@ -389,8 +508,8 @@ void ui_display_init(void) {
     thread_commissioner_set_discovery_callback(ui_display_notify_discovery);
     thread_commissioner_set_pair_result_callback(ui_display_notify_pair_result);
 
-    // 7. Tạo GUI Task trên Core 0 (độ ưu tiên 4, Stack 8KB cấp phát trong Octal PSRAM)
-    xTaskCreatePinnedToCoreWithCaps(ui_display_task, "ui_display_task", 8192, NULL, 4, NULL, 0, MALLOC_CAP_SPIRAM);
+    // 7. Tạo GUI Task trên Core 0 (độ ưu tiên 4, Stack 6KB trong Internal SRAM tránh rủi ro PSRAM task stack)
+    xTaskCreatePinnedToCore(ui_display_task, "ui_display_task", 6144, NULL, 4, NULL, 0);
 
     ESP_LOGI(TAG, "UI Display Component successfully initialized and running!");
 }
@@ -398,13 +517,12 @@ void ui_display_init(void) {
 void ui_display_show_voice_overlay(void) {
     if (!s_ui_event_queue) return;
     ui_event_msg_t msg = {.type = UI_EVT_VOICE_SHOW};
-    xQueueSend(s_ui_event_queue, &msg, 0);
+    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(50));
 }
 
 void ui_display_update_audio_rms(uint16_t rms_level) {
-    if (!s_ui_event_queue) return;
-    ui_event_msg_t msg = {.type = UI_EVT_VOICE_RMS, .data.rms = rms_level};
-    xQueueSend(s_ui_event_queue, &msg, 0);
+    s_latest_voice_rms = rms_level;
+    s_voice_rms_dirty = true;
 }
 
 void ui_display_notify_command_executed(const char *cmd_name, uint32_t latency_ms) {
@@ -417,19 +535,19 @@ void ui_display_notify_command_executed(const char *cmd_name, uint32_t latency_m
         msg.data.cmd.cmd_name[0] = '\0';
     }
     msg.data.cmd.latency = latency_ms;
-    xQueueSend(s_ui_event_queue, &msg, 0);
+    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(20));
 }
 
 void ui_display_notify_cloud_speaking(void) {
     if (!s_ui_event_queue) return;
     ui_event_msg_t msg = {.type = UI_EVT_CLOUD_SPEAKING};
-    xQueueSend(s_ui_event_queue, &msg, 0);
+    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(20));
 }
 
 void ui_display_hide_voice_overlay(void) {
     if (!s_ui_event_queue) return;
     ui_event_msg_t msg = {.type = UI_EVT_VOICE_HIDE};
-    xQueueSend(s_ui_event_queue, &msg, 0);
+    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(50));
 }
 
 bool ui_display_is_idle(void) {
@@ -460,6 +578,16 @@ void ui_display_trigger_finish(void) {
     }
 }
 
+void ui_display_set_wake_callback(ui_display_wake_cb_t cb) {
+    s_wake_cb = cb;
+}
+
+void ui_display_trigger_wake(void) {
+    if (s_wake_cb) {
+        s_wake_cb();
+    }
+}
+
 void ui_display_notify_discovery(commissioner_dev_type_t type, const char *name, const char *id_str, int8_t rssi) {
     if (!s_ui_event_queue) return;
     ui_event_msg_t msg;
@@ -476,7 +604,7 @@ void ui_display_notify_discovery(commissioner_dev_type_t type, const char *name,
         msg.data.discovery.id_str[0] = '\0';
     }
     msg.data.discovery.rssi = rssi;
-    xQueueSend(s_ui_event_queue, &msg, 0);
+    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(20));
 }
 
 void ui_display_notify_pair_result(bool success, const char *id_str) {
@@ -489,7 +617,7 @@ void ui_display_notify_pair_result(bool success, const char *id_str) {
     } else {
         msg.data.pair_result.id_str[0] = '\0';
     }
-    xQueueSend(s_ui_event_queue, &msg, 0);
+    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(50));
 }
 
 void ui_display_update_boot_progress(uint8_t percent, const char *status_msg) {
@@ -508,5 +636,5 @@ void ui_display_update_boot_progress(uint8_t percent, const char *status_msg) {
 void ui_display_finish_splash(void) {
     if (!s_ui_event_queue) return;
     ui_event_msg_t msg = {.type = UI_EVT_BOOT_FINISH};
-    xQueueSend(s_ui_event_queue, &msg, 0);
+    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(50));
 }

@@ -17,6 +17,7 @@ static const char *TAG = "gateway_state";
 #define NVS_KEY_REG_DIMMER  "reg_dimmer"
 #define NVS_KEY_REG_SENSOR  "reg_sensor"
 #define NVS_KEY_LAST_BRI    "last_bri"
+#define NVS_KEY_TOOL_VFB    "tool_vfb"
 
 static gateway_device_state_t s_device_state = {
     .relay_registered = false,
@@ -35,6 +36,7 @@ static gateway_device_state_t s_device_state = {
     .humidity = 0.0f,
     .light_lux = 0,
     .sensor_valid = false,
+    .tool_voice_feedback = false,
 };
 
 static SemaphoreHandle_t s_state_mutex = NULL;
@@ -87,6 +89,39 @@ static uint8_t load_last_brightness_nvs(void) {
     return bri;
 }
 
+static void save_tool_voice_feedback_nvs_internal(bool enabled) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_STATE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, NVS_KEY_TOOL_VFB, enabled ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void save_tool_voice_feedback_deferred(void *pvParameter1, uint32_t ulParameter2) {
+    (void)ulParameter2;
+    bool enabled = ((uintptr_t)pvParameter1 != 0);
+    save_tool_voice_feedback_nvs_internal(enabled);
+}
+
+static void save_tool_voice_feedback_nvs(bool enabled) {
+    if (esp_ptr_external_ram(&enabled)) {
+        xTimerPendFunctionCall(save_tool_voice_feedback_deferred, (void *)(uintptr_t)(enabled ? 1 : 0), 0, pdMS_TO_TICKS(100));
+    } else {
+        save_tool_voice_feedback_nvs_internal(enabled);
+    }
+}
+
+static bool load_tool_voice_feedback_nvs(void) {
+    nvs_handle_t h;
+    uint8_t val = 0; // Mặc định tắt (Im lặng khi thành công)
+    if (nvs_open(NVS_NS_STATE, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, NVS_KEY_TOOL_VFB, &val);
+        nvs_close(h);
+    }
+    return (val != 0);
+}
+
 void gateway_state_manager_init(void) {
     if (s_state_mutex == NULL) {
         s_state_mutex = xSemaphoreCreateMutex();
@@ -97,6 +132,7 @@ void gateway_state_manager_init(void) {
     device_registry_get_registered(&reg_r, &reg_d, &reg_s);
 
     uint8_t last_bri = load_last_brightness_nvs();
+    bool tool_vfb = load_tool_voice_feedback_nvs();
 
     if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         s_device_state.relay_registered = reg_r;
@@ -110,11 +146,12 @@ void gateway_state_manager_init(void) {
         s_device_state.mesh_node_count = (reg_r ? 1 : 0) + (reg_d ? 1 : 0) + (reg_s ? 1 : 0);
 
         s_device_state.dimmer_last_brightness = last_bri;
+        s_device_state.tool_voice_feedback = tool_vfb;
         xSemaphoreGive(s_state_mutex);
     }
 
-    ESP_LOGI(TAG, "Gateway State Manager initialized (Registered Nodes: Relay=%d, Dimmer=%d, Sensor=%d, LastBri=%u%%)",
-             reg_r, reg_d, reg_s, last_bri);
+    ESP_LOGI(TAG, "Gateway State Manager initialized (Registered Nodes: Relay=%d, Dimmer=%d, Sensor=%d, LastBri=%u%%, VoiceFB=%d)",
+             reg_r, reg_d, reg_s, last_bri, tool_vfb);
 }
 
 uint8_t gateway_state_get_registered_node_count(void) {
@@ -323,6 +360,39 @@ void gateway_state_set_node_presence(bool relay_online, bool dimmer_online, bool
     }
 }
 
+void gateway_state_set_single_node_online(const char *dev_type, bool online) {
+    if (dev_type == NULL) return;
+    bool changed = false;
+    gateway_device_state_t copy;
+
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (strstr(dev_type, "relay") != NULL) {
+            if (s_device_state.relay_node_online != online) {
+                s_device_state.relay_node_online = online;
+                changed = true;
+            }
+        } else if (strstr(dev_type, "dimmer") != NULL) {
+            if (s_device_state.dimmer_node_online != online) {
+                s_device_state.dimmer_node_online = online;
+                changed = true;
+            }
+        } else if (strstr(dev_type, "sensor") != NULL) {
+            if (s_device_state.sensor_node_online != online) {
+                s_device_state.sensor_node_online = online;
+                changed = true;
+            }
+        }
+        memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
+        xSemaphoreGive(s_state_mutex);
+    }
+
+    if (changed) {
+        ESP_LOGI(TAG, "Mesh Node Presence Changed (%s=%d): Relay=%d, Dimmer=%d, Sensor=%d",
+                 dev_type, online, copy.relay_node_online, copy.dimmer_node_online, copy.sensor_node_online);
+        notify_state_changed(&copy);
+    }
+}
+
 void gateway_state_set_mesh_count(uint8_t count) {
     bool changed = false;
     gateway_device_state_t copy;
@@ -357,6 +427,41 @@ void gateway_state_set_light(uint16_t lux) {
         xSemaphoreGive(s_state_mutex);
     }
     notify_state_changed(&copy);
+}
+
+bool gateway_state_get_tool_voice_feedback(void) {
+    bool enabled = false;
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        enabled = s_device_state.tool_voice_feedback;
+        xSemaphoreGive(s_state_mutex);
+    } else {
+        enabled = s_device_state.tool_voice_feedback;
+    }
+    return enabled;
+}
+
+void gateway_state_set_tool_voice_feedback(bool enabled) {
+    bool changed = false;
+    gateway_device_state_t copy;
+
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (s_device_state.tool_voice_feedback != enabled) {
+            changed = true;
+            s_device_state.tool_voice_feedback = enabled;
+        }
+        memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
+        xSemaphoreGive(s_state_mutex);
+    } else if (s_device_state.tool_voice_feedback != enabled) {
+        changed = true;
+        s_device_state.tool_voice_feedback = enabled;
+        memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
+    }
+
+    if (changed) {
+        save_tool_voice_feedback_nvs(enabled);
+        ESP_LOGI(TAG, "Tool Voice Feedback setting updated: %s", enabled ? "ON (No-Mute)" : "OFF (Silent)");
+        notify_state_changed(&copy);
+    }
 }
 
 void gateway_state_register_callback(gateway_state_change_cb_t cb) {

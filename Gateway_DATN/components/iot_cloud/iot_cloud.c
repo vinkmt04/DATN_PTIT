@@ -12,6 +12,7 @@
 #include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_timer.h"
 #include <string.h>
 #include <stdio.h>
@@ -22,6 +23,8 @@ static const char *TAG = "iot_cloud";
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static volatile bool s_is_connected = false;
 static volatile bool s_mqtt_started = false;
+static volatile bool s_force_republish = false;
+static SemaphoreHandle_t s_pub_mutex = NULL;
 
 static void on_gateway_state_changed(const gateway_device_state_t *new_state) {
     if (!s_is_connected || !s_mqtt_client) return;
@@ -30,6 +33,9 @@ static void on_gateway_state_changed(const gateway_device_state_t *new_state) {
 
 void iot_cloud_publish_telemetry_now(void) {
     if (!s_is_connected || !s_mqtt_client) return;
+    if (s_pub_mutex && xSemaphoreTake(s_pub_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return;
+    }
 
     gateway_device_state_t st;
     gateway_state_get(&st);
@@ -37,6 +43,7 @@ void iot_cloud_publish_telemetry_now(void) {
     static int s_last_dimmer_status = -1;
     static int s_last_dimmer_bri = -1;
     static int s_last_relay_status = -1;
+    static bool s_last_sensor_ok = false;
     static float s_last_temp = -999.0f;
     static float s_last_hum = -999.0f;
     static int64_t s_last_pub_ms = 0;
@@ -45,29 +52,37 @@ void iot_cloud_publish_telemetry_now(void) {
     int cur_dimmer_status = st.dimmer_on ? 1 : 0;
     int cur_dimmer_bri = st.dimmer_brightness;
     int cur_relay_status = st.relay_on ? 1 : 0;
+    bool sensor_ok = (st.sensor_registered && st.sensor_node_online && st.sensor_valid);
 
     bool state_identical = (cur_dimmer_status == s_last_dimmer_status &&
                             cur_dimmer_bri == s_last_dimmer_bri &&
                             cur_relay_status == s_last_relay_status &&
-                            (st.sensor_valid ? (fabsf(st.temperature - s_last_temp) < 0.15f &&
-                                                fabsf(st.humidity - s_last_hum) < 0.8f) : true));
+                            sensor_ok == s_last_sensor_ok &&
+                            (sensor_ok ? (fabsf(st.temperature - s_last_temp) < 0.15f &&
+                                          fabsf(st.humidity - s_last_hum) < 0.8f) : true));
 
-    // Khử bản tin trùng lặp: Nếu trạng thái hoàn toàn không đổi thì không cần đẩy lại lên ThingsBoard
-    if (s_last_pub_ms > 0 && state_identical) {
+    // Khử bản tin trùng lặp: Nếu trạng thái hoàn toàn không đổi thì không cần đẩy lại lên ThingsBoard (trừ khi vừa reconnect MQTT)
+    if (!s_force_republish && s_last_pub_ms > 0 && state_identical) {
+        if (s_pub_mutex) xSemaphoreGive(s_pub_mutex);
         return;
     }
+    s_force_republish = false;
 
     s_last_dimmer_status = cur_dimmer_status;
     s_last_dimmer_bri = cur_dimmer_bri;
     s_last_relay_status = cur_relay_status;
-    if (st.sensor_valid) {
+    s_last_sensor_ok = sensor_ok;
+    if (sensor_ok) {
         s_last_temp = st.temperature;
         s_last_hum = st.humidity;
     }
     s_last_pub_ms = now_ms;
 
     cJSON *root = cJSON_CreateObject();
-    if (!root) return;
+    if (!root) {
+        if (s_pub_mutex) xSemaphoreGive(s_pub_mutex);
+        return;
+    }
 
 #if GATEWAY_ENABLE_DIMMER
     cJSON_AddNumberToObject(root, "dimmer_status", st.dimmer_on ? 1 : 0);
@@ -79,7 +94,7 @@ void iot_cloud_publish_telemetry_now(void) {
 #endif
 
 #if GATEWAY_ENABLE_DHT11
-    if (st.sensor_valid) {
+    if (sensor_ok) {
         cJSON_AddNumberToObject(root, "temperature", (double)st.temperature);
         cJSON_AddNumberToObject(root, "humidity", (double)st.humidity);
     }
@@ -87,11 +102,16 @@ void iot_cloud_publish_telemetry_now(void) {
 
     char *json_str = cJSON_PrintUnformatted(root);
     if (json_str) {
-        esp_mqtt_client_publish(s_mqtt_client, "v1/devices/me/telemetry", json_str, 0, 0, 0);
-        ESP_LOGI(TAG, "Published Telemetry to ThingsBoard: %s", json_str);
+        int msg_id = esp_mqtt_client_enqueue(s_mqtt_client, "v1/devices/me/telemetry", json_str, 0, 0, 0, true);
+        if (msg_id >= 0) {
+            ESP_LOGI(TAG, "Queued Telemetry to ThingsBoard: %s", json_str);
+        } else {
+            ESP_LOGW(TAG, "Failed to enqueue Telemetry (err=%d)", msg_id);
+        }
         free(json_str);
     }
     cJSON_Delete(root);
+    if (s_pub_mutex) xSemaphoreGive(s_pub_mutex);
 }
 
 static void handle_rpc_request(const char *topic, const char *data, size_t data_len) {
@@ -127,7 +147,7 @@ static void handle_rpc_request(const char *topic, const char *data, size_t data_
             }
 
             mesh_controller_set_dimmer(status == 1, (uint8_t)brightness);
-            esp_mqtt_client_publish(s_mqtt_client, rpc_response_topic, "{\"result\":\"ok\"}", 0, 1, 0);
+            esp_mqtt_client_enqueue(s_mqtt_client, rpc_response_topic, "{\"result\":\"ok\"}", 0, 1, 0, true);
         }
 #endif
 #if GATEWAY_ENABLE_RELAY
@@ -144,7 +164,7 @@ static void handle_rpc_request(const char *topic, const char *data, size_t data_
             }
 
             mesh_controller_set_relay(status == 1);
-            esp_mqtt_client_publish(s_mqtt_client, rpc_response_topic, "{\"result\":\"ok\"}", 0, 1, 0);
+            esp_mqtt_client_enqueue(s_mqtt_client, rpc_response_topic, "{\"result\":\"ok\"}", 0, 1, 0, true);
         }
 #endif
         // 3. Lấy trạng thái hiện tại
@@ -160,7 +180,7 @@ static void handle_rpc_request(const char *topic, const char *data, size_t data_
             cJSON_AddNumberToObject(resp, "relay_status", st.relay_on ? 1 : 0);
 #endif
 #if GATEWAY_ENABLE_DHT11
-            if (st.sensor_valid) {
+            if (st.sensor_registered && st.sensor_node_online && st.sensor_valid) {
                 cJSON_AddNumberToObject(resp, "temperature", st.temperature);
                 cJSON_AddNumberToObject(resp, "humidity", st.humidity);
             }
@@ -168,7 +188,7 @@ static void handle_rpc_request(const char *topic, const char *data, size_t data_
 
             char *resp_str = cJSON_PrintUnformatted(resp);
             if (resp_str) {
-                esp_mqtt_client_publish(s_mqtt_client, rpc_response_topic, resp_str, 0, 1, 0);
+                esp_mqtt_client_enqueue(s_mqtt_client, rpc_response_topic, resp_str, 0, 1, 0, true);
                 free(resp_str);
             }
             cJSON_Delete(resp);
@@ -209,7 +229,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         // Đăng ký RPC điều khiển từ Dashboard ThingsBoard
         esp_mqtt_client_subscribe(s_mqtt_client, "v1/devices/me/rpc/request/+", 1);
 
-        // Đẩy bản tin Telemetry đầu tiên
+        // Đẩy bản tin Telemetry đầu tiên (ép gửi lại sau mỗi lần kết nối/kết nối lại MQTT)
+        s_force_republish = true;
         iot_cloud_publish_telemetry_now();
         break;
 
@@ -246,15 +267,16 @@ static void on_wifi_ip_event(void *arg, esp_event_base_t base, int32_t event_id,
     } else if (base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         s_is_connected = false;
         if (s_mqtt_client && s_mqtt_started) {
-            ESP_LOGW(TAG, "Wi-Fi disconnected -> Pausing ThingsBoard MQTT client...");
-            esp_mqtt_client_stop(s_mqtt_client);
-            s_mqtt_started = false;
+            ESP_LOGW(TAG, "Wi-Fi disconnected -> Waiting for auto-reconnect (keeping MQTT client active)");
         }
     }
 }
 
 void iot_cloud_init(void) {
     ESP_LOGI(TAG, "Initializing ThingsBoard IoT Cloud Client (Event-Driven)...");
+    if (s_pub_mutex == NULL) {
+        s_pub_mutex = xSemaphoreCreateMutex();
+    }
 
     // Đăng ký nhận sự kiện thay đổi trạng thái từ Gateway State Manager
     gateway_state_register_callback(on_gateway_state_changed);
@@ -262,7 +284,7 @@ void iot_cloud_init(void) {
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker.address.uri = THINGSBOARD_BROKER_URI,
         .credentials.username = THINGSBOARD_ACCESS_TOKEN,
-        .task.stack_size = 3072,
+        .task.stack_size = 5120,
         .task.priority = 3,
     };
 

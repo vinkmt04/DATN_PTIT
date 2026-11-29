@@ -2,6 +2,7 @@
 #include "ui_theme.h"
 #include "ui_display.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -22,14 +23,35 @@ static uint16_t s_target_rms = 0;
 static const uint8_t s_base_wave_h[NUM_WAVE_BARS] = { 12, 28, 16, 42, 24, 38, 18, 32, 14 };
 
 static void finish_touch_event_cb(lv_event_t *e) {
+    (void)e;
+    static int64_t s_last_finish_us = 0;
+    int64_t now_us = esp_timer_get_time();
+    if ((now_us - s_last_finish_us) < 400000LL) {
+        return;
+    }
+    s_last_finish_us = now_us;
+    ui_display_swallow_touch_until_release();
+    if (s_btn_finish) {
+        lv_obj_add_flag(s_btn_finish, LV_OBJ_FLAG_HIDDEN);
+    }
+    ui_voice_overlay_set_status("Đang gửi câu lệnh...", UI_COLOR_SIRI_CYAN);
     ESP_LOGI(TAG, "Touch UI: Người dùng chạm 'Gửi ngay' -> Chốt câu tức thì!");
     ui_display_trigger_finish();
 }
 
 static void abort_touch_event_cb(lv_event_t *e) {
+    (void)e;
+    static int64_t s_last_abort_us = 0;
+    int64_t now_us = esp_timer_get_time();
+    if ((now_us - s_last_abort_us) < 400000LL) {
+        return;
+    }
+    s_last_abort_us = now_us;
+    ui_display_swallow_touch_until_release();
     ESP_LOGI(TAG, "Touch UI: Người dùng chạm 'Hủy' -> Hủy tương tác giọng nói!");
     ui_display_trigger_abort();
     ui_voice_overlay_hide();
+    ui_display_hide_voice_overlay();
 }
 
 static void anim_timer_cb(lv_timer_t *timer) {
@@ -80,6 +102,7 @@ void ui_voice_overlay_init(void) {
     lv_obj_set_style_border_width(wave_container, 0, 0);
     lv_obj_set_style_pad_all(wave_container, 0, 0);
     lv_obj_clear_flag(wave_container, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(wave_container, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_flex_flow(wave_container, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(wave_container, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(wave_container, 6, 0);
@@ -114,19 +137,20 @@ void ui_voice_overlay_init(void) {
 
     // 3. Hộp chứa 2 nút cảm ứng đáy: [Gửi ngay] (xanh dương) & [Hủy] (xám)
     lv_obj_t *bottom_btn_box = lv_obj_create(s_overlay_container);
-    lv_obj_set_size(bottom_btn_box, 240, 42);
-    lv_obj_align(bottom_btn_box, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_obj_set_size(bottom_btn_box, 280, 60);
+    lv_obj_align(bottom_btn_box, LV_ALIGN_BOTTOM_MID, 0, -4);
     lv_obj_set_style_bg_opa(bottom_btn_box, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(bottom_btn_box, 0, 0);
     lv_obj_set_style_pad_all(bottom_btn_box, 0, 0);
     lv_obj_clear_flag(bottom_btn_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(bottom_btn_box, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_flex_flow(bottom_btn_box, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(bottom_btn_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(bottom_btn_box, 14, 0);
+    lv_obj_set_style_pad_column(bottom_btn_box, 16, 0);
 
     // Nút "Gửi ngay" - Chữ màu xanh dương, hoàn toàn không khung viền
     s_btn_finish = lv_btn_create(bottom_btn_box);
-    lv_obj_set_size(s_btn_finish, 110, 36);
+    lv_obj_set_size(s_btn_finish, 130, 52);
     lv_obj_set_style_bg_opa(s_btn_finish, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_btn_finish, 0, 0);
     lv_obj_set_style_shadow_width(s_btn_finish, 0, 0);
@@ -134,7 +158,8 @@ void ui_voice_overlay_init(void) {
     lv_obj_set_style_pad_all(s_btn_finish, 0, 0);
     lv_obj_set_style_bg_opa(s_btn_finish, LV_OPA_20, LV_STATE_PRESSED);
     lv_obj_set_style_bg_color(s_btn_finish, lv_color_hex(0x38BDF8), LV_STATE_PRESSED);
-    lv_obj_add_event_cb(s_btn_finish, finish_touch_event_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_ext_click_area(s_btn_finish, 6);
+    lv_obj_add_event_cb(s_btn_finish, finish_touch_event_cb, LV_EVENT_PRESSED, NULL);
 
     lv_obj_t *lbl_finish = lv_label_create(s_btn_finish);
     lv_obj_center(lbl_finish);
@@ -144,7 +169,7 @@ void ui_voice_overlay_init(void) {
 
     // Nút "Hủy" - Chữ màu xám xám, hoàn toàn không khung viền
     s_btn_abort = lv_btn_create(bottom_btn_box);
-    lv_obj_set_size(s_btn_abort, 90, 36);
+    lv_obj_set_size(s_btn_abort, 120, 52);
     lv_obj_set_style_bg_opa(s_btn_abort, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_btn_abort, 0, 0);
     lv_obj_set_style_shadow_width(s_btn_abort, 0, 0);
@@ -152,7 +177,8 @@ void ui_voice_overlay_init(void) {
     lv_obj_set_style_pad_all(s_btn_abort, 0, 0);
     lv_obj_set_style_bg_opa(s_btn_abort, LV_OPA_20, LV_STATE_PRESSED);
     lv_obj_set_style_bg_color(s_btn_abort, lv_color_white(), LV_STATE_PRESSED);
-    lv_obj_add_event_cb(s_btn_abort, abort_touch_event_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_ext_click_area(s_btn_abort, 6);
+    lv_obj_add_event_cb(s_btn_abort, abort_touch_event_cb, LV_EVENT_PRESSED, NULL);
 
     lv_obj_t *lbl_abort = lv_label_create(s_btn_abort);
     lv_obj_center(lbl_abort);
@@ -181,7 +207,7 @@ void ui_voice_overlay_show(void) {
             lv_obj_set_height(s_wave_bars[i], s_base_wave_h[i]);
         }
     }
-    lv_label_set_text(s_lbl_status, "Đang lắng nghe 'Hey Cherry'...");
+    lv_label_set_text(s_lbl_status, "Đang lắng nghe...");
     lv_obj_set_style_text_color(s_lbl_status, UI_COLOR_STANDBY_TEXT, 0);
     // Giữ giao diện tĩnh hoàn toàn (Static Overlay), KHÔNG chạy animation timer khi thu âm
     if (s_anim_timer) {

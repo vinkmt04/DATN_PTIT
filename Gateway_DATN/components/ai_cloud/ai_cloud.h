@@ -29,6 +29,9 @@ void ai_cloud_send_audio_chunk(const uint8_t *data, size_t size);
 // Báo hiệu đã nói xong để Live API chốt câu lệnh và trả lời (fallback tự động)
 void ai_cloud_end_turn(void);
 
+// Báo hiệu chốt lượt tự động sau khi xả buffer Model 2 (giữ nguyên kiểm tra Server VAD)
+void ai_cloud_end_turn_buffered_auto(void);
+
 // Báo hiệu người dùng bấm nút gửi ngay trên màn hình (luôn chốt phản hồi)
 void ai_cloud_end_turn_manual(void);
 

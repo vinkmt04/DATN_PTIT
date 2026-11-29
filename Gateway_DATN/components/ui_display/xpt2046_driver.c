@@ -1,9 +1,13 @@
 #include "xpt2046_driver.h"
 #include "ui_display.h"
 #include "esp_log.h"
+#include "esp_attr.h"
+#include "esp_timer.h"
+#include "esp_rom_sys.h"
 #include "driver/spi_master.h"
 #include "driver/gpio.h"
 #include <stdlib.h>
+#include <string.h>
 
 static const char *TAG = "xpt2046_driver";
 
@@ -23,8 +27,15 @@ static spi_device_handle_t s_spi_touch = NULL;
 #define CALIB_BR_X   510
 #define CALIB_BR_Y   640
 
-#define CMD_READ_X      0x90 // Lệnh đọc kênh X (12-bit)
-#define CMD_READ_Y      0xD0 // Lệnh đọc kênh Y (12-bit)
+#define CMD_READ_X_ACTIVE 0x91 // PD1:PD0 = 01 -> Giữ MOSFET cấp nguồn trục X & ADC bật liên tục
+#define CMD_READ_Y_ACTIVE 0xD1 // PD1:PD0 = 01 -> Giữ MOSFET cấp nguồn trục Y & ADC bật liên tục
+#define CMD_REARM_PENIRQ  0x90 // PD1:PD0 = 00 -> Tắt ADC và bật lại mạch so sánh PENIRQ
+
+static DRAM_ATTR uint8_t s_spi_tx[3];
+static DRAM_ATTR uint8_t s_spi_rx[3];
+static DRAM_ATTR spi_transaction_t s_spi_trans;
+
+static uint16_t xpt2046_spi_cmd(uint8_t cmd);
 
 esp_err_t xpt2046_driver_init(void) {
     ESP_LOGI(TAG, "Initializing SPI3 bus for XPT2046 Touch (CLK:%d, DIN:%d, DO:%d, CS:%d, IRQ:%d)",
@@ -55,9 +66,9 @@ esp_err_t xpt2046_driver_init(void) {
         return ret;
     }
 
-    // 3. Thêm thiết bị XPT2046 vào SPI3
+    // 3. Thêm thiết bị XPT2046 vào SPI3 (1 MHz chống nhiễu xung trên dây nối)
     spi_device_interface_config_t devcfg = {
-        .clock_speed_hz = 2 * 1000 * 1000, // 2 MHz
+        .clock_speed_hz = 1 * 1000 * 1000, // 1 MHz
         .mode = 0,
         .spics_io_num = TOUCH_PIN_CS,
         .queue_size = 1,
@@ -68,67 +79,96 @@ esp_err_t xpt2046_driver_init(void) {
         return ret;
     }
 
-    ESP_LOGI(TAG, "XPT2046 Touch Driver initialized successfully on SPI3 @ 2MHz");
+    xpt2046_spi_cmd(CMD_REARM_PENIRQ);
+    ESP_LOGI(TAG, "XPT2046 Touch Driver initialized successfully on SPI3 @ 1MHz");
     return ESP_OK;
+}
+
+bool xpt2046_is_irq_active(void) {
+    return (gpio_get_level(TOUCH_PIN_IRQ) == 0);
 }
 
 static uint16_t xpt2046_spi_cmd(uint8_t cmd) {
     if (!s_spi_touch) return 0;
 
-    uint8_t tx_data[3] = {cmd, 0x00, 0x00};
-    uint8_t rx_data[3] = {0};
+    s_spi_tx[0] = cmd;
+    s_spi_tx[1] = 0x00;
+    s_spi_tx[2] = 0x00;
+    s_spi_rx[0] = 0x00;
+    s_spi_rx[1] = 0x00;
+    s_spi_rx[2] = 0x00;
 
-    spi_transaction_t t = {
-        .length = 24, // 3 bytes * 8
-        .tx_buffer = tx_data,
-        .rx_buffer = rx_data,
-    };
+    memset(&s_spi_trans, 0, sizeof(s_spi_trans));
+    s_spi_trans.length = 24; // 3 bytes * 8
+    s_spi_trans.tx_buffer = s_spi_tx;
+    s_spi_trans.rx_buffer = s_spi_rx;
 
-    if (spi_device_transmit(s_spi_touch, &t) != ESP_OK) {
+    if (spi_device_polling_transmit(s_spi_touch, &s_spi_trans) != ESP_OK) {
         return 0;
     }
 
     // Dữ liệu 12-bit ADC trả về ở byte 1 và byte 2
-    uint16_t raw_val = ((uint16_t)rx_data[1] << 8) | rx_data[2];
+    uint16_t raw_val = ((uint16_t)s_spi_rx[1] << 8) | s_spi_rx[2];
     raw_val >>= 3; // Shift chuẩn 12-bit
     return raw_val & 0x0FFF;
 }
 
-bool xpt2046_read_raw(uint16_t *raw_x, uint16_t *raw_y) {
-    // Nếu chân IRQ ở mức HIGH (1), tức là không có chạm
-    if (gpio_get_level(TOUCH_PIN_IRQ) != 0) {
-        return false;
-    }
-
-    // Đọc mẫu 3 lần để áp dụng bộ lọc trung vị (Median Filter)
-    uint16_t samples_x[3];
-    uint16_t samples_y[3];
-
-    for (int i = 0; i < 3; i++) {
-        samples_x[i] = xpt2046_spi_cmd(CMD_READ_X);
-        samples_y[i] = xpt2046_spi_cmd(CMD_READ_Y);
-    }
-
-    // Sắp xếp tìm giá trị trung vị
-    for (int i = 0; i < 2; i++) {
-        for (int j = i + 1; j < 3; j++) {
-            if (samples_x[i] > samples_x[j]) {
-                uint16_t tmp = samples_x[i];
-                samples_x[i] = samples_x[j];
-                samples_x[j] = tmp;
-            }
-            if (samples_y[i] > samples_y[j]) {
-                uint16_t tmp = samples_y[i];
-                samples_y[i] = samples_y[j];
-                samples_y[j] = tmp;
+static void sort_u16_samples(uint16_t *arr, size_t n) {
+    for (size_t i = 0; i < n - 1; i++) {
+        for (size_t j = i + 1; j < n; j++) {
+            if (arr[i] > arr[j]) {
+                uint16_t tmp = arr[i];
+                arr[i] = arr[j];
+                arr[j] = tmp;
             }
         }
     }
+}
 
-    uint16_t med_x = samples_x[1];
-    uint16_t med_y = samples_y[1];
+bool xpt2046_read_raw(uint16_t *raw_x, uint16_t *raw_y) {
+    // Nếu chân IRQ ở mức HIGH (1), không có chạm -> định kỳ mỗi 5s bật lại PENIRQ bằng lệnh PD1:PD0=00
+    if (gpio_get_level(TOUCH_PIN_IRQ) != 0) {
+        static int64_t s_last_rearm_us = 0;
+        int64_t now_us = esp_timer_get_time();
+        if ((now_us - s_last_rearm_us) >= 5000000LL) {
+            s_last_rearm_us = now_us;
+            xpt2046_spi_cmd(CMD_REARM_PENIRQ);
+        }
+        return false;
+    }
 
-    if (med_x < 100 || med_y < 100) {
+    // Lấy mẫu tách riêng từng trục với PD1:PD0=01 (giữ MOSFET & ADC bật liên tục)
+    uint16_t samples_x[5];
+    uint16_t samples_y[5];
+
+    xpt2046_spi_cmd(CMD_READ_X_ACTIVE);
+    esp_rom_delay_us(50);
+    for (int i = 0; i < 5; i++) {
+        samples_x[i] = xpt2046_spi_cmd(CMD_READ_X_ACTIVE);
+    }
+
+    xpt2046_spi_cmd(CMD_READ_Y_ACTIVE);
+    esp_rom_delay_us(50);
+    for (int i = 0; i < 5; i++) {
+        samples_y[i] = xpt2046_spi_cmd(CMD_READ_Y_ACTIVE);
+    }
+
+    // Tắt ADC và bật lại mạch so sánh PENIRQ trước khi kiểm tra lọc nhiễu / trả về
+    xpt2046_spi_cmd(CMD_REARM_PENIRQ);
+    esp_rom_delay_us(30);
+
+    sort_u16_samples(samples_x, 5);
+    sort_u16_samples(samples_y, 5);
+
+    // Kiểm tra độ trải trên 3 mẫu lõi ở giữa (bỏ qua 2 mẫu cực trị đầu/cuối nếu dính gai nhiễu)
+    if ((samples_x[3] - samples_x[1]) > 450 || (samples_y[3] - samples_y[1]) > 450) {
+        return false;
+    }
+
+    uint16_t med_x = samples_x[2];
+    uint16_t med_y = samples_y[2];
+
+    if (med_x < 100 || med_y < 100 || med_x >= 4000 || med_y >= 4000) {
         return false;
     }
 

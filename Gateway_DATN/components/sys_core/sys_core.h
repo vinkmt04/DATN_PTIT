@@ -25,6 +25,12 @@ void sys_core_set_voice_busy_check(sys_core_is_busy_cb_t cb);
 // Xóa thông tin Wi-Fi và khởi động lại vào chế độ SoftAP cấu hình
 void sys_core_reset_wifi(void);
 
+// Kiểm tra và quản lý trạng thái SoftAP Provisioning QR
+bool sys_core_is_provisioning(void);
+void sys_core_cancel_provisioning(void);
+const char *sys_core_get_prov_qr_payload(void);
+const char *sys_core_get_prov_status_text(void);
+
 // Lấy địa chỉ IP dạng chuỗi (VD: "192.168.1.50")
 void sys_core_get_ip_str(char *out_str, size_t max_len);
 

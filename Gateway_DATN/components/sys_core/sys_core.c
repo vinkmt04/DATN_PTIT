@@ -46,8 +46,32 @@ static int s_retry_num = 0;
 static bool s_is_connected = false;
 static volatile bool s_wifi_connecting = false;
 static bool s_is_provisioned = false;
+static volatile bool s_is_provisioning_mode = false;
+static char s_prov_status_text[64] = "Quét mã QR bằng app ESP SoftAP";
 static TimerHandle_t s_reconnect_timer = NULL;
 static sys_core_is_busy_cb_t s_voice_busy_cb = NULL;
+
+#define NVS_SYS_WIFI_NS    "sys_wifi_cfg"
+#define NVS_KEY_FORCE_PROV "force_prov"
+
+static void set_force_prov_nvs(uint8_t val) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_SYS_WIFI_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, NVS_KEY_FORCE_PROV, val);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static uint8_t get_force_prov_nvs(void) {
+    nvs_handle_t h;
+    uint8_t val = 0;
+    if (nvs_open(NVS_SYS_WIFI_NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, NVS_KEY_FORCE_PROV, &val);
+        nvs_close(h);
+    }
+    return val;
+}
 
 static uint32_t calculate_backoff_ms(int retry) {
     if (retry <= 0) return 1000;  // Lần 1: 1s
@@ -62,8 +86,8 @@ void sys_core_set_voice_busy_check(sys_core_is_busy_cb_t cb) {
 
 static void wifi_reconnect_timer_cb(TimerHandle_t xTimer) {
     (void)xTimer;
-    if (s_is_connected || s_wifi_connecting) {
-        if (s_is_connected && s_reconnect_timer) {
+    if (s_is_provisioning_mode || s_is_connected || s_wifi_connecting) {
+        if ((s_is_connected || s_is_provisioning_mode) && s_reconnect_timer) {
             xTimerStop(s_reconnect_timer, 0);
         }
         return;
@@ -111,22 +135,29 @@ static void event_handler(void* arg, esp_event_base_t event_base,
         switch (event_id) {
             case WIFI_PROV_START:
                 ESP_LOGI(TAG, "Provisioning started");
+                snprintf(s_prov_status_text, sizeof(s_prov_status_text), "Đang chờ quét mã QR...");
                 break;
             case WIFI_PROV_CRED_RECV:
                 ESP_LOGI(TAG, "Received Wi-Fi credentials");
+                snprintf(s_prov_status_text, sizeof(s_prov_status_text), "Đang kết nối Wi-Fi mới...");
                 break;
             case WIFI_PROV_CRED_FAIL: {
                 wifi_prov_sta_fail_reason_t *reason = (wifi_prov_sta_fail_reason_t *)event_data;
                 ESP_LOGE(TAG, "Provisioning failed! Reason: %s",
                          (*reason == WIFI_PROV_STA_AUTH_ERROR) ? "AUTH_FAILED" : "NETWORK_NOT_FOUND");
+                snprintf(s_prov_status_text, sizeof(s_prov_status_text), "Sai mật khẩu, hãy thử lại!");
+                wifi_prov_mgr_reset_sm_state_on_failure();
                 break;
             }
             case WIFI_PROV_CRED_SUCCESS:
                 ESP_LOGI(TAG, "Provisioning successful");
+                set_force_prov_nvs(0);
                 s_is_provisioned = true;
+                snprintf(s_prov_status_text, sizeof(s_prov_status_text), "Kết nối Wi-Fi thành công!");
                 break;
             case WIFI_PROV_END:
                 ESP_LOGI(TAG, "Provisioning end");
+                s_is_provisioning_mode = false;
                 wifi_prov_mgr_deinit();
                 break;
             default:
@@ -135,6 +166,9 @@ static void event_handler(void* arg, esp_event_base_t event_base,
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_set_ps(WIFI_PS_NONE);
         esp_wifi_set_max_tx_power(68); // 17 dBm: giảm ~40% xung dòng đỉnh 3.3V, hạn chế gợn nguồn vào mic INMP441
+        if (s_is_provisioning_mode) {
+            return;
+        }
         s_wifi_connecting = true;
         esp_err_t err = esp_wifi_connect();
         if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
@@ -145,6 +179,10 @@ static void event_handler(void* arg, esp_event_base_t event_base,
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         s_is_connected = false;
         s_wifi_connecting = false;
+        if (s_is_provisioning_mode) {
+            ESP_LOGW(TAG, "Wi-Fi disconnected during provisioning -> letting wifi_prov_mgr handle state.");
+            return;
+        }
         wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
         uint32_t initial_delay = calculate_backoff_ms(s_retry_num);
         ESP_LOGW(TAG, "Wi-Fi disconnected (reason: %d). Sẽ tự động kết nối lại nhanh sau %lums...",
@@ -192,27 +230,57 @@ static void deferred_wifi_reset(void *pvParameter1, uint32_t ulParameter2) {
     (void)pvParameter1;
     (void)ulParameter2;
     ESP_LOGW(TAG, "Deferred Wi-Fi reset running in Timer Service task (DRAM stack)...");
-    wifi_prov_mgr_reset_provisioning();
-    nvs_flash_erase();
+    set_force_prov_nvs(1);
     esp_restart();
 }
 
 void sys_core_reset_wifi(void) {
-    ESP_LOGW(TAG, "Resetting Wi-Fi credentials and restarting to Provisioning mode...");
+    ESP_LOGW(TAG, "Entering SoftAP QR Provisioning mode (preserving Thread NVS & old Wi-Fi)...");
     int dummy = 0;
     if (esp_ptr_external_ram(&dummy)) {
         ESP_LOGI(TAG, "Caller stack is in PSRAM, deferring Wi-Fi reset to Timer Service task");
         if (xTimerPendFunctionCall(deferred_wifi_reset, NULL, 0, pdMS_TO_TICKS(500)) != pdPASS) {
             ESP_LOGE(TAG, "Failed to pend deferred_wifi_reset!");
-            wifi_prov_mgr_reset_provisioning();
-            nvs_flash_erase();
-            esp_restart();
         }
     } else {
-        wifi_prov_mgr_reset_provisioning();
-        nvs_flash_erase();
+        set_force_prov_nvs(1);
         esp_restart();
     }
+}
+
+static void deferred_cancel_provisioning(void *pvParameter1, uint32_t ulParameter2) {
+    (void)pvParameter1;
+    (void)ulParameter2;
+    ESP_LOGW(TAG, "Deferred cancel provisioning running in Timer Service task (DRAM stack)...");
+    set_force_prov_nvs(0);
+    wifi_prov_mgr_stop_provisioning();
+    esp_restart();
+}
+
+void sys_core_cancel_provisioning(void) {
+    ESP_LOGW(TAG, "Cancelling Wi-Fi provisioning and restarting...");
+    int dummy = 0;
+    if (esp_ptr_external_ram(&dummy)) {
+        if (xTimerPendFunctionCall(deferred_cancel_provisioning, NULL, 0, pdMS_TO_TICKS(500)) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to pend deferred_cancel_provisioning!");
+        }
+    } else {
+        set_force_prov_nvs(0);
+        wifi_prov_mgr_stop_provisioning();
+        esp_restart();
+    }
+}
+
+bool sys_core_is_provisioning(void) {
+    return s_is_provisioning_mode;
+}
+
+const char *sys_core_get_prov_qr_payload(void) {
+    return "{\"ver\":\"v1\",\"name\":\"PROV_Voice_Gateway\",\"pop\":\"12345678\",\"transport\":\"softap\"}";
+}
+
+const char *sys_core_get_prov_status_text(void) {
+    return s_prov_status_text;
 }
 
 static void *cjson_psram_malloc(size_t sz) {
@@ -240,6 +308,7 @@ void sys_core_platform_init(void) {
 
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGE(TAG, "NVS init failed (%s) -> erasing NVS partition!", esp_err_to_name(ret));
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
     }
@@ -284,6 +353,7 @@ void sys_core_init(void) {
     };
     ESP_ERROR_CHECK(wifi_prov_mgr_init(config));
 
+    uint8_t force_prov = get_force_prov_nvs();
     bool provisioned = false;
     ESP_ERROR_CHECK(wifi_prov_mgr_is_provisioned(&provisioned));
 
@@ -291,48 +361,54 @@ void sys_core_init(void) {
     memset(&wifi_cfg, 0, sizeof(wifi_cfg));
     esp_wifi_get_config(WIFI_IF_STA, &wifi_cfg);
 
-    // Nếu chưa provisioned HOẶC SSID hiện tại khác DEFAULT_WIFI_SSID ("Vinh") -> Tự động nạp Wi-Fi mặc định
-    if (!provisioned || strcmp((char *)wifi_cfg.sta.ssid, DEFAULT_WIFI_SSID) != 0) {
+    if (force_prov == 1) {
+        ESP_LOGW(TAG, "Force Provisioning flag detected in NVS -> Entering SoftAP QR Provisioning mode...");
+        provisioned = false;
+    } else if (!provisioned && wifi_cfg.sta.ssid[0] == '\0' && strcmp(DEFAULT_WIFI_SSID, "YOUR_WIFI_SSID") != 0) {
         ESP_LOGI(TAG, "Thiết lập Wi-Fi mặc định: SSID='%s'", DEFAULT_WIFI_SSID);
         memset(&wifi_cfg, 0, sizeof(wifi_cfg));
         strncpy((char *)wifi_cfg.sta.ssid, DEFAULT_WIFI_SSID, sizeof(wifi_cfg.sta.ssid));
         strncpy((char *)wifi_cfg.sta.password, DEFAULT_WIFI_PASS, sizeof(wifi_cfg.sta.password));
         wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-        
+
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
         provisioned = true;
     }
     s_is_provisioned = provisioned;
 
-    if (!provisioned) {
-        ESP_LOGI(TAG, "Starting Wi-Fi provisioning (SoftAP)...");
-        char service_name[] = "PROV_Voice_Gateway";
-        wifi_prov_security_t security = PROV_SECURITY;
-        ESP_ERROR_CHECK(wifi_prov_mgr_start_provisioning(security, PROV_POP, service_name, NULL));
-        
-        ESP_LOGI(TAG, "=================================================");
-        ESP_LOGI(TAG, "1. Tải app 'ESP SoftAP Provisioning' trên iOS/Android");
-        ESP_LOGI(TAG, "2. Chọn 'Provision Device' -> 'SoftAP'");
-        ESP_LOGI(TAG, "3. Nhập mật khẩu Pop: %s", PROV_POP);
-        ESP_LOGI(TAG, "4. Kết nối tới Wi-Fi: %s", service_name);
-        ESP_LOGI(TAG, "=================================================");
-    } else {
-        ESP_LOGI(TAG, "Already provisioned. Connecting to Wi-Fi...");
-        wifi_prov_mgr_deinit();
-        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-        ESP_ERROR_CHECK(esp_wifi_start());
-        esp_wifi_set_max_tx_power(68); // Trần công suất 17 dBm (giảm xung dòng đỉnh 3.3V)
-        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    }
-
-    // Khởi tạo Software Timer kết nối lại Wi-Fi trong nền với backoff linh hoạt (khởi đầu 1000ms)
+    // Khởi tạo Software Timer kết nối lại Wi-Fi trong nền trước nhánh provisioning
     if (!s_reconnect_timer) {
         s_reconnect_timer = xTimerCreate("wifi_reconn_tmr",
                                           pdMS_TO_TICKS(1000),
                                           pdFALSE, // Oneshot: mỗi lần cb sẽ tính chu kỳ mới
                                           NULL,
                                           wifi_reconnect_timer_cb);
+    }
+
+    if (!provisioned) {
+        ESP_LOGI(TAG, "Starting Wi-Fi provisioning (SoftAP)...");
+        s_is_provisioning_mode = true;
+        snprintf(s_prov_status_text, sizeof(s_prov_status_text), "Quét mã QR bằng app ESP SoftAP");
+        const char *service_name = "PROV_Voice_Gateway";
+        wifi_prov_security_t security = PROV_SECURITY;
+        ESP_ERROR_CHECK(wifi_prov_mgr_start_provisioning(security, PROV_POP, service_name, NULL));
+
+        ESP_LOGI(TAG, "=================================================");
+        ESP_LOGI(TAG, "1. Tải app 'ESP SoftAP Provisioning' trên iOS/Android");
+        ESP_LOGI(TAG, "2. Chọn 'Provision Device' -> 'SoftAP'");
+        ESP_LOGI(TAG, "3. Nhập mật khẩu Pop: %s", PROV_POP);
+        ESP_LOGI(TAG, "4. Kết nối tới Wi-Fi: %s", service_name);
+        ESP_LOGI(TAG, "=================================================");
+        return;
+    } else {
+        s_is_provisioning_mode = false;
+        ESP_LOGI(TAG, "Already provisioned. Connecting to Wi-Fi...");
+        wifi_prov_mgr_deinit();
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+        ESP_ERROR_CHECK(esp_wifi_start());
+        esp_wifi_set_max_tx_power(68); // Trần công suất 17 dBm (giảm xung dòng đỉnh 3.3V)
+        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     }
 
     // Chờ tối đa 4.0 giây để kết nối Wi-Fi lúc khởi động (Sweet-Spot Boot Timeout cho Router DHCP):

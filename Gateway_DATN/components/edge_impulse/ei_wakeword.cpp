@@ -129,7 +129,7 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 
     const int16_t TARGET_PEAK = 24500;
     float target_gain = 4.0f; // Mức khuếch đại cơ sở khi im lặng / sàn ồn
-    if (window_peak > 150) {
+    if (window_peak > 90) {
         target_gain = (float)TARGET_PEAK / (float)window_peak;
         if (target_gain > 14.0f) target_gain = 14.0f; // Giới hạn trần 14.0x (+23 dB) khớp dataset_recorder.c
         if (target_gain < 1.0f) target_gain = 1.0f;
@@ -274,15 +274,14 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     // - Trường hợp B: Điểm từ 75% -> 91% (vùng nhạy cảm dễ trùng tông Siri): BẮT BUỘC similar <= 4% và unknown <= 10%
     // Nếu đạt 75% - 90% nhưng similar > 4% (nghi vấn "Hey Siri"), KHÔNG kích hoạt ở Nhánh 1,
     // mà để nó rơi xuống Nhánh 2 (Dual-Slice Accumulator) chờ lát cắt 250ms tiếp theo xác nhận!
-    bool is_clean_ultra_peak = (hey_cherry_score >= 0.90f) &&
-                               (similar_score < 0.08f) &&
+    bool is_clean_ultra_peak = (hey_cherry_score >= 0.88f) &&
+                               (similar_score <= 0.10f) &&
                                (hey_cherry_score > unknown_score);
 
-    bool is_clean_standard_peak = (hey_cherry_score >= EI_WAKEWORD_PEAK_THRESHOLD && hey_cherry_score < 0.90f) &&
-                                  (similar_score <= 0.08f) &&
-                                  (unknown_score <= 0.15f) &&
-                                  ((hey_cherry_score - similar_score) >= 0.50f) &&
-                                  (hey_cherry_score > unknown_score);
+    bool is_clean_standard_peak = (hey_cherry_score >= EI_WAKEWORD_PEAK_THRESHOLD) &&
+                                  (similar_score <= 0.10f) &&
+                                  ((hey_cherry_score - similar_score) >= 0.45f) &&
+                                  ((hey_cherry_score - unknown_score) >= 0.20f);
 
     bool is_peak_trigger = is_clean_ultra_peak || is_clean_standard_peak;
 
@@ -302,8 +301,8 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
         float avg_score = (s_prev_hey_cherry_score + hey_cherry_score) * 0.5f;
         bool is_dual_trigger = (avg_score >= EI_WAKEWORD_AVERAGE_THRESHOLD) &&
                                ((hey_cherry_score - similar_score) >= EI_WAKEWORD_DUAL_MARGIN) &&
-                               (similar_score <= 0.12f) &&
-                               (s_prev_similar_score <= 0.15f) &&
+                               (similar_score <= 0.15f) &&
+                               (s_prev_similar_score <= 0.20f) &&
                                (hey_cherry_score > unknown_score);
 
         if (is_dual_trigger) {
