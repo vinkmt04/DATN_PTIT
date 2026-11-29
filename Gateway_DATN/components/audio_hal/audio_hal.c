@@ -22,9 +22,13 @@ static volatile bool s_flush_requested = false;
 volatile bool is_buffering = false;
 volatile uint32_t buffered_bytes = 0;
 #define JITTER_BUFFER_TARGET_BYTES 43200 // ~900ms Pre-buffer (24000Hz * 2 bytes * 0.90s = 43.2KB)
+#define JITTER_BUFFER_TIMEOUT_MS   1200  // Timeout gom gói đầu lượt
+#define REBUFFER_TARGET_BYTES      19200 // ~400ms Re-buffer giữa lượt
+#define REBUFFER_TIMEOUT_MS        500   // Timeout gom lại giữa lượt (tính từ khi có byte đầu tiên)
 
 static volatile uint32_t buffer_target_bytes = JITTER_BUFFER_TARGET_BYTES;
 static volatile uint32_t s_buffering_wait_ms = 0;
+static volatile bool s_is_re_buffering = false;
 static volatile bool is_turn_active = false;
 
 void audio_hal_set_turn_active(bool active) {
@@ -77,21 +81,36 @@ static void audio_playback_task(void *arg) {
             }
             buffered_bytes = 0;
             s_buffering_wait_ms = 0;
+            s_is_re_buffering = false;
             underrun_empty_ms = 0;
         }
 
         if (is_buffering) {
             vTaskDelay(pdMS_TO_TICKS(10));
-            s_buffering_wait_ms += 10;
             buffered_bytes = get_tx_buffered_bytes();
-            bool timeout_start = (buffered_bytes > 0 && s_buffering_wait_ms >= 1800);
-            // Thoát buffering nếu đủ target bytes, câu trả lời ngắn kết thúc (!is_turn_active), hoặc đã có dữ liệu và chờ quá 1800ms
-            if (buffered_bytes >= buffer_target_bytes || !is_turn_active || timeout_start) {
-                is_buffering = false;
+            if (buffered_bytes == 0) {
                 s_buffering_wait_ms = 0;
-                underrun_empty_ms = 0;
-                ESP_LOGI(TAG, "Jitter buffer filled (%lu bytes%s), starting playback.",
-                         (unsigned long)buffered_bytes, timeout_start ? ", 1800ms timeout" : "");
+                if (!is_turn_active) {
+                    is_buffering = false;
+                    s_is_re_buffering = false;
+                }
+            } else {
+                s_buffering_wait_ms += 10;
+                uint32_t target_bytes = s_is_re_buffering ? REBUFFER_TARGET_BYTES : JITTER_BUFFER_TARGET_BYTES;
+                uint32_t timeout_ms = s_is_re_buffering ? REBUFFER_TIMEOUT_MS : JITTER_BUFFER_TIMEOUT_MS;
+                bool timeout_start = (s_buffering_wait_ms >= timeout_ms);
+                // Thoát buffering nếu đủ target bytes, câu trả lời kết thúc (!is_turn_active), hoặc đã có dữ liệu và chờ quá timeout
+                if (buffered_bytes >= target_bytes || timeout_start || !is_turn_active) {
+                    const char *timeout_str = timeout_start
+                                                  ? (s_is_re_buffering ? ", 500ms timeout" : ", 1200ms timeout")
+                                                  : "";
+                    is_buffering = false;
+                    s_is_re_buffering = false;
+                    s_buffering_wait_ms = 0;
+                    underrun_empty_ms = 0;
+                    ESP_LOGI(TAG, "Jitter buffer filled (%lu bytes%s), starting playback.",
+                             (unsigned long)buffered_bytes, timeout_str);
+                }
             }
             continue;
         }
@@ -125,12 +144,14 @@ static void audio_playback_task(void *arg) {
 
             if (is_turn_active) {
                 underrun_empty_ms += 20;
-                // ĐANG TRONG LƯỢT NÓI mà buffer cạn dữ liệu >= 300ms (hấp thụ thêm 100ms jitter sau 200ms DMA) -> Kích hoạt re-buffering 800ms (~38.400 bytes)
-                if (underrun_empty_ms >= 300) {
+                // ĐANG TRONG LƯỢT NÓI mà buffer cạn dữ liệu >= 450ms (200ms DMA + 250ms im lặng thật) -> Re-buffering 400ms (19.200 bytes)
+                if (underrun_empty_ms >= 450) {
                     is_buffering = true;
+                    s_is_re_buffering = true;
                     s_buffering_wait_ms = 0;
-                    buffer_target_bytes = 38400; // ~800ms @ 24kHz 16-bit
-                    ESP_LOGW(TAG, "Mid-turn underrun >= 300ms detected, re-buffering 800ms (38400 bytes)...");
+                    buffer_target_bytes = REBUFFER_TARGET_BYTES; // ~400ms @ 24kHz 16-bit
+                    ESP_LOGW(TAG, "Mid-turn underrun >= 450ms detected, re-buffering 400ms (%u bytes)...",
+                             (unsigned int)REBUFFER_TARGET_BYTES);
                     underrun_empty_ms = 0;
                 }
             } else {
@@ -494,6 +515,7 @@ void audio_hal_start_buffering(void) {
     is_buffering = true;
     buffered_bytes = 0;
     s_buffering_wait_ms = 0;
+    s_is_re_buffering = false;
     buffer_target_bytes = JITTER_BUFFER_TARGET_BYTES; // 900ms Pre-buffer (43.2KB)
     is_turn_active = true;
     s_flush_requested = false;
@@ -503,6 +525,7 @@ void audio_hal_start_buffering(void) {
 void audio_hal_force_start_playing(void) {
     if (is_buffering) {
         is_buffering = false;
+        s_is_re_buffering = false;
         s_buffering_wait_ms = 0;
         ESP_LOGI(TAG, "Forced start playing (Jitter buffer skipped/finished).");
     }
@@ -520,6 +543,8 @@ void audio_hal_play_error_sound(void) {
     ESP_LOGI(TAG, "Playing error sound...");
     is_turn_active = false;
     is_buffering = false;
+    s_is_re_buffering = false;
+    s_buffering_wait_ms = 0;
     audio_hal_flush_tx(); // Xả sạch âm thanh cũ đồng bộ trước khi phát tiếng báo lỗi
     
     audio_hal_play_chunk(error_sound_pcm, error_sound_len);
@@ -534,6 +559,8 @@ void audio_hal_stop_playback(void) {
     ESP_LOGI(TAG, "Stopping playback immediately & flushing ringbuffer (Barge-In).");
     is_turn_active = false;
     is_buffering = false;
+    s_is_re_buffering = false;
+    s_buffering_wait_ms = 0;
     s_speaker_active = false;
     s_flush_requested = true; // Yêu cầu luồng playback tự xả sạch an toàn
 }

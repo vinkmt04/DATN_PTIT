@@ -118,6 +118,7 @@ static TaskHandle_t s_rx_task_handle = NULL;
 static volatile bool s_rx_flush_requested = false;
 
 static volatile bool expecting_first_chunk = false;
+static volatile bool s_gen_complete_received = false;
 static volatile bool s_abort_handling = false;
 static int64_t s_last_error_sound_ms = 0;
 static volatile uint8_t s_setup_reg_mask = 0xFF;
@@ -135,6 +136,7 @@ static void reset_turn_flags(bool reset_mute) {
     s_tools_ok_mask = 0;
     s_tools_err_mask = 0;
     s_tool_resp_tx_done = false;
+    s_gen_complete_received = false;
     s_last_stt_text[0] = '\0';
     if (reset_mute) {
         s_mute_response_audio = false;
@@ -404,6 +406,7 @@ static void parse_server_message(const char *json_string) {
         s_current_state = AI_STATE_EXECUTING_TOOL;
         s_tool_call_count++;
         s_tool_resp_tx_done = false;
+        s_gen_complete_received = false;
         bool has_tool_error = false;
         bool has_query_tool = false;
         bool all_already_ok = true;
@@ -770,13 +773,13 @@ static void parse_server_message(const char *json_string) {
             if (!s_mute_response_audio) {
                 s_current_state = AI_STATE_SPEAKING;
             }
-            if (s_session_timer) {
+            if (!s_gen_complete_received && s_session_timer) {
                 xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(CHUNK_TIMEOUT_MS), 0);
                 xTimerReset(s_session_timer, 0);
             }
         } else if (s_current_state == AI_STATE_SPEAKING) {
-            // Đang phát luồng âm thanh bình thường: Reset chunk watchdog timer 5s
-            if (s_session_timer) {
+            // Đang phát luồng âm thanh bình thường: Reset chunk watchdog timer 5s (trừ khi đã nhận generationComplete)
+            if (!s_gen_complete_received && s_session_timer) {
                 xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(CHUNK_TIMEOUT_MS), 0);
                 xTimerReset(s_session_timer, 0);
             }
@@ -787,7 +790,7 @@ static void parse_server_message(const char *json_string) {
                 s_current_state = AI_STATE_SPEAKING;
             }
             expecting_first_chunk = true;
-            if (s_session_timer) {
+            if (!s_gen_complete_received && s_session_timer) {
                 xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(CHUNK_TIMEOUT_MS), 0);
                 xTimerReset(s_session_timer, 0);
             }
@@ -881,9 +884,12 @@ static void parse_server_message(const char *json_string) {
 
     // Nếu nhận generationComplete: true lúc đang phát loa (chưa có turnComplete):
     // Không ngắt ngay (tránh rơi gói audio cuối), chỉ hạ session timer xuống 1500ms làm cầu chì kết thúc êm nếu mất turnComplete
-    if (has_gen_complete && !is_turn_finished && s_current_state == AI_STATE_SPEAKING && s_session_timer) {
-        xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(1500), 0);
-        xTimerReset(s_session_timer, 0);
+    if (has_gen_complete && !is_turn_finished && s_current_state == AI_STATE_SPEAKING) {
+        s_gen_complete_received = true;
+        if (s_session_timer) {
+            xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(1500), 0);
+            xTimerReset(s_session_timer, 0);
+        }
     }
 
     // Nếu đang trong pha gọi hàm (EXECUTING_TOOL) hoặc đang chờ phản hồi thoại sau hàm (WAITING_POST_TOOL_SPEECH):
@@ -900,6 +906,7 @@ static void parse_server_message(const char *json_string) {
                 is_turn_finished = true;
             } else {
                 is_turn_finished = false;
+                s_gen_complete_received = true;
                 if (s_session_timer) {
                     xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(1500), 0);
                     xTimerReset(s_session_timer, 0);
@@ -1221,8 +1228,9 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
         }
 
         if (data->data_ptr && data->data_len > 0) {
-            // Reset timer ngay khi nhận bất kỳ mảnh dữ liệu Wi-Fi nào từ Google (xác nhận mạng đang truyền tải)
-            if (s_current_state == AI_STATE_SPEAKING && s_session_timer) {
+            // Reset timer ngay khi nhận khung dữ liệu mới từ Google (chỉ khi chưa có generationComplete)
+            if (s_current_state == AI_STATE_SPEAKING && !s_gen_complete_received && s_session_timer &&
+                (data->op_code == 0x01 || data->op_code == 0x02 || data->op_code == 0x00)) {
                 xTimerReset(s_session_timer, 0);
             }
             if (data->payload_offset == 0) {

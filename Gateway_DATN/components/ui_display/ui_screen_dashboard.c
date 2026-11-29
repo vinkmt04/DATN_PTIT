@@ -456,8 +456,8 @@ static void btn_approve_event_cb(lv_event_t *e) {
     lv_label_set_text(s_lbl_modal_title, "Đang kết nối thiết bị...");
     lv_obj_set_style_text_color(s_lbl_modal_title, UI_COLOR_TEXT_MAIN, 0);
 
-    lv_label_set_text(s_lbl_modal_countdown, "Đang đồng bộ mạng & cấu hình bảo mật...");
-    lv_label_set_text(s_lbl_modal_sub, "Vui lòng giữ thiết bị gần Gateway...");
+    lv_label_set_text(s_lbl_modal_countdown, "Đang cấu hình...");
+    lv_label_set_text(s_lbl_modal_sub, "Vui lòng giữ thiết bị ở gần...");
 
     lv_obj_clear_flag(s_spinner_scan, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(s_lbl_modal_countdown, LV_OBJ_FLAG_HIDDEN);
