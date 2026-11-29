@@ -10,8 +10,8 @@
 extern "C" {
 #endif
 
-#define ACTUATOR_PRESENCE_TIMEOUT_MS 75000  // 75s khong co phan hoi -> Coi nhu Offline cho Relay/Dimmer (2 chu ky hb 30s + 15s grace)
-#define SENSOR_PRESENCE_TIMEOUT_MS   135000 // 135s khong co phan hoi -> Coi nhu Offline cho Sensor (2 chu ky gui 60s + 15s grace)
+#define ACTUATOR_PRESENCE_TIMEOUT_MS 75000  // 75s khong co phan hoi -> Coi nhu Offline cho Relay/Dimmer (2.5 chu ky hb 30s)
+#define SENSOR_PRESENCE_TIMEOUT_MS   75000  // 75s khong co phan hoi -> Coi nhu Offline cho Sensor (2.5 chu ky hb 30s)
 #define PRESENCE_ACTIVITY_TIMEOUT_MS ACTUATOR_PRESENCE_TIMEOUT_MS // Tương thích ngược
 
 /**

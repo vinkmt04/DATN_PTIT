@@ -128,15 +128,22 @@ static volatile ai_edge_state_t s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
 static volatile int s_responding_silent_cycles = 0;
 static volatile bool s_manual_wake_requested = false;
 static volatile bool s_manual_finish_requested = false;
+static volatile bool s_wakeword_reset_needed = false;
 static bool s_cloud_speaking_notified = false;
 
 void ai_edge_finish_speaking(void) {
+    bool cancel_pending_wake = false;
     taskENTER_CRITICAL(&s_infer_mux);
     if (s_edge_state == AI_EDGE_STATE_COMMAND_LISTENING ||
         s_edge_state == AI_EDGE_STATE_STREAMING_SPEECH) {
         s_manual_finish_requested = true;
+    } else if (s_edge_state == AI_EDGE_STATE_IDLE_WAKEWORD && s_manual_wake_requested) {
+        cancel_pending_wake = true;
     }
     taskEXIT_CRITICAL(&s_infer_mux);
+    if (cancel_pending_wake) {
+        ai_edge_abort();
+    }
 }
 
 static inline bool is_voice_suppressed(void) {
@@ -239,6 +246,55 @@ static void dispatch_local_mesh_command(const char *cmd_label) {
     }
 }
 
+// Chốt lượt lên Cloud hoặc dọn dẹp Offline nguyên tử trong cùng 1 critical section với s_cmd_infer_busy = false
+static void cmd_infer_finalize_cloud_turn(uint32_t local_turn_id, bool log_hybrid, const char *last_lbl, float last_conf) {
+    bool wifi_ok = sys_core_is_wifi_connected();
+    bool is_valid_turn = false;
+    bool can_commit = false;
+    bool need_end_turn = false;
+    bool do_offline_cleanup = false;
+
+    taskENTER_CRITICAL(&s_infer_mux);
+    is_valid_turn = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
+    can_commit = (wifi_ok && s_turn_cloud_attached);
+    if (is_valid_turn) {
+        if (can_commit) {
+            need_end_turn = (s_edge_state == AI_EDGE_STATE_AI_RESPONDING);
+        } else {
+            s_edge_turn_id++;
+            s_turn_cloud_attached = false;
+            s_manual_finish_requested = false;
+            s_wakeword_reset_needed = true;
+            s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
+            do_offline_cleanup = true;
+        }
+    }
+    s_cmd_infer_busy = false;
+    taskEXIT_CRITICAL(&s_infer_mux);
+
+    if (!is_valid_turn) {
+        return;
+    }
+
+    if (log_hybrid) {
+        ESP_LOGI(TAG, ">>> [HYBRID ROUTING (ASYNC)] Model 2 không khớp / Offline ('%s': %.1f%%) -> Commit buffer sang Gemini Live! <<<",
+                 last_lbl ? last_lbl : "none", last_conf * 100.0f);
+    }
+
+    if (can_commit) {
+        ai_cloud_commit_turn();
+        if (need_end_turn) {
+            ai_cloud_end_turn_buffered_auto();
+        }
+    } else if (do_offline_cleanup) {
+        ESP_LOGE(TAG, ">>> [OFFLINE FALLBACK] Ngoại tuyến hoặc lỗi kết nối Live API! <<<");
+        audio_hal_play_error_sound();
+        ui_display_hide_voice_overlay();
+        s_cloud_speaking_notified = false;
+        ai_cloud_stop_session();
+    }
+}
+
 // Luồng suy luận Model 2 bất đồng bộ (Core 1, Priority 4, Stack 24KB trong PSRAM)
 // Giúp audio_recording_task (Priority 6) không bao giờ bị nghẽn DMA I2S mic trong 200-400ms!
 static void cmd_infer_task(void *arg) {
@@ -299,6 +355,7 @@ static void cmd_infer_task(void *arg) {
                 s_edge_turn_id++;
                 s_turn_cloud_attached = false;
                 s_manual_finish_requested = false;
+                s_wakeword_reset_needed = true;
                 s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
             }
             s_cmd_infer_busy = false;
@@ -308,7 +365,6 @@ static void cmd_infer_task(void *arg) {
                 ui_display_hide_voice_overlay();
                 s_cloud_speaking_notified = false;
                 ai_cloud_cancel_turn();
-                ei_wakeword_reset();
             }
             continue;
         }
@@ -370,40 +426,14 @@ static void cmd_infer_task(void *arg) {
         bool is_continuous_long_speech = (num_chunks >= 25) &&
                                          (!main_utterance_closed) &&
                                          (tail_active_chunks >= 3) &&
+                                         (webrtc_speech_chunks >= 6) &&
                                          (chunk_rms[23] >= user_voice_thresh && chunk_rms[24] >= user_voice_thresh) &&
                                          (speech_span_chunks >= 15);
 
         if (is_continuous_long_speech) {
             ESP_LOGI(TAG, ">>> [CONTINUOUS SPEECH (ASYNC)] Câu nói dài/liên tục (Span:%d, Tail:%d, Active:%d) -> Chuyển thẳng sang Gemini Live! <<<",
                      speech_span_chunks, tail_active_chunks, total_user_chunks);
-            taskENTER_CRITICAL(&s_infer_mux);
-            bool is_valid_turn = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
-            bool need_end_turn = (is_valid_turn && s_edge_state == AI_EDGE_STATE_AI_RESPONDING);
-            s_cmd_infer_busy = false;
-            taskEXIT_CRITICAL(&s_infer_mux);
-
-            if (is_valid_turn) {
-                if (sys_core_is_wifi_connected()) {
-                    ai_cloud_commit_turn();
-                    if (need_end_turn) {
-                        ai_cloud_end_turn_buffered_auto();
-                    }
-                } else {
-                    ESP_LOGE(TAG, ">>> [OFFLINE FALLBACK] Ngoại tuyến hoặc lỗi kết nối Live API! <<<");
-                    audio_hal_play_error_sound();
-                    ui_display_hide_voice_overlay();
-                    s_cloud_speaking_notified = false;
-                    ai_cloud_stop_session();
-                    ei_wakeword_reset();
-                    taskENTER_CRITICAL(&s_infer_mux);
-                    if (local_turn_id == s_edge_turn_id) {
-                        s_turn_cloud_attached = false;
-                        s_manual_finish_requested = false;
-                        s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
-                    }
-                    taskEXIT_CRITICAL(&s_infer_mux);
-                }
-            }
+            cmd_infer_finalize_cloud_turn(local_turn_id, false, NULL, 0.0f);
             continue;
         }
 
@@ -501,6 +531,7 @@ static void cmd_infer_task(void *arg) {
         const char *best_valid_lbl = NULL;
         float best_valid_conf = 0.0f;
         const char *best_valid_slice_name = NULL;
+        bool matched_disabled_cmd = false;
         float noise_conf = 0.0f;
         float last_conf = 0.0f;
         const char *last_lbl = "unknown";
@@ -553,6 +584,7 @@ static void cmd_infer_task(void *arg) {
                     break;
                 }
             } else if (match) {
+                matched_disabled_cmd = true;
                 ESP_LOGI(TAG, ">>> [LOCAL IGNORE]: Khớp nhãn '%s' (%.1f%%) nhưng thiết bị đang tắt/chưa có -> Bỏ qua <<<",
                          lbl ? lbl : "none", conf * 100.0f);
             } else if (lbl && strcmp(lbl, "noise") == 0) {
@@ -578,6 +610,7 @@ static void cmd_infer_task(void *arg) {
                     s_edge_turn_id++;
                     s_turn_cloud_attached = false;
                     s_manual_finish_requested = false;
+                    s_wakeword_reset_needed = true;
                     s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
                 }
                 s_cmd_infer_busy = false;
@@ -593,7 +626,6 @@ static void cmd_infer_task(void *arg) {
                     ui_display_notify_command_executed(best_valid_lbl, (int)infer_ms);
                     s_cloud_speaking_notified = false;
                     ai_cloud_cancel_turn();
-                    ei_wakeword_reset();
                 } else {
                     ESP_LOGW(TAG, ">>> [MODEL 2 STALE RESULT] Turn đã bị hủy trước khi khớp lệnh '%s' -> Bỏ qua! <<<", best_valid_lbl);
                 }
@@ -606,13 +638,14 @@ static void cmd_infer_task(void *arg) {
             bool short_noise_burst = (last_lbl && strcmp(last_lbl, "noise") == 0 && last_conf >= 0.65f && total_user_chunks <= 6);
             bool model_noise_reject = definite_noise || short_noise_burst || (!strong_human_speech && (noise_conf >= 0.78f || top_is_noise));
 
-            if (insufficient_speech || model_noise_reject) {
+            if (!matched_disabled_cmd && (insufficient_speech || model_noise_reject)) {
                 taskENTER_CRITICAL(&s_infer_mux);
                 bool is_valid_silent = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
                 if (is_valid_silent) {
                     s_edge_turn_id++;
                     s_turn_cloud_attached = false;
                     s_manual_finish_requested = false;
+                    s_wakeword_reset_needed = true;
                     s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
                 }
                 s_cmd_infer_busy = false;
@@ -626,46 +659,13 @@ static void cmd_infer_task(void *arg) {
                     ui_display_hide_voice_overlay();
                     s_cloud_speaking_notified = false;
                     ai_cloud_cancel_turn();
-                    ei_wakeword_reset();
                 }
                 continue;
             }
         }
 
-        taskENTER_CRITICAL(&s_infer_mux);
-        bool is_valid_turn = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
-        bool need_end_turn = (is_valid_turn && s_edge_state == AI_EDGE_STATE_AI_RESPONDING);
-        s_cmd_infer_busy = false;
-        taskEXIT_CRITICAL(&s_infer_mux);
-
-        if (!is_valid_turn) {
-            continue;
-        }
-
-        // Cả 2 lát cắt không khớp lệnh (hoặc thiết bị đang Offline) -> Commit lượt sang Google Live API!
-        ESP_LOGI(TAG, ">>> [HYBRID ROUTING (ASYNC)] Model 2 không khớp / Offline ('%s': %.1f%%) -> Commit buffer sang Gemini Live! <<<",
-                 last_lbl ? last_lbl : "none", last_conf * 100.0f);
-
-        if (sys_core_is_wifi_connected()) {
-            ai_cloud_commit_turn();
-            if (need_end_turn) {
-                ai_cloud_end_turn_buffered_auto();
-            }
-        } else {
-            ESP_LOGE(TAG, ">>> [OFFLINE FALLBACK] Ngoại tuyến hoặc lỗi kết nối Live API! <<<");
-            audio_hal_play_error_sound();
-            ui_display_hide_voice_overlay();
-            s_cloud_speaking_notified = false;
-            ai_cloud_stop_session();
-            ei_wakeword_reset();
-            taskENTER_CRITICAL(&s_infer_mux);
-            if (local_turn_id == s_edge_turn_id) {
-                s_turn_cloud_attached = false;
-                s_manual_finish_requested = false;
-                s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
-            }
-            taskEXIT_CRITICAL(&s_infer_mux);
-        }
+        // Cả 2 lát cắt không khớp lệnh (hoặc thiết bị đang Offline) -> Commit lượt sang Google Live API hoặc báo lỗi Offline!
+        cmd_infer_finalize_cloud_turn(local_turn_id, true, last_lbl, last_conf);
     }
 }
 
@@ -686,6 +686,14 @@ static void audio_recording_task(void *arg) {
     // 2. Buffer streaming 60ms cho mic (960 mẫu @ 16kHz = 1920 bytes)
     int16_t *stream_chunk_buffer = (int16_t *)heap_caps_malloc(STREAM_CHUNK_SAMPLES * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!stream_chunk_buffer) stream_chunk_buffer = (int16_t *)malloc(STREAM_CHUNK_SAMPLES * sizeof(int16_t));
+
+    if (!wake_slice_buffer || !stream_chunk_buffer) {
+        ESP_LOGE(TAG, "Failed to allocate critical audio buffers (wake=%p, stream=%p) -> Aborting audio_task!",
+                 wake_slice_buffer, stream_chunk_buffer);
+        if (wake_slice_buffer) free(wake_slice_buffer);
+        if (stream_chunk_buffer) free(stream_chunk_buffer);
+        vTaskDelete(NULL);
+    }
 
     // 3. Buffer gom âm thanh trọn vẹn 1.5s cho Model 2 (24.000 mẫu @ 16kHz = 48.000 bytes trong PSRAM)
     int16_t *cmd_audio_buffer = (int16_t *)heap_caps_malloc(EI_COMMAND_BUFFER_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
@@ -733,7 +741,16 @@ static void audio_recording_task(void *arg) {
         switch (s_edge_state) {
             case AI_EDGE_STATE_IDLE_WAKEWORD: {
                 if (is_voice_suppressed()) {
-                    s_manual_wake_requested = false;
+                    bool cleared_wake = false;
+                    taskENTER_CRITICAL(&s_infer_mux);
+                    if (s_manual_wake_requested) {
+                        s_manual_wake_requested = false;
+                        cleared_wake = true;
+                    }
+                    taskEXIT_CRITICAL(&s_infer_mux);
+                    if (cleared_wake) {
+                        ui_display_hide_voice_overlay();
+                    }
                     was_voice_suppressed = true;
                     prev_wake_rms = 0;
                     vTaskDelay(pdMS_TO_TICKS(50));
@@ -759,20 +776,40 @@ static void audio_recording_task(void *arg) {
                     audio_hal_flush_rx();
                 }
 
+                // Single-Owner Wakeword Reset (chỉ thực thi trên audio_recording_task)
+                bool do_ww_reset = false;
+                taskENTER_CRITICAL(&s_infer_mux);
+                if (s_wakeword_reset_needed) {
+                    s_wakeword_reset_needed = false;
+                    do_ww_reset = true;
+                }
+                taskEXIT_CRITICAL(&s_infer_mux);
+                if (do_ww_reset) {
+                    ei_wakeword_reset();
+                }
+
                 // Kiểm tra yêu cầu kích hoạt thủ công từ nút nhấn BOOT / màn hình cảm ứng
+                bool manual_wake = false;
+                uint32_t wake_turn_id = 0;
+                taskENTER_CRITICAL(&s_infer_mux);
                 if (s_manual_wake_requested) {
                     s_manual_wake_requested = false;
                     s_manual_finish_requested = false;
+                    s_cloud_speaking_notified = false;
+                    s_turn_cloud_attached = false;
+                    s_edge_turn_id++;
+                    wake_turn_id = s_edge_turn_id;
+                    s_edge_state = AI_EDGE_STATE_COMMAND_LISTENING;
+                    manual_wake = true;
+                }
+                taskEXIT_CRITICAL(&s_infer_mux);
+
+                if (manual_wake) {
+                    prev_wake_rms = 0;
+                    idle_slice_counter = 0;
                     ESP_LOGI(TAG, "**************************************************");
                     ESP_LOGI(TAG, ">>> KÍCH HOẠT THỦ CÔNG (NÚT BOOT / MÀN HÌNH CẢM ỨNG)! <<<");
                     ESP_LOGI(TAG, "**************************************************");
-#if !DEBUG_LOCAL_TEST_MODE
-                    if (sys_core_is_wifi_connected()) {
-                        ai_cloud_prewarm_session();
-                    }
-#endif
-                    audio_hal_play_wake_sound();
-                    ui_display_show_voice_overlay();
 
                     cmd_samples_from_speech = 0;
                     command_speech_started = false;
@@ -780,9 +817,6 @@ static void audio_recording_task(void *arg) {
                     command_total_chunks = 0;
                     cmd_start_voice_streak = 0;
                     cmd_inference_dispatched = false;
-                    s_cloud_speaking_notified = false;
-                    s_turn_cloud_attached = false;
-                    s_edge_turn_id++;
                     voice_endpointer_init(&s_endpointer);
                     preroll_count = 0;
                     preroll_idx = 0;
@@ -792,7 +826,26 @@ static void audio_recording_task(void *arg) {
                     if (cmd_audio_buffer) memset(cmd_audio_buffer, 0, EI_COMMAND_BUFFER_SAMPLES * sizeof(int16_t));
                     ei_command_reset_window();
 
-                    s_edge_state = AI_EDGE_STATE_COMMAND_LISTENING;
+                    taskENTER_CRITICAL(&s_infer_mux);
+                    bool still_valid = (s_edge_state == AI_EDGE_STATE_COMMAND_LISTENING && s_edge_turn_id == wake_turn_id);
+                    taskEXIT_CRITICAL(&s_infer_mux);
+                    if (!still_valid) {
+                        break;
+                    }
+
+#if !DEBUG_LOCAL_TEST_MODE
+                    if (sys_core_is_wifi_connected()) {
+                        ai_cloud_prewarm_session();
+                    }
+#endif
+
+                    taskENTER_CRITICAL(&s_infer_mux);
+                    still_valid = (s_edge_state == AI_EDGE_STATE_COMMAND_LISTENING && s_edge_turn_id == wake_turn_id);
+                    taskEXIT_CRITICAL(&s_infer_mux);
+                    if (!still_valid) {
+                        break;
+                    }
+                    audio_hal_play_wake_sound();
                     break;
                 }
 
@@ -842,17 +895,21 @@ static void audio_recording_task(void *arg) {
 
                     if (detected) {
                         prev_wake_rms = 0;
+                        idle_slice_counter = 0;
                         ESP_LOGI(TAG, "**************************************************");
                         ESP_LOGI(TAG, ">>> PHÁT HIỆN TỪ KHÓA 'HEY CHERRY'! (Score: %.1f%%, RMS: %d, Max2Slices: %d) <<<", confidence * 100.0f, rms, max_rms_2slices);
                         ESP_LOGI(TAG, "**************************************************");
 
-#if !DEBUG_LOCAL_TEST_MODE
-                        if (sys_core_is_wifi_connected()) {
-                            ai_cloud_prewarm_session();
-                        }
-#endif
-                        audio_hal_play_wake_sound();
-                        ui_display_show_voice_overlay();
+                        uint32_t wake_turn_id = 0;
+                        taskENTER_CRITICAL(&s_infer_mux);
+                        s_manual_wake_requested = false;
+                        s_manual_finish_requested = false;
+                        s_cloud_speaking_notified = false;
+                        s_turn_cloud_attached = false;
+                        s_edge_turn_id++;
+                        wake_turn_id = s_edge_turn_id;
+                        s_edge_state = AI_EDGE_STATE_COMMAND_LISTENING;
+                        taskEXIT_CRITICAL(&s_infer_mux);
 
                         cmd_samples_from_speech = 0;
                         command_speech_started = false;
@@ -860,10 +917,6 @@ static void audio_recording_task(void *arg) {
                         command_total_chunks = 0;
                         cmd_start_voice_streak = 0;
                         cmd_inference_dispatched = false;
-                        s_manual_finish_requested = false;
-                        s_cloud_speaking_notified = false;
-                        s_turn_cloud_attached = false;
-                        s_edge_turn_id++;
                         voice_endpointer_init(&s_endpointer);
                         preroll_count = 0;
                         preroll_idx = 0;
@@ -877,7 +930,18 @@ static void audio_recording_task(void *arg) {
                         }
                         ei_command_reset_window();
 
-                        s_edge_state = AI_EDGE_STATE_COMMAND_LISTENING;
+#if !DEBUG_LOCAL_TEST_MODE
+                        if (sys_core_is_wifi_connected()) {
+                            ai_cloud_prewarm_session();
+                        }
+#endif
+                        taskENTER_CRITICAL(&s_infer_mux);
+                        bool still_valid = (s_edge_state == AI_EDGE_STATE_COMMAND_LISTENING && s_edge_turn_id == wake_turn_id);
+                        taskEXIT_CRITICAL(&s_infer_mux);
+                        if (still_valid) {
+                            audio_hal_play_wake_sound();
+                            ui_display_show_voice_overlay();
+                        }
                     } else {
                         prev_wake_rms = rms;
                     }
@@ -905,7 +969,7 @@ static void audio_recording_task(void *arg) {
                         ai_cloud_stop_session();
                         ei_wakeword_reset();
                     } else {
-                        if (sys_core_is_wifi_connected()) {
+                        if (sys_core_is_wifi_connected() && s_turn_cloud_attached) {
                             ESP_LOGI(TAG, ">>> MANUAL FINISH REQUESTED (Touch Button): CHỐT CÂU LỆNH NGAY LẬP TỨC <<<");
                             taskENTER_CRITICAL(&s_infer_mux);
                             s_edge_turn_id++;
@@ -935,6 +999,14 @@ static void audio_recording_task(void *arg) {
                 prev_wake_rms = 0;
                 size_t bytes_to_read = STREAM_CHUNK_SAMPLES * sizeof(int16_t);
                 size_t bytes_read = audio_hal_record_chunk(stream_chunk_buffer, bytes_to_read);
+
+                // Race guard: thoát ngay nếu trạng thái không còn ở COMMAND_LISTENING
+                taskENTER_CRITICAL(&s_infer_mux);
+                bool still_listening = (s_edge_state == AI_EDGE_STATE_COMMAND_LISTENING);
+                taskEXIT_CRITICAL(&s_infer_mux);
+                if (!still_listening) {
+                    break;
+                }
 
                 if (bytes_read == bytes_to_read) {
                     audio_hal_apply_dc_filter(stream_chunk_buffer, STREAM_CHUNK_SAMPLES);
@@ -998,8 +1070,16 @@ static void audio_recording_task(void *arg) {
 
                             // Kích hoạt Stream song song lên Cloud (Buffered mode)
                             if (sys_core_is_wifi_connected()) {
-                                s_turn_cloud_attached = true;
-                                ai_cloud_start_turn();
+                                bool attached = false;
+                                taskENTER_CRITICAL(&s_infer_mux);
+                                if (s_edge_state == AI_EDGE_STATE_COMMAND_LISTENING) {
+                                    s_turn_cloud_attached = true;
+                                    attached = true;
+                                }
+                                taskEXIT_CRITICAL(&s_infer_mux);
+                                if (attached) {
+                                    ai_cloud_start_turn();
+                                }
                             }
 
                             // Nạp các chunk Pre-roll vào đầu cmd_audio_buffer VÀ stream ngay lên Cloud
@@ -1026,13 +1106,15 @@ static void audio_recording_task(void *arg) {
                             // Quá ~4.0s không ai nói gì: No-Speech Guard (67 chunks * 60ms = 4.02s)
                             if (command_total_chunks >= 67) {
                                 ESP_LOGI(TAG, ">>> [NO-SPEECH GUARD] Không phát hiện tiếng nói sau 4.0s -> Hủy lượt & tiếp tục lắng nghe. <<<");
+                                taskENTER_CRITICAL(&s_infer_mux);
                                 s_edge_turn_id++;
                                 s_turn_cloud_attached = false;
                                 s_manual_finish_requested = false;
+                                s_wakeword_reset_needed = true;
+                                s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
+                                taskEXIT_CRITICAL(&s_infer_mux);
                                 ui_display_hide_voice_overlay();
                                 ai_cloud_stop_session();
-                                ei_wakeword_reset();
-                                s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
                                 break;
                             }
                             break;
@@ -1088,7 +1170,7 @@ static void audio_recording_task(void *arg) {
             case AI_EDGE_STATE_STREAMING_SPEECH: {
                 if (s_manual_finish_requested) {
                     s_manual_finish_requested = false;
-                    if (sys_core_is_wifi_connected()) {
+                    if (sys_core_is_wifi_connected() && s_turn_cloud_attached) {
                         ESP_LOGI(TAG, ">>> MANUAL FINISH REQUESTED (Touch Button): CHỐT CÂU LỆNH NGAY LẬP TỨC <<<");
                         taskENTER_CRITICAL(&s_infer_mux);
                         s_edge_turn_id++;
@@ -1104,6 +1186,7 @@ static void audio_recording_task(void *arg) {
                         taskENTER_CRITICAL(&s_infer_mux);
                         s_edge_turn_id++;
                         s_turn_cloud_attached = false;
+                        s_manual_finish_requested = false;
                         s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
                         taskEXIT_CRITICAL(&s_infer_mux);
                         audio_hal_play_error_sound();
@@ -1379,7 +1462,7 @@ void ai_edge_init(void) {
         xTaskCreatePinnedToCore(cmd_infer_task, "cmd_infer_task", 16384, NULL, 4, &s_cmd_infer_task_handle, 1);
     }
 
-    // Cấp phát button_task trong PSRAM (SPIRAM) để giải phóng DRAM nội
+    // Cấp phát button_task trong PSRAM (sys_core_reset_wifi đã tự kiểm tra esp_ptr_external_ram & đẩy qua xTimerPendFunctionCall)
     xTaskCreatePinnedToCoreWithCaps(button_trigger_task, "button_task", 4096, NULL, 5, &button_task_handle, 1, MALLOC_CAP_SPIRAM);
 
     // Cấp phát Stack 32KB trong PSRAM (SPIRAM) để giải phóng hoàn toàn DRAM nội cho DMA và đảm bảo đủ bộ nhớ cho TFLite Micro inference
@@ -1405,6 +1488,7 @@ void ai_edge_stop_recording(void) {
         s_edge_turn_id++;
         s_turn_cloud_attached = false;
         s_manual_finish_requested = false;
+        s_wakeword_reset_needed = true;
         s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
     }
     taskEXIT_CRITICAL(&s_infer_mux);
@@ -1413,7 +1497,6 @@ void ai_edge_stop_recording(void) {
         ESP_LOGI(TAG, "Dừng ghi âm khẩn cấp (Hủy bởi Cloud/Socket Error).");
         s_cloud_speaking_notified = false;
         s_responding_silent_cycles = 0;
-        ei_wakeword_reset();
         ui_display_hide_voice_overlay();
     }
 }
@@ -1426,6 +1509,7 @@ void ai_edge_abort(void) {
         s_edge_turn_id++;
         s_turn_cloud_attached = false;
         s_manual_finish_requested = false;
+        s_wakeword_reset_needed = true;
         s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
     }
     taskEXIT_CRITICAL(&s_infer_mux);
@@ -1436,7 +1520,6 @@ void ai_edge_abort(void) {
         s_responding_silent_cycles = 0;
         ai_cloud_stop_session();
         audio_hal_stop_playback();
-        ei_wakeword_reset();
         ui_display_hide_voice_overlay();
     }
 }
@@ -1447,7 +1530,9 @@ bool ai_edge_is_recording(void) {
 }
 
 bool ai_edge_is_busy(void) {
-    return (s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
+    return (s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD ||
+            s_manual_wake_requested ||
+            s_cmd_infer_busy);
 }
 
 ai_edge_state_t ai_edge_get_state(void) {

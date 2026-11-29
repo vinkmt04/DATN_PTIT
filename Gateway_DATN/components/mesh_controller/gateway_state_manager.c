@@ -344,11 +344,15 @@ void gateway_state_set_node_presence(bool relay_online, bool dimmer_online, bool
     if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         if (s_device_state.relay_node_online != relay_online ||
             s_device_state.dimmer_node_online != dimmer_online ||
-            s_device_state.sensor_node_online != sensor_online) {
+            s_device_state.sensor_node_online != sensor_online ||
+            (!sensor_online && s_device_state.sensor_valid)) {
             changed = true;
             s_device_state.relay_node_online = relay_online;
             s_device_state.dimmer_node_online = dimmer_online;
             s_device_state.sensor_node_online = sensor_online;
+            if (!sensor_online) {
+                s_device_state.sensor_valid = false;
+            }
         }
         memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
         xSemaphoreGive(s_state_mutex);
@@ -377,8 +381,12 @@ void gateway_state_set_single_node_online(const char *dev_type, bool online) {
                 changed = true;
             }
         } else if (strstr(dev_type, "sensor") != NULL) {
-            if (s_device_state.sensor_node_online != online) {
+            if (s_device_state.sensor_node_online != online ||
+                (!online && s_device_state.sensor_valid)) {
                 s_device_state.sensor_node_online = online;
+                if (!online) {
+                    s_device_state.sensor_valid = false;
+                }
                 changed = true;
             }
         }

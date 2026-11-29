@@ -66,17 +66,6 @@ void iot_cloud_publish_telemetry_now(void) {
         if (s_pub_mutex) xSemaphoreGive(s_pub_mutex);
         return;
     }
-    s_force_republish = false;
-
-    s_last_dimmer_status = cur_dimmer_status;
-    s_last_dimmer_bri = cur_dimmer_bri;
-    s_last_relay_status = cur_relay_status;
-    s_last_sensor_ok = sensor_ok;
-    if (sensor_ok) {
-        s_last_temp = st.temperature;
-        s_last_hum = st.humidity;
-    }
-    s_last_pub_ms = now_ms;
 
     cJSON *root = cJSON_CreateObject();
     if (!root) {
@@ -104,6 +93,16 @@ void iot_cloud_publish_telemetry_now(void) {
     if (json_str) {
         int msg_id = esp_mqtt_client_enqueue(s_mqtt_client, "v1/devices/me/telemetry", json_str, 0, 0, 0, true);
         if (msg_id >= 0) {
+            s_force_republish = false;
+            s_last_dimmer_status = cur_dimmer_status;
+            s_last_dimmer_bri = cur_dimmer_bri;
+            s_last_relay_status = cur_relay_status;
+            s_last_sensor_ok = sensor_ok;
+            if (sensor_ok) {
+                s_last_temp = st.temperature;
+                s_last_hum = st.humidity;
+            }
+            s_last_pub_ms = now_ms;
             ESP_LOGI(TAG, "Queued Telemetry to ThingsBoard: %s", json_str);
         } else {
             ESP_LOGW(TAG, "Failed to enqueue Telemetry (err=%d)", msg_id);
@@ -139,13 +138,18 @@ static void handle_rpc_request(const char *topic, const char *data, size_t data_
             if (cJSON_IsObject(params)) {
                 cJSON *s = cJSON_GetObjectItem(params, "status");
                 cJSON *b = cJSON_GetObjectItem(params, "brightness");
-                if (cJSON_IsNumber(s)) status = s->valueint;
+                if (cJSON_IsBool(s)) status = cJSON_IsTrue(s) ? 1 : 0;
+                else if (cJSON_IsNumber(s)) status = s->valueint;
                 if (cJSON_IsNumber(b)) brightness = b->valueint;
+            } else if (cJSON_IsBool(params)) {
+                status = cJSON_IsTrue(params) ? 1 : 0;
             } else if (cJSON_IsNumber(params)) {
                 brightness = params->valueint;
                 status = (brightness > 0) ? 1 : 0;
             }
 
+            if (brightness < 0) brightness = 0;
+            if (brightness > 100) brightness = 100;
             mesh_controller_set_dimmer(status == 1, (uint8_t)brightness);
             esp_mqtt_client_enqueue(s_mqtt_client, rpc_response_topic, "{\"result\":\"ok\"}", 0, 1, 0, true);
         }
@@ -239,6 +243,16 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         s_is_connected = false;
         break;
 
+    case MQTT_EVENT_ERROR:
+        if (event && event->error_handle) {
+            ESP_LOGE(TAG, "ThingsBoard MQTT Error: type=%d, sock_errno=%d",
+                     (int)event->error_handle->error_type,
+                     event->error_handle->esp_transport_sock_errno);
+        } else {
+            ESP_LOGE(TAG, "ThingsBoard MQTT Error: unknown");
+        }
+        break;
+
     case MQTT_EVENT_DATA:
         if (event->topic && event->data) {
             char *topic_str = strndup(event->topic, event->topic_len);
@@ -263,6 +277,9 @@ static void on_wifi_ip_event(void *arg, esp_event_base_t base, int32_t event_id,
             if (esp_mqtt_client_start(s_mqtt_client) == ESP_OK) {
                 s_mqtt_started = true;
             }
+        } else if (s_mqtt_client && s_mqtt_started && !s_is_connected) {
+            ESP_LOGI(TAG, "Wi-Fi re-acquired IP -> Reconnecting ThingsBoard MQTT immediately...");
+            esp_mqtt_client_reconnect(s_mqtt_client);
         }
     } else if (base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         s_is_connected = false;
@@ -284,8 +301,11 @@ void iot_cloud_init(void) {
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker.address.uri = THINGSBOARD_BROKER_URI,
         .credentials.username = THINGSBOARD_ACCESS_TOKEN,
-        .task.stack_size = 5120,
-        .task.priority = 3,
+        .session.keepalive = 30,              // Gửi PINGREQ mỗi 30s giữ sống NAT Hotspot/Router/ThingsBoard LB
+        .network.timeout_ms = 10000,          // Chờ phản hồi mạng tối đa 10s
+        .network.reconnect_timeout_ms = 4000, // Thử kết nối lại sau 4s thay vì 10s mặc định
+        .task.stack_size = 4608,
+        .task.priority = 4,                   // Tránh bị các task UI/AI bỏ đói nhịp nhận PINGRESP
     };
 
     s_mqtt_client = esp_mqtt_client_init(&mqtt_cfg);

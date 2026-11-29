@@ -9,7 +9,7 @@ idf_component_register(
         "ui_screen_prov.c"
         "ui_voice_overlay.c"
         "ui_font_vn_14.c"
-    INCLUDE_DIRS "."
+    INCLUDE_DIRS "." "include"
     REQUIRES 
         esp_lcd 
         driver 

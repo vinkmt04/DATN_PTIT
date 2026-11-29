@@ -605,10 +605,8 @@ bool device_registry_is_type_online(otInstance *instance, thread_dev_type_t type
 
         // 1. Kiem tra hoat dong truyen thong gan nhat tu ban tin /report thuc te
         int64_t timeout_limit_ms = (type == THREAD_DEV_SENSOR) ? SENSOR_PRESENCE_TIMEOUT_MS : ACTUATOR_PRESENCE_TIMEOUT_MS;
-        extern bool ai_edge_is_busy(void);
-        bool edge_busy = ai_edge_is_busy();
         if (s_entries[type].last_seen_ms > 0 &&
-            (edge_busy || (now_ms - s_entries[type].last_seen_ms < timeout_limit_ms))) {
+            (now_ms - s_entries[type].last_seen_ms < timeout_limit_ms)) {
             is_online = true;
         }
         xSemaphoreGive(s_reg_mutex);

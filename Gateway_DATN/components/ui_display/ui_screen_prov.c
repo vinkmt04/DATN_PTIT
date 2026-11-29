@@ -13,10 +13,11 @@ static void btn_prov_cancel_cb(lv_event_t *e) {
     (void)e;
     static int64_t s_last_cancel_us = 0;
     int64_t now_us = esp_timer_get_time();
-    if ((now_us - s_last_cancel_us) < 500000LL) {
+    if ((now_us - s_last_cancel_us) < 350000LL) {
         return;
     }
     s_last_cancel_us = now_us;
+    ui_display_swallow_touch_until_release();
     ui_screen_prov_update_status("Đang hủy...");
     sys_core_cancel_provisioning();
 }
@@ -96,12 +97,12 @@ lv_obj_t *ui_screen_prov_init(void) {
     lv_label_set_text(s_lbl_prov_status, sys_core_get_prov_status_text());
 
     lv_obj_t *btn_cancel = lv_btn_create(right_panel);
-    lv_obj_set_size(btn_cancel, 96, 30);
+    lv_obj_set_size(btn_cancel, 106, 36);
     lv_obj_align(btn_cancel, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
     lv_obj_set_style_bg_color(btn_cancel, lv_color_hex(0xE5E5EA), 0);
     lv_obj_set_style_radius(btn_cancel, UI_RADIUS_BUTTON, 0);
     lv_obj_set_ext_click_area(btn_cancel, 8);
-    lv_obj_add_event_cb(btn_cancel, btn_prov_cancel_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(btn_cancel, btn_prov_cancel_cb, LV_EVENT_PRESSED, NULL);
 
     lv_obj_t *lbl_cancel = lv_label_create(btn_cancel);
     lv_obj_center(lbl_cancel);

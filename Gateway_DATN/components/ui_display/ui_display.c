@@ -187,6 +187,8 @@ static void lvgl_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
             s_last_pressed = false;
             s_glitch_hold = 0;
             data->state = LV_INDEV_STATE_REL;
+            data->point.x = s_last_tx;
+            data->point.y = s_last_ty;
             if (!xpt2046_is_irq_active()) {
                 s_waking_up = false; // Chỉ mở khóa khi ngón tay đã nhấc thật khỏi mặt kính
             }
@@ -443,16 +445,16 @@ void ui_display_init(void) {
         ESP_LOGE(TAG, "Failed to initialize XPT2046 driver!");
     }
 
-    // 4. Cấp phát Double Buffer cho LVGL (20 dòng = 12.8KB x 2 = 25.6KB, tối ưu tốc độ quét)
-    size_t buf_size = UI_LCD_H_RES * 20 * sizeof(lv_color_t);
+    // 4. Cấp phát Double Buffer cho LVGL (14 dòng = 8.96KB x 2 = 17.9KB, tối ưu Internal DRAM)
+    size_t buf_size = UI_LCD_H_RES * 14 * sizeof(lv_color_t);
     lv_color_t *buf1 = (lv_color_t *)heap_caps_malloc(buf_size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     lv_color_t *buf2 = (lv_color_t *)heap_caps_malloc(buf_size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
 
     if (!buf1 || !buf2) {
-        ESP_LOGE(TAG, "Failed to allocate 20-line DMA buffers for LVGL! Falling back to 14 lines.");
+        ESP_LOGE(TAG, "Failed to allocate 14-line DMA buffers for LVGL! Falling back to 10 lines.");
         if (buf1) free(buf1);
         if (buf2) free(buf2);
-        buf_size = UI_LCD_H_RES * 14 * sizeof(lv_color_t);
+        buf_size = UI_LCD_H_RES * 10 * sizeof(lv_color_t);
         buf1 = (lv_color_t *)heap_caps_malloc(buf_size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         buf2 = (lv_color_t *)heap_caps_malloc(buf_size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     }
