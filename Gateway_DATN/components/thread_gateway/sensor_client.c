@@ -5,6 +5,7 @@
  * Hỗ trợ lưu trữ Snapshot an toàn và gửi CoAP GET dự phòng khi không nhận được Push Report.
  */
 
+#include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -35,7 +36,7 @@
 #define SENSOR_URI          "sensor"
 #define SENSOR_WATCHDOG_MS  20000  // Gửi CoAP GET nếu quá 20s không nhận được bản tin push từ sensor
 #define SENSOR_PAYLOAD_MAX  512
-#define SENSOR_NODE_ID      "sensor_01"
+#define SENSOR_NODE_ID      "sensor-01"
 
 typedef enum {
     SENSOR_EVENT_RESPONSE,
@@ -161,19 +162,29 @@ static otError sensor_send_get_locked(otInstance *instance)
 static void sensor_process_response(const sensor_event_t *event)
 {
     if (event->type == SENSOR_EVENT_TIMEOUT) {
-        s_sensor_data.state = SENSOR_STATE_TIMEOUT;
+        sensor_client_data_t snap = {0};
+        if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+            s_sensor_data.state = SENSOR_STATE_TIMEOUT;
+            snap = s_sensor_data;
+            xSemaphoreGive(s_sensor_mutex);
+        }
         ESP_LOGW(TAG, "SENSOR_TIMEOUT: %s", SENSOR_NODE_ID);
         if (s_sensor_callback != NULL) {
-            s_sensor_callback(&s_sensor_data);
+            s_sensor_callback(&snap);
         }
         return;
     }
 
     if (event->type == SENSOR_EVENT_ERROR) {
-        s_sensor_data.state = SENSOR_STATE_RESP_ERROR;
+        sensor_client_data_t snap = {0};
+        if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+            s_sensor_data.state = SENSOR_STATE_RESP_ERROR;
+            snap = s_sensor_data;
+            xSemaphoreGive(s_sensor_mutex);
+        }
         ESP_LOGE(TAG, "SENSOR_ERROR: %s (code=%d)", SENSOR_NODE_ID, event->error);
         if (s_sensor_callback != NULL) {
-            s_sensor_callback(&s_sensor_data);
+            s_sensor_callback(&snap);
         }
         return;
     }
@@ -212,7 +223,7 @@ static void sensor_process_response(const sensor_event_t *event)
             s_sensor_data.last_read_ok = (j_ok && cJSON_IsBool(j_ok)) ? cJSON_IsTrue(j_ok) : true;
             s_sensor_data.stale = (j_stale && cJSON_IsBool(j_stale)) ? cJSON_IsTrue(j_stale) : false;
             s_sensor_data.state = s_sensor_data.stale ? SENSOR_STATE_STALE : SENSOR_STATE_GOOD;
-            strncpy(s_sensor_data.node_id, SENSOR_NODE_ID, sizeof(s_sensor_data.node_id) - 1);
+            snprintf(s_sensor_data.node_id, sizeof(s_sensor_data.node_id), "%s", SENSOR_NODE_ID);
             s_next_retry_after_ms = 0;
             snap = s_sensor_data;
             xSemaphoreGive(s_sensor_mutex);
@@ -343,19 +354,34 @@ esp_err_t sensor_client_start(void)
 
     s_sensor_mutex = xSemaphoreCreateMutex();
     s_sensor_queue = xQueueCreate(1, sizeof(sensor_event_t));
-    if (s_sensor_mutex == NULL || s_sensor_queue == NULL) return ESP_ERR_NO_MEM;
+    if (s_sensor_mutex == NULL || s_sensor_queue == NULL) {
+        if (s_sensor_queue) { vQueueDelete(s_sensor_queue); s_sensor_queue = NULL; }
+        if (s_sensor_mutex) { vSemaphoreDelete(s_sensor_mutex); s_sensor_mutex = NULL; }
+        return ESP_ERR_NO_MEM;
+    }
 
     s_snapshot_queue = xQueueCreate(1, sizeof(sensor_client_data_t));
     if (s_snapshot_queue == NULL) {
         vQueueDelete(s_sensor_queue);
         s_sensor_queue = NULL;
+        vSemaphoreDelete(s_sensor_mutex);
+        s_sensor_mutex = NULL;
         return ESP_ERR_NO_MEM;
     }
 
     xQueueOverwrite(s_snapshot_queue, &s_sensor_data);
 
     BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(sensor_poll_task, "sensor_watchdog", 4096, NULL, 4, NULL, 0, MALLOC_CAP_SPIRAM);
-    return (ret == pdPASS) ? ESP_OK : ESP_FAIL;
+    if (ret != pdPASS) {
+        vQueueDelete(s_snapshot_queue);
+        s_snapshot_queue = NULL;
+        vQueueDelete(s_sensor_queue);
+        s_sensor_queue = NULL;
+        vSemaphoreDelete(s_sensor_mutex);
+        s_sensor_mutex = NULL;
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 esp_err_t sensor_client_get_snapshot(sensor_client_data_t *out)
@@ -383,7 +409,7 @@ void sensor_client_notify_report_rx(float temp, float hum, bool is_data)
                 s_sensor_data.state = s_sensor_data.has_valid_sample ? SENSOR_STATE_GOOD : SENSOR_STATE_NO_DATA;
             }
         }
-        strncpy(s_sensor_data.node_id, SENSOR_NODE_ID, sizeof(s_sensor_data.node_id) - 1);
+        snprintf(s_sensor_data.node_id, sizeof(s_sensor_data.node_id), "%s", SENSOR_NODE_ID);
         snap = s_sensor_data;
         xSemaphoreGive(s_sensor_mutex);
     }

@@ -4,7 +4,6 @@
 #include "cJSON.h"
 #include "mesh_controller.h"
 #include "gateway_state_manager.h"
-#include "ai_cloud.h"
 #include "sys_core.h"
 #include "esp_mac.h"
 #include "esp_event.h"
@@ -13,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/timers.h"
 #include "esp_timer.h"
 #include <string.h>
 #include <stdio.h>
@@ -25,6 +25,14 @@ static volatile bool s_is_connected = false;
 static volatile bool s_mqtt_started = false;
 static volatile bool s_force_republish = false;
 static SemaphoreHandle_t s_pub_mutex = NULL;
+static TimerHandle_t s_telemetry_retry_timer = NULL;
+
+static void telemetry_retry_timer_cb(TimerHandle_t xTimer) {
+    (void)xTimer;
+    if (s_is_connected && s_mqtt_client) {
+        iot_cloud_publish_telemetry_now();
+    }
+}
 
 static void on_gateway_state_changed(const gateway_device_state_t *new_state) {
     if (!s_is_connected || !s_mqtt_client) return;
@@ -34,6 +42,9 @@ static void on_gateway_state_changed(const gateway_device_state_t *new_state) {
 void iot_cloud_publish_telemetry_now(void) {
     if (!s_is_connected || !s_mqtt_client) return;
     if (s_pub_mutex && xSemaphoreTake(s_pub_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        if (s_telemetry_retry_timer) {
+            xTimerStart(s_telemetry_retry_timer, 0);
+        }
         return;
     }
 
@@ -103,9 +114,15 @@ void iot_cloud_publish_telemetry_now(void) {
                 s_last_hum = st.humidity;
             }
             s_last_pub_ms = now_ms;
+            if (s_telemetry_retry_timer) {
+                xTimerStop(s_telemetry_retry_timer, 0);
+            }
             ESP_LOGI(TAG, "Queued Telemetry to ThingsBoard: %s", json_str);
         } else {
-            ESP_LOGW(TAG, "Failed to enqueue Telemetry (err=%d)", msg_id);
+            ESP_LOGW(TAG, "Failed to enqueue Telemetry (err=%d) -> Scheduling 3s retry", msg_id);
+            if (s_is_connected && s_telemetry_retry_timer) {
+                xTimerStart(s_telemetry_retry_timer, 0);
+            }
         }
         free(json_str);
     }
@@ -160,7 +177,8 @@ static void handle_rpc_request(const char *topic, const char *data, size_t data_
             int status = 0;
             if (cJSON_IsObject(params)) {
                 cJSON *s = cJSON_GetObjectItem(params, "status");
-                if (cJSON_IsNumber(s)) status = s->valueint;
+                if (cJSON_IsBool(s)) status = cJSON_IsTrue(s) ? 1 : 0;
+                else if (cJSON_IsNumber(s)) status = s->valueint;
             } else if (cJSON_IsBool(params)) {
                 status = cJSON_IsTrue(params) ? 1 : 0;
             } else if (cJSON_IsNumber(params)) {
@@ -176,6 +194,10 @@ static void handle_rpc_request(const char *topic, const char *data, size_t data_
             gateway_device_state_t st;
             gateway_state_get(&st);
             cJSON *resp = cJSON_CreateObject();
+            if (!resp) {
+                cJSON_Delete(root);
+                return;
+            }
 #if GATEWAY_ENABLE_DIMMER
             cJSON_AddNumberToObject(resp, "dimmer_status", st.dimmer_on ? 1 : 0);
             cJSON_AddNumberToObject(resp, "dimmer_brightness", st.dimmer_brightness);
@@ -241,6 +263,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "ThingsBoard MQTT: Disconnected!");
         s_is_connected = false;
+        if (s_telemetry_retry_timer) {
+            xTimerStop(s_telemetry_retry_timer, 0);
+        }
         break;
 
     case MQTT_EVENT_ERROR:
@@ -294,6 +319,9 @@ void iot_cloud_init(void) {
     if (s_pub_mutex == NULL) {
         s_pub_mutex = xSemaphoreCreateMutex();
     }
+    if (s_telemetry_retry_timer == NULL) {
+        s_telemetry_retry_timer = xTimerCreate("tb_tele_retry", pdMS_TO_TICKS(3000), pdFALSE, NULL, telemetry_retry_timer_cb);
+    }
 
     // Đăng ký nhận sự kiện thay đổi trạng thái từ Gateway State Manager
     gateway_state_register_callback(on_gateway_state_changed);
@@ -309,6 +337,10 @@ void iot_cloud_init(void) {
     };
 
     s_mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
+    if (!s_mqtt_client) {
+        ESP_LOGE(TAG, "esp_mqtt_client_init failed");
+        return;
+    }
     esp_mqtt_client_register_event(s_mqtt_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
 
     // Đăng ký nhận sự kiện IP để chỉ khởi động MQTT khi Wi-Fi đã sẵn sàng

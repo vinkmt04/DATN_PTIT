@@ -1144,7 +1144,18 @@ static void audio_recording_task(void *arg) {
                         (cmd_samples_from_speech >= EI_COMMAND_BUFFER_SAMPLES)) {
                         cmd_inference_dispatched = true;
 
-                        if (s_cmd_infer_snapshot && s_cmd_infer_task_handle) {
+                        bool infer_currently_busy = false;
+                        bool commit_cloud_fallback = false;
+                        taskENTER_CRITICAL(&s_infer_mux);
+                        infer_currently_busy = s_cmd_infer_busy;
+                        if (infer_currently_busy || !s_cmd_infer_snapshot || !s_cmd_infer_task_handle || !cmd_audio_buffer) {
+                            s_edge_state = AI_EDGE_STATE_STREAMING_SPEECH;
+                            streaming_counter = 0;
+                            commit_cloud_fallback = s_turn_cloud_attached;
+                        }
+                        taskEXIT_CRITICAL(&s_infer_mux);
+
+                        if (!infer_currently_busy && s_cmd_infer_snapshot && s_cmd_infer_task_handle && cmd_audio_buffer) {
                             memset(s_cmd_infer_snapshot, 0, EI_COMMAND_BUFFER_SAMPLES * sizeof(int16_t));
                             memcpy(s_cmd_infer_snapshot, cmd_audio_buffer, cmd_samples_from_speech * sizeof(int16_t));
                             taskENTER_CRITICAL(&s_infer_mux);
@@ -1157,9 +1168,11 @@ static void audio_recording_task(void *arg) {
                             streaming_counter = 0;
                             taskEXIT_CRITICAL(&s_infer_mux);
                             xTaskNotify(s_cmd_infer_task_handle, CMD_INFER_EVT_START, eSetBits);
-                        } else {
-                            s_edge_state = AI_EDGE_STATE_STREAMING_SPEECH;
-                            streaming_counter = 0;
+                        } else if (infer_currently_busy) {
+                            ESP_LOGW(TAG, ">>> [MODEL 2 BUSY GUARD] cmd_infer_task đang bận -> Không ghi đè snapshot, chuyển thẳng Cloud Stream! <<<");
+                            if (sys_core_is_wifi_connected() && commit_cloud_fallback) {
+                                ai_cloud_commit_turn();
+                            }
                         }
                         break;
                     }

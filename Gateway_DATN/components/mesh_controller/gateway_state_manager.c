@@ -175,33 +175,41 @@ bool gateway_state_is_sensor_registered(void) {
 void gateway_state_set_device_registered(const char *dev_type, bool registered) {
     if (dev_type == NULL) return;
     bool changed = false;
+    const char *reg_name = NULL;
     gateway_device_state_t copy;
 
-    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
         if (strstr(dev_type, "relay") != NULL) {
+            reg_name = "relay";
             if (s_device_state.relay_registered != registered) {
                 s_device_state.relay_registered = registered;
                 changed = true;
             }
             if (!registered) s_device_state.relay_node_online = false;
-            device_registry_set_registered("relay", registered);
         } else if (strstr(dev_type, "dimmer") != NULL) {
+            reg_name = "dimmer";
             if (s_device_state.dimmer_registered != registered) {
                 s_device_state.dimmer_registered = registered;
                 changed = true;
             }
             if (!registered) s_device_state.dimmer_node_online = false;
-            device_registry_set_registered("dimmer", registered);
         } else if (strstr(dev_type, "sensor") != NULL) {
+            reg_name = "sensor";
             if (s_device_state.sensor_registered != registered) {
                 s_device_state.sensor_registered = registered;
                 changed = true;
             }
-            if (!registered) s_device_state.sensor_node_online = false;
-            device_registry_set_registered("sensor", registered);
+            if (!registered) {
+                s_device_state.sensor_node_online = false;
+                s_device_state.sensor_valid = false;
+            }
         }
         memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
         xSemaphoreGive(s_state_mutex);
+    }
+
+    if (reg_name != NULL) {
+        device_registry_set_registered(reg_name, registered);
     }
 
     if (changed) {
@@ -256,14 +264,15 @@ void gateway_state_get(gateway_device_state_t *out_state) {
     bool reg_r = false, reg_d = false, reg_s = false;
     device_registry_get_registered(&reg_r, &reg_d, &reg_s);
 
-    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
         s_device_state.relay_registered = reg_r;
         s_device_state.dimmer_registered = reg_d;
         s_device_state.sensor_registered = reg_s;
         memcpy(out_state, &s_device_state, sizeof(gateway_device_state_t));
         xSemaphoreGive(s_state_mutex);
     } else {
-        memcpy(out_state, &s_device_state, sizeof(gateway_device_state_t));
+        ESP_LOGW(TAG, "gateway_state_get mutex timeout");
+        memset(out_state, 0, sizeof(gateway_device_state_t));
         out_state->relay_registered = reg_r;
         out_state->dimmer_registered = reg_d;
         out_state->sensor_registered = reg_s;
@@ -418,32 +427,40 @@ void gateway_state_set_mesh_count(uint8_t count) {
 }
 
 void gateway_state_set_power(float watts) {
+    bool locked = false;
     gateway_device_state_t copy;
-    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
         s_device_state.power_watts = watts;
         memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
+        locked = true;
         xSemaphoreGive(s_state_mutex);
     }
-    notify_state_changed(&copy);
+    if (locked) {
+        notify_state_changed(&copy);
+    }
 }
 
 void gateway_state_set_light(uint16_t lux) {
+    bool locked = false;
     gateway_device_state_t copy;
-    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
         s_device_state.light_lux = lux;
         memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
+        locked = true;
         xSemaphoreGive(s_state_mutex);
     }
-    notify_state_changed(&copy);
+    if (locked) {
+        notify_state_changed(&copy);
+    }
 }
 
 bool gateway_state_get_tool_voice_feedback(void) {
     bool enabled = false;
-    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
         enabled = s_device_state.tool_voice_feedback;
         xSemaphoreGive(s_state_mutex);
     } else {
-        enabled = s_device_state.tool_voice_feedback;
+        ESP_LOGW(TAG, "gateway_state_get_tool_voice_feedback mutex timeout");
     }
     return enabled;
 }
@@ -452,17 +469,15 @@ void gateway_state_set_tool_voice_feedback(bool enabled) {
     bool changed = false;
     gateway_device_state_t copy;
 
-    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
         if (s_device_state.tool_voice_feedback != enabled) {
             changed = true;
             s_device_state.tool_voice_feedback = enabled;
         }
         memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
         xSemaphoreGive(s_state_mutex);
-    } else if (s_device_state.tool_voice_feedback != enabled) {
-        changed = true;
-        s_device_state.tool_voice_feedback = enabled;
-        memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
+    } else {
+        ESP_LOGW(TAG, "gateway_state_set_tool_voice_feedback mutex timeout");
     }
 
     if (changed) {

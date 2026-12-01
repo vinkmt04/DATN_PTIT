@@ -115,6 +115,20 @@ static bool s_is_dragging_slider = false;
 
 static void update_relay_ui(bool is_online, bool is_on) {
     if (!s_card_relay) return;
+
+    static bool s_relay_ui_inited = false;
+    static bool s_last_relay_rendered_online = false;
+    static bool s_last_relay_rendered_on = false;
+
+    if (s_relay_ui_inited &&
+        s_last_relay_rendered_online == is_online &&
+        s_last_relay_rendered_on == is_on) {
+        return;
+    }
+    s_relay_ui_inited = true;
+    s_last_relay_rendered_online = is_online;
+    s_last_relay_rendered_on = is_on;
+
     if (!is_online) {
         // Mờ xám khi Offline
         lv_obj_set_style_opa(s_card_relay, LV_OPA_60, 0);
@@ -1652,6 +1666,13 @@ void ui_screen_dashboard_update_state(const gateway_device_state_t *state) {
     s_relay_online_local = state->relay_node_online;
     s_dimmer_online_local = state->dimmer_node_online;
     s_sensor_online_local = state->sensor_node_online;
+
+    if (!state->relay_node_online) {
+        s_relay_optimistic_until_us = 0;
+    }
+    if (!state->dimmer_node_online) {
+        s_dimmer_optimistic_until_us = 0;
+    }
 
     int64_t now_us = esp_timer_get_time();
     if (now_us >= s_relay_optimistic_until_us) {

@@ -18,18 +18,21 @@
 #include "wifi_provisioning/scheme_softap.h"
 #include "esp_heap_caps.h"
 #include "cJSON.h"
+#include <stdio.h>
 #include <string.h>
 
 static const char *TAG = "sys_core";
 
 #define PROV_SECURITY WIFI_PROV_SECURITY_1
-#define PROV_POP "12345678" // Mật khẩu cấu hình (Proof of Possession)
+#define PROV_SERVICE_NAME "PROV_Voice_Gateway"
 #if __has_include("app_secrets.h")
 #include "app_secrets.h"
 #endif
+#ifndef PROV_POP
+#define PROV_POP "12345678" // Mật khẩu cấu hình (Proof of Possession)
+#endif
 
 #define MAXIMUM_RETRY 5
-#define BOOT_BUTTON_GPIO 0
 
 #ifndef DEFAULT_WIFI_SSID
 #define DEFAULT_WIFI_SSID "YOUR_WIFI_SSID"
@@ -164,6 +167,7 @@ static void event_handler(void* arg, esp_event_base_t event_base,
                 break;
         }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
         esp_wifi_set_ps(WIFI_PS_NONE);
         esp_wifi_set_max_tx_power(68); // 17 dBm: giảm ~40% xung dòng đỉnh 3.3V, hạn chế gợn nguồn vào mic INMP441
         if (s_is_provisioning_mode) {
@@ -276,7 +280,11 @@ bool sys_core_is_provisioning(void) {
 }
 
 const char *sys_core_get_prov_qr_payload(void) {
-    return "{\"ver\":\"v1\",\"name\":\"PROV_Voice_Gateway\",\"pop\":\"12345678\",\"transport\":\"softap\"}";
+    static char s_qr_payload[128];
+    snprintf(s_qr_payload, sizeof(s_qr_payload),
+             "{\"ver\":\"v1\",\"name\":\"%s\",\"pop\":\"%s\",\"transport\":\"softap\"}",
+             PROV_SERVICE_NAME, PROV_POP);
+    return s_qr_payload;
 }
 
 const char *sys_core_get_prov_status_text(void) {
@@ -390,7 +398,7 @@ void sys_core_init(void) {
         ESP_LOGI(TAG, "Starting Wi-Fi provisioning (SoftAP)...");
         s_is_provisioning_mode = true;
         snprintf(s_prov_status_text, sizeof(s_prov_status_text), "Quét mã QR bằng app ESP SoftAP");
-        const char *service_name = "PROV_Voice_Gateway";
+        const char *service_name = PROV_SERVICE_NAME;
         wifi_prov_security_t security = PROV_SECURITY;
         ESP_ERROR_CHECK(wifi_prov_mgr_start_provisioning(security, PROV_POP, service_name, NULL));
 
@@ -406,6 +414,7 @@ void sys_core_init(void) {
         ESP_LOGI(TAG, "Already provisioned. Connecting to Wi-Fi...");
         wifi_prov_mgr_deinit();
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
         ESP_ERROR_CHECK(esp_wifi_start());
         esp_wifi_set_max_tx_power(68); // Trần công suất 17 dBm (giảm xung dòng đỉnh 3.3V)
         ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
@@ -424,9 +433,9 @@ void sys_core_init(void) {
         ESP_LOGI(TAG, "==================================================");
     } else {
         ESP_LOGW(TAG, "==================================================");
-        ESP_LOGW(TAG, ">>> [BOOT OFFLINE] Không có Wi-Fi sau 3.5s -> Khởi động chế độ OFFLINE! <<<");
+        ESP_LOGW(TAG, ">>> [BOOT OFFLINE] Không có Wi-Fi sau 4s -> Khởi động chế độ OFFLINE! <<<");
         ESP_LOGW(TAG, ">>> Mic, Loa, Mesh Controller và Edge AI sẵn sàng 100%% không cần Internet <<<");
-        ESP_LOGW(TAG, ">>> Luồng kết nối Wi-Fi sẽ tự động thử lại mỗi 15s ở chế độ nền <<<");
+        ESP_LOGW(TAG, ">>> Luồng kết nối Wi-Fi sẽ tự động thử lại nền (backoff 1s/2s/4s/8s) <<<");
         ESP_LOGW(TAG, "==================================================");
         if (s_reconnect_timer) {
             xTimerStart(s_reconnect_timer, 0);

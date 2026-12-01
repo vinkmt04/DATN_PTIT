@@ -26,7 +26,6 @@ volatile uint32_t buffered_bytes = 0;
 #define REBUFFER_TARGET_BYTES      19200 // ~400ms Re-buffer giữa lượt
 #define REBUFFER_TIMEOUT_MS        500   // Timeout gom lại giữa lượt (tính từ khi có byte đầu tiên)
 
-static volatile uint32_t buffer_target_bytes = JITTER_BUFFER_TARGET_BYTES;
 static volatile uint32_t s_buffering_wait_ms = 0;
 static volatile bool s_is_re_buffering = false;
 static volatile bool is_turn_active = false;
@@ -59,11 +58,18 @@ static void audio_playback_task(void *arg) {
     uint32_t idle_time_ms = 0;
     uint32_t underrun_empty_ms = 0;
 
-    // Cấp phát Bounce Buffer 4096 bytes trong Internal SRAM DMA để decoupling hoàn toàn RingBuffer PSRAM khỏi i2s_channel_write
-    uint8_t *bounce_buf = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    // Cấp phát Bounce Buffer trong Internal SRAM DMA để decoupling hoàn toàn RingBuffer PSRAM khỏi i2s_channel_write
+    size_t bounce_size = 4096;
+    uint8_t *bounce_buf = (uint8_t *)heap_caps_malloc(bounce_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     if (!bounce_buf) {
-        ESP_LOGE(TAG, "Failed to allocate 4KB internal SRAM bounce buffer! Fallback to malloc");
-        bounce_buf = (uint8_t *)malloc(4096);
+        bounce_size = 2048;
+        ESP_LOGW(TAG, "Failed to allocate 4KB internal DMA bounce buffer! Trying 2KB...");
+        bounce_buf = (uint8_t *)heap_caps_malloc(bounce_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    }
+    if (!bounce_buf) {
+        ESP_LOGE(TAG, "CRITICAL: Failed to allocate internal DMA bounce buffer! Stopping audio_playback_task.");
+        vTaskDelete(NULL);
+        return;
     }
 
     while (1) {
@@ -115,8 +121,8 @@ static void audio_playback_task(void *arg) {
             continue;
         }
 
-        // Nhận từng khối nhỏ (tối đa 4096 bytes ~ 85ms âm thanh) bằng xRingbufferReceiveUpTo.
-        uint8_t *item = (uint8_t *)xRingbufferReceiveUpTo(tx_ringbuf, &item_size, pdMS_TO_TICKS(20), 4096);
+        // Nhận từng khối nhỏ (tối đa bounce_size) bằng xRingbufferReceiveUpTo và luôn copy qua DMA bounce_buf.
+        uint8_t *item = (uint8_t *)xRingbufferReceiveUpTo(tx_ringbuf, &item_size, pdMS_TO_TICKS(20), bounce_size);
         if (item != NULL) {
             idle_time_ms = 0;
             underrun_empty_ms = 0;
@@ -130,14 +136,9 @@ static void audio_playback_task(void *arg) {
                 }
             }
             size_t written = 0;
-            if (bounce_buf && item_size <= 4096) {
-                memcpy(bounce_buf, item, item_size);
-                vRingbufferReturnItem(tx_ringbuf, (void *)item);
-                i2s_channel_write(tx_handle, bounce_buf, item_size, &written, portMAX_DELAY);
-            } else {
-                i2s_channel_write(tx_handle, item, item_size, &written, portMAX_DELAY);
-                vRingbufferReturnItem(tx_ringbuf, (void *)item);
-            }
+            memcpy(bounce_buf, item, item_size);
+            vRingbufferReturnItem(tx_ringbuf, (void *)item);
+            i2s_channel_write(tx_handle, bounce_buf, item_size, &written, portMAX_DELAY);
         } else {
             s_speaker_active = false;
             idle_time_ms += 20;
@@ -149,7 +150,6 @@ static void audio_playback_task(void *arg) {
                     is_buffering = true;
                     s_is_re_buffering = true;
                     s_buffering_wait_ms = 0;
-                    buffer_target_bytes = REBUFFER_TARGET_BYTES; // ~400ms @ 24kHz 16-bit
                     ESP_LOGW(TAG, "Mid-turn underrun >= 450ms detected, re-buffering 400ms (%u bytes)...",
                              (unsigned int)REBUFFER_TARGET_BYTES);
                     underrun_empty_ms = 0;
@@ -205,6 +205,15 @@ void audio_hal_init(void) {
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &rx_std_cfg));
     ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
     ESP_LOGI(TAG, "Microphone initialized.");
+
+    // Khởi tạo Espressif WebRTC VAD với Trigger tích hợp (Phương án A)
+    // Mode 3 (Very Aggressive), 16000Hz, frame 30ms, min_speech = 60ms, min_noise = 120ms
+    s_vad_inst = vad_create_with_param(VAD_MODE_3, 16000, 30, 60, 120);
+    if (s_vad_inst) {
+        ESP_LOGI(TAG, "Espressif Hardware VAD Engine initialized (Mode 3, x4 Pre-Gain, Trigger: 60ms speech, 120ms noise).");
+    } else {
+        ESP_LOGE(TAG, "Failed to initialize Espressif VAD Engine!");
+    }
 
     // --- FROM init_speaker() ---
     i2s_chan_config_t tx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
@@ -266,15 +275,6 @@ void audio_hal_init(void) {
     xTaskCreatePinnedToCoreWithCaps(audio_playback_task, "audio_play_task", 4096, NULL, 8, NULL, 1, MALLOC_CAP_SPIRAM);
     
     ESP_LOGI(TAG, "Speaker initialized with %uKB RingBuffer in PSRAM.", (unsigned int)(rb_size / 1024));
-
-    // Khởi tạo Espressif WebRTC VAD với Trigger tích hợp (Phương án A)
-    // Mode 3 (Very Aggressive), 16000Hz, frame 30ms, min_speech = 60ms, min_noise = 120ms
-    s_vad_inst = vad_create_with_param(VAD_MODE_3, 16000, 30, 60, 120);
-    if (s_vad_inst) {
-        ESP_LOGI(TAG, "Espressif Hardware VAD Engine initialized (Mode 3, x4 Pre-Gain, Trigger: 60ms speech, 120ms noise).");
-    } else {
-        ESP_LOGE(TAG, "Failed to initialize Espressif VAD Engine!");
-    }
 }
 
 size_t audio_hal_record_chunk(int16_t *buffer, size_t buffer_size_bytes) {
@@ -481,6 +481,11 @@ void audio_hal_play_wake_sound(void) {
     uint32_t total_ding_ms = (wake_sound_len * 1000) / (24000 * 2);
     ESP_LOGI(TAG, "Playing wake sound (Full Ding-ding %lu ms)...", (unsigned long)total_ding_ms);
     is_turn_active = false;
+    is_buffering = false;
+    s_is_re_buffering = false;
+    s_buffering_wait_ms = 0;
+    audio_hal_flush_tx();
+    s_flush_requested = false;
     s_is_wake_sound_playing = true;
     s_wake_sound_start_tick = xTaskGetTickCount();
     
@@ -516,7 +521,6 @@ void audio_hal_start_buffering(void) {
     buffered_bytes = 0;
     s_buffering_wait_ms = 0;
     s_is_re_buffering = false;
-    buffer_target_bytes = JITTER_BUFFER_TARGET_BYTES; // 900ms Pre-buffer (43.2KB)
     is_turn_active = true;
     s_flush_requested = false;
     ESP_LOGI(TAG, "Started Jitter Buffering (900ms / 43.2KB)...");
@@ -533,7 +537,7 @@ void audio_hal_force_start_playing(void) {
 
 void audio_hal_flush_tx(void) {
     s_flush_requested = true;
-    int timeout = 6; // Đợi tối đa 60ms để luồng audio_playback_task xả sạch đệm
+    int timeout = 20; // Đợi tối đa 200ms (> 85ms chu kỳ i2s_channel_write) để luồng audio_playback_task xả sạch đệm
     while (s_flush_requested && timeout-- > 0) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -546,6 +550,7 @@ void audio_hal_play_error_sound(void) {
     s_is_re_buffering = false;
     s_buffering_wait_ms = 0;
     audio_hal_flush_tx(); // Xả sạch âm thanh cũ đồng bộ trước khi phát tiếng báo lỗi
+    s_flush_requested = false;
     
     audio_hal_play_chunk(error_sound_pcm, error_sound_len);
     vTaskDelay(pdMS_TO_TICKS(error_sound_len / 48 + 50));

@@ -19,10 +19,15 @@ static const char *TAG = "mesh_controller";
 // Bỏ qua các bản tin heartbeat phản ánh trạng thái cũ đến trong vòng 3.6s sau khi Gateway vừa gửi lệnh điều khiển
 static int64_t s_relay_cmd_in_flight_until_ms = 0;
 static bool    s_relay_target_state = false;
+static bool    s_relay_has_prev = false;
+static bool    s_relay_prev_state = false;
 static int     s_relay_fail_count = 0;
 
 static int64_t s_dimmer_cmd_in_flight_until_ms = 0;
 static uint8_t s_dimmer_target_bri = 0;
+static bool    s_dimmer_has_prev = false;
+static bool    s_dimmer_prev_on = false;
+static uint8_t s_dimmer_prev_bri = 0;
 static int     s_dimmer_fail_count = 0;
 
 // Callback nhận dữ liệu DHT11 từ sensor_client (Thread CoAP)
@@ -54,6 +59,7 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
     if (status == ACTUATOR_CONFIRMED) {
         if (device == ACTUATOR_RELAY) {
             s_relay_fail_count = 0;
+            s_relay_has_prev = false;
             bool on = (confirmed_value == 1);
             s_relay_cmd_in_flight_until_ms = 0; // Đã nhận xác nhận từ node, kết thúc guard
             device_registry_record_activity("relay");
@@ -64,6 +70,7 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
             ESP_LOGI(TAG, "Relay state confirmed from Thread Mesh: %s", on ? "ON" : "OFF");
         } else if (device == ACTUATOR_DIMMER) {
             s_dimmer_fail_count = 0;
+            s_dimmer_has_prev = false;
             bool on = (confirmed_value > 0);
             s_dimmer_cmd_in_flight_until_ms = 0; // Đã nhận xác nhận từ node, kết thúc guard
             device_registry_record_activity("dimmer");
@@ -82,12 +89,16 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
     if (device == ACTUATOR_RELAY) {
         s_relay_cmd_in_flight_until_ms = 0;
         s_relay_fail_count++;
-        // Rollback lại trạng thái đã xác nhận gần nhất
+        // Rollback lại trạng thái đã xác nhận gần nhất (hoặc trạng thái trước lệnh lạc quan)
         actuator_snapshot_t snap;
         if (actuator_get_snapshot(ACTUATOR_RELAY, &snap) == ESP_OK && snap.has_confirmed_value) {
             gateway_state_set_relay(snap.confirmed_value != 0);
             ESP_LOGW(TAG, "Relay command failed -> Rolled back state to %s", snap.confirmed_value ? "ON" : "OFF");
+        } else if (s_relay_has_prev) {
+            gateway_state_set_relay(s_relay_prev_state);
+            ESP_LOGW(TAG, "Relay command failed (no snapshot) -> Rolled back state to %s", s_relay_prev_state ? "ON" : "OFF");
         }
+        s_relay_has_prev = false;
         if (s_relay_fail_count >= 1) {
             ESP_LOGW(TAG, "Relay command TIMEOUT -> Marking OFFLINE immediately");
             device_registry_mark_type_offline(THREAD_DEV_RELAY);
@@ -96,12 +107,17 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
     } else if (device == ACTUATOR_DIMMER) {
         s_dimmer_cmd_in_flight_until_ms = 0;
         s_dimmer_fail_count++;
-        // Rollback lại giá trị đã xác nhận gần nhất
+        // Rollback lại giá trị đã xác nhận gần nhất (hoặc trạng thái trước lệnh lạc quan)
         actuator_snapshot_t snap;
         if (actuator_get_snapshot(ACTUATOR_DIMMER, &snap) == ESP_OK && snap.has_confirmed_value) {
             gateway_state_set_dimmer(snap.confirmed_value > 0, (uint8_t)snap.confirmed_value);
             ESP_LOGW(TAG, "Dimmer command failed -> Rolled back state to %d%%", snap.confirmed_value);
+        } else if (s_dimmer_has_prev) {
+            gateway_state_set_dimmer(s_dimmer_prev_on, s_dimmer_prev_bri);
+            ESP_LOGW(TAG, "Dimmer command failed (no snapshot) -> Rolled back state to %s (%u%%)",
+                     s_dimmer_prev_on ? "ON" : "OFF", s_dimmer_prev_bri);
         }
+        s_dimmer_has_prev = false;
         if (s_dimmer_fail_count >= 1) {
             ESP_LOGW(TAG, "Dimmer command TIMEOUT -> Marking OFFLINE immediately");
             device_registry_mark_type_offline(THREAD_DEV_DIMMER);
@@ -281,11 +297,15 @@ void mesh_controller_set_dimmer(bool on, uint8_t brightness) {
         ESP_LOGW(TAG, "Cannot control Dimmer: not registered in NVS");
         return;
     }
+    gateway_device_state_t st;
+    gateway_state_get(&st);
+    s_dimmer_prev_on = st.dimmer_on;
+    s_dimmer_prev_bri = st.dimmer_brightness;
+    s_dimmer_has_prev = true;
+
     int64_t now_ms = esp_timer_get_time() / 1000;
     if (on) {
         if (brightness == 0) {
-            gateway_device_state_t st;
-            gateway_state_get(&st);
             brightness = st.dimmer_last_brightness > 0 ? st.dimmer_last_brightness : 80;
         }
         s_dimmer_cmd_in_flight_until_ms = now_ms + 3600;
@@ -305,6 +325,11 @@ void mesh_controller_set_relay(bool on) {
         ESP_LOGW(TAG, "Cannot control Relay: not registered in NVS");
         return;
     }
+    gateway_device_state_t st;
+    gateway_state_get(&st);
+    s_relay_prev_state = st.relay_on;
+    s_relay_has_prev = true;
+
     int64_t now_ms = esp_timer_get_time() / 1000;
     s_relay_cmd_in_flight_until_ms = now_ms + 3600;
     s_relay_target_state = on;
