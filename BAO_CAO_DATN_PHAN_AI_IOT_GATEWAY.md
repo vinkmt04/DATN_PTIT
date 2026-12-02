@@ -52,27 +52,25 @@ Chương 1 trình bày cơ sở lý thuyết và bức tranh tổng quan về c�
 
 ### 1.1.1. Tổng quan về hệ thống IoT
 
-Cùng với sự phát triển của các dòng vi điều khiển tiêu thụ điện năng thấp, cảm biến bán dẫn giá thành rẻ và truyền thông không dây băng tần 2,4 GHz, ngày càng nhiều thiết bị vật lý quen thuộc trong đời sống được kết nối vào mạng Internet. Xu hướng này hình thành nên hệ thống Internet vạn vật, kết nối các đối tượng vật lý tích hợp cảm biến, thiết bị điều khiển và bộ xử lý nhúng nhằm tự động thu thập thông số môi trường, trao đổi dữ liệu qua mạng và phối hợp thực hiện tác vụ điều khiển với ít sự can thiệp thủ công từ con người. Thay vì để từng công tắc hay cảm biến hoạt động rời rạc, một hệ thống IoT hoàn chỉnh cho phép theo dõi trạng thái thực tế từ xa, lưu trữ lịch sử đo đạc và điều khiển thiết bị linh hoạt theo nhu cầu sử dụng.
+Hệ thống Internet vạn vật (Internet of Things, IoT) là mô hình kết nối các thiết bị vật lý tích hợp cảm biến, cơ cấu chấp hành và bộ xử lý nhúng qua hạ tầng mạng để thu thập dữ liệu môi trường, trao đổi thông tin và phối hợp điều khiển với mức can thiệp thủ công tối thiểu. Mục đích của hệ thống IoT là chuyển trạng thái của đối tượng vật lý thành dữ liệu số phục vụ giám sát từ xa, tự động hóa vận hành và lưu trữ lịch sử đo đạc thay cho các thao tác rời rạc tại chỗ.
 
-Thiết bị IoT gia đình trao đổi dữ liệu với dịch vụ Internet để cung cấp khả năng giám sát và điều khiển từ xa. Việc tổ chức truy cập thiết bị qua công nghệ web còn được mô tả bằng kiến trúc Web of Things. Hai góc nhìn về kết nối thiết bị và tổ chức ứng dụng được trình bày tại Hình 1.1 và Hình 1.2.
+Xét theo cấu trúc chức năng, một hệ thống IoT thường gồm bốn thành phần cơ bản gồm thiết bị đo và điều khiển, mạng kết nối, bộ phận xử lý dữ liệu và lớp ứng dụng. Nhóm thiết bị đo và điều khiển trực tiếp thu nhận đại lượng vật lý hoặc tác động lên tải tiêu thụ; mạng kết nối đảm nhận truyền dẫn bản tin giữa các nút với điểm tập trung hoặc máy chủ; bộ phận xử lý thực hiện tiếp nhận, lưu trữ, lọc dữ liệu và ra quyết định; còn ứng dụng cung cấp giao diện giám sát, cảnh báo và điều khiển cho người dùng. Bốn thành phần này được minh họa trong kiến trúc tham chiếu ở Hình 1.1.
 
-![Hình 1.1: Ví dụ kết nối thiết bị trong ứng dụng IoT gia đình](report_assets/reference_images/Hinh_1.1_ref_IoT_Overview.png)
+![Hình 1.1: Kiến trúc tham chiếu bốn thành phần của hệ thống IoT](report_assets/reference_images/Hinh_1.2_ref_IoT_Architecture.png)
 
-*Hình 1.1. Ví dụ kết nối thiết bị trong ứng dụng IoT gia đình.*
-
-*Nguồn: Wikimedia Commons.*
-
-Xét theo chức năng, một hệ thống IoT gồm thiết bị đo và điều khiển, mạng truyền dữ liệu, dịch vụ xử lý và giao diện ứng dụng. Cảm biến cung cấp số đo, thiết bị điều khiển thay đổi trạng thái tải, còn mạng chuyển các bản tin đến nơi xử lý. Máy chủ có thể lưu dữ liệu và cung cấp giao diện giám sát từ xa. Cách phân chia này giúp xác định trách nhiệm của từng khối, nhưng không quy định mọi hệ thống phải có cùng số lớp hoặc cùng vị trí xử lý dữ liệu.
-
-![Hình 1.2: Các lớp kiến trúc Web of Things](report_assets/reference_images/Hinh_1.2_ref_WoT_Layers.png)
-
-*Hình 1.2. Các lớp kiến trúc Web of Things.*
+*Hình 1.1. Kiến trúc tham chiếu bốn thành phần của hệ thống IoT.*
 
 *Nguồn: Wikimedia Commons.*
 
-Kiến trúc Web of Things trong hình tổ chức khả năng khai thác thiết bị qua bốn lớp chức năng. Lớp truy cập cung cấp giao diện web để đọc dữ liệu và gửi yêu cầu. Lớp tìm kiếm mô tả và hỗ trợ phát hiện tài nguyên thiết bị. Lớp chia sẻ quản lý quyền truy cập và bảo vệ trao đổi dữ liệu. Lớp kết hợp sử dụng các tài nguyên này để xây dựng ứng dụng hoặc phối hợp nhiều dịch vụ. Các lớp trên mô tả cách tổ chức dịch vụ web; chúng không tương ứng trực tiếp với các khối phần cứng, mạng và xử lý của hệ thống IoT.
+Trong quá trình vận hành, dữ liệu được cảm biến thu thập tại điểm đo, đóng gói thành bản tin số rồi truyền qua mạng kết nối về bộ phận xử lý ở biên hoặc trên máy chủ. Tại đây, dữ liệu được kiểm tra, lưu trữ và đối chiếu với ngưỡng vận hành hoặc quy tắc điều khiển; khi cần tác động ngược lại môi trường vật lý, hệ thống phát yêu cầu điều khiển qua đường truyền xuống thiết bị chấp hành và nhận xác nhận trạng thái. Để chu trình khép kín này hoạt động ổn định, hệ thống IoT phải đáp ứng các yêu cầu chung về tính liên thông kết nối, độ tin cậy truyền nhận, khả năng định danh và quản lý thiết bị theo vòng đời, cũng như cơ chế bảo vệ dữ liệu và quyền truy cập trong quá trình truyền tải.
 
-Đối với môi trường nhà thông minh dân dụng, các cảm biến và công tắc thường nằm rải rác qua nhiều phòng có tường ngăn cách. Nếu toàn bộ thiết bị đều kết nối trực tiếp vào bộ phát Wi-Fi theo mô hình hình sao, mạng dễ gặp tình trạng quá tải kết nối đồng thời, tiêu hao năng lượng lớn và mất sóng ở các vị trí khuất. Vì vậy, phần kết nối cục bộ cần một chuẩn mạng lưới không dây tiêu thụ điện thấp, có khả năng chuyển tiếp đa chặng và tự tìm đường khi một nút gặp sự cố, dẫn đến việc lựa chọn mạng Thread Mesh trình bày ở mục 1.1.2.
+Nhà thông minh là một ví dụ ứng dụng tiêu biểu của hệ thống IoT, nơi các cảm biến môi trường, công tắc, đèn chiếu sáng và bộ điều khiển trung tâm phối hợp phục vụ sinh hoạt gia đình như minh họa ở Hình 1.2. Trong không gian nhiều phòng có tường ngăn cách, việc lựa chọn công nghệ mạng cục bộ cần xét đồng thời lưu lượng dữ liệu, nguồn cấp năng lượng, phạm vi phủ sóng và nhu cầu chuyển tiếp bản tin. Với các nút truyền dữ liệu dung lượng lớn hoặc có nguồn lưới ổn định như thiết bị trung tâm hay camera, Wi-Fi đáp ứng tốt băng thông cao khi vùng phủ sóng đến được bộ định tuyến. Ngược lại, đối với số lượng lớn cảm biến và cơ cấu chấp hành đặt rải rác ở vị trí khuất, lưu lượng bản tin ngắn và có thể dùng nguồn pin hoặc cần chuyển tiếp giữa các nút, kết nối hình sao phụ thuộc một điểm phát đơn lẻ dễ gặp hạn chế về tầm phủ và tiêu thụ năng lượng. Điều này dẫn tới nhu cầu sử dụng mạng lưới không dây công suất thấp có khả năng chuyển tiếp đa chặng như mạng Thread trình bày ở mục 1.1.2.
+
+![Hình 1.2: Ví dụ kết nối thiết bị trong ứng dụng IoT gia đình](report_assets/reference_images/Hinh_1.1_ref_IoT_Overview.png)
+
+*Hình 1.2. Ví dụ kết nối thiết bị trong ứng dụng IoT gia đình.*
+
+*Nguồn: Wikimedia Commons.*
 
 ### 1.1.2. Tổng quan về mạng Thread Mesh
 
@@ -104,43 +102,41 @@ Thread phù hợp với bản tin điều khiển và số đo dung lượng nh�
 
 Trong cách xử lý tập trung, dữ liệu đầu vào được truyền đến máy chủ để phân tích và kết quả được gửi về thiết bị. Cách tổ chức này thuận lợi khi cần tài nguyên tính toán lớn, nhưng thời gian phản hồi và khả năng sử dụng dịch vụ phụ thuộc đường truyền. Khi mất Internet, những chức năng phải gọi máy chủ sẽ bị gián đoạn; chức năng đã được triển khai cục bộ vẫn có thể tiếp tục. Trí tuệ nhân tạo tại biên đưa mô hình đã huấn luyện đến gần nguồn dữ liệu để giảm sự phụ thuộc đó.
 
-Trên phân khúc vi điều khiển nhỏ gọn không có bộ xử lý đồ họa rời, nhánh học máy kích thước siêu nhỏ TinyML hướng tới vận hành mạng nơ-ron sâu trong giới hạn tài nguyên rất chật hẹp, thường chỉ có vài trăm kilobyte SRAM nội và vài megabyte bộ nhớ Flash lưu chương trình. Một mô hình học sâu muốn chạy ổn định và kịp thời gian thực trong môi trường này phải trải qua bước tối ưu hóa kiến trúc và nén dữ liệu trước khi biên dịch.
+Vị trí thực hiện suy luận tại biên có thể đặt trực tiếp trên thiết bị đầu cuối, trên bộ điều khiển trung tâm Gateway hoặc trên máy tính cục bộ đặt gần nguồn phát sinh dữ liệu, như minh họa ở Hình 1.5. Về vòng đời phát triển, cần phân biệt rõ giai đoạn huấn luyện và giai đoạn triển khai suy luận: việc huấn luyện đòi hỏi tập dữ liệu lớn và năng lực tính toán mạnh nên thường thực hiện trên máy chủ hoặc nền tảng đám mây, sau đó mô hình thu được mới được xuất sang thiết bị biên để thực hiện suy luận trực tiếp trên dữ liệu mới.
 
-![Hình 1.5: Các kỹ thuật tối ưu và nén mạng nơ-ron cho thiết bị biên](report_assets/reference_images/Hinh_1.5_ref_NN_Compression_Quantization.png)
+![Hình 1.5: Kiến trúc xử lý dữ liệu tại nút biên gần nguồn phát sinh](report_assets/reference_images/Hinh_1.3_ref_Edge_Computing.png)
 
-*Hình 1.5. Các kỹ thuật tối ưu và nén mạng nơ-ron cho thiết bị biên.*
+*Hình 1.5. Kiến trúc xử lý dữ liệu tại nút biên gần nguồn phát sinh.*
 
 *Nguồn: Wikimedia Commons.*
 
-Cắt tỉa loại bỏ một phần trọng số trong mạng để giảm khối lượng tính toán hoặc lưu trữ. Lượng tử hóa giảm số bit biểu diễn trọng số và một số kết quả trung gian. Chẳng hạn, một trọng số INT8 chiếm một phần tư dung lượng của FP32. Tỷ lệ giảm bộ nhớ của cả ứng dụng còn phụ thuộc bộ đệm đầu vào và cách thực hiện phép tính. Biên dịch mô hình thành mã tĩnh tiếp tục giảm phần tài nguyên dùng để quản lý đồ thị khi chạy. Hình 1.6 minh họa kết quả của một công cụ biên dịch.
+Việc xử lý cục bộ tại biên giúp giảm lưu lượng truyền tải liên tục lên mạng bên ngoài, rút ngắn độ trễ phản hồi cho các tác vụ thời gian thực và duy trì được chức năng cốt lõi ngay cả khi đường Internet gián đoạn. Tuy nhiên, triển khai tại biên cũng gặp các giới hạn rõ rệt về năng lực tính toán, dung lượng bộ nhớ, ngân sách năng lượng, phạm vi bài toán nhận dạng thường bị giới hạn trong tập nhãn cố định và sự bất tiện khi cần cập nhật lại mô hình hàng loạt.
 
-![Hình 1.6: Minh họa tài nguyên khi biên dịch mô hình](report_assets/reference_images/Hinh_1.6_ref_EON_Compiler_RAM.png)
+Trên phân khúc vi điều khiển nhỏ gọn không có bộ xử lý đồ họa rời, nhánh học máy kích thước siêu nhỏ TinyML là trường hợp triển khai AI tại biên trong giới hạn tài nguyên rất chật hẹp, thường chỉ có vài trăm kilobyte SRAM nội và vài megabyte bộ nhớ Flash. Để đáp ứng ràng buộc này, mô hình sau huấn luyện thường được tinh gọn bằng các bước như cắt tỉa trọng số ít ảnh hưởng, lượng tử hóa từ số thực sang số nguyên độ chính xác thấp và biên dịch tĩnh thành mã máy (Hình 1.6); chi tiết lựa chọn kiến trúc và tham số tối ưu cho hệ thống sẽ được trình bày ở Chương 2.
 
-*Hình 1.6. Minh họa tài nguyên khi biên dịch mô hình.*
+![Hình 1.6: Các kỹ thuật tối ưu và nén mạng nơ-ron cho thiết bị biên](report_assets/reference_images/Hinh_1.5_ref_NN_Compression_Quantization.png)
 
-*Nguồn: Edge Impulse.*
+*Hình 1.6. Các kỹ thuật tối ưu và nén mạng nơ-ron cho thiết bị biên.*
 
-Xử lý tại biên giảm nhu cầu truyền dữ liệu đến máy chủ và cho phép duy trì chức năng nhận dạng cục bộ khi đường Internet gián đoạn. Thời gian xử lý phụ thuộc mô hình, bước trích xuất đặc trưng và phần cứng. Việc bảo vệ dữ liệu cũng phụ thuộc toàn bộ ứng dụng có gửi đầu vào đi hay không. Giới hạn tài nguyên khiến phạm vi nhận dạng thường được xác định trước bằng tập nhãn. Khi mở rộng sang câu nói tự do, số cách diễn đạt và yêu cầu dữ liệu tăng lên.
+*Nguồn: Wikimedia Commons.*
 
 ### 1.2.2. Trí tuệ nhân tạo đám mây
 
-Khác với các mô hình rút gọn chạy trực tiếp trên vi điều khiển, trí tuệ nhân tạo đám mây khai thác các dịch vụ mô hình ngôn ngữ lớn và đa phương thức được triển khai sẵn trên cụm máy chủ đám mây hiệu năng cao. Thay vì phải tự xây dựng hay huấn luyện những mạng nơ-ron hàng tỷ tham số vốn vượt quá khả năng của thiết bị nhúng, hệ thống IoT tiếp cận năng lực hiểu tiếng nói tự nhiên và suy luận ngữ cảnh thông qua các giao diện lập trình ứng dụng API trực tuyến.
+Trí tuệ nhân tạo đám mây là mô hình triển khai các mô hình học sâu và mô hình nền tảng quy mô lớn trên cụm máy chủ tập trung có năng lực tính toán và lưu trữ cao, cung cấp năng lực suy luận cho thiết bị khách qua mạng Internet. Hướng tiếp cận này phục vụ hiệu quả các nhóm ứng dụng cần hiểu ngữ cảnh rộng và xử lý đa phương thức như nhận dạng và tổng hợp tiếng nói tự do, hiểu ngôn ngữ tự nhiên, thị giác máy tính phức tạp hay suy luận hội thoại nhiều lượt.
 
-Các API âm thanh thời gian thực có thể tiếp nhận tiếng nói, xử lý yêu cầu bằng ngôn ngữ tự nhiên và trả giọng nói phản hồi trong cùng một phiên kết nối. Khả năng duy trì ngữ cảnh giúp người dùng hỏi tiếp mà không phải lặp đầy đủ thông tin. Với ứng dụng điều khiển, cơ chế gọi hàm cho phép chuyển yêu cầu ngôn ngữ thành tên thao tác và tham số để chương trình ứng dụng xử lý.
+Ưu điểm chính của trí tuệ nhân tạo đám mây là khai thác được hạ tầng tính toán mạnh mẽ, dễ mở rộng dung lượng phục vụ và cập nhật mô hình tập trung mà không bị bó hẹp bởi bộ nhớ thiết bị nhúng. Đổi lại, mô hình này phụ thuộc trực tiếp vào độ ổn định của kết nối Internet, phát sinh độ trễ truyền mạng biến thiên theo tải hệ thống, tốn chi phí vận hành theo lưu lượng sử dụng và đặt ra yêu cầu kiểm soát dữ liệu âm thanh hoặc ngữ cảnh khi đưa ra khỏi mạng cục bộ.
 
-![Hình 1.7: Quy trình gọi hàm điều khiển khi tích hợp dịch vụ AI đám mây qua API](report_assets/reference_images/Hinh_1.7_ref_Google_Function_Calling.png)
+Trong các hệ thống IoT hiện đại, ứng dụng nhúng không tự lưu trữ hay vận hành mô hình lớn mà giao tiếp với dịch vụ đám mây thông qua giao diện lập trình ứng dụng API. Các API âm thanh thời gian thực cho phép thiết bị gửi tiếng nói của người dùng, duy trì ngữ cảnh xuyên suốt các lượt hỏi đáp kế tiếp và nhận giọng nói phản hồi trong cùng một phiên làm việc. Với bài toán điều khiển, thiết bị khai báo trước tập chức năng được phép thực thi; khi phân tích đúng ý định từ câu nói tự nhiên, dịch vụ đám mây trả về yêu cầu gọi hàm kèm tham số tương ứng để ứng dụng tại chỗ thực hiện trên phần cứng và phản hồi kết quả trở lại cho dịch vụ tổng hợp câu trả lời, như minh họa ở Hình 1.7.
 
-*Hình 1.7. Quy trình gọi hàm điều khiển khi tích hợp dịch vụ AI đám mây qua API.*
+![Hình 1.7: Quy trình tương tác qua API và gọi hàm điều khiển với dịch vụ AI đám mây](report_assets/reference_images/Hinh_1.7_ref_Google_Function_Calling.png)
+
+*Hình 1.7. Quy trình tương tác qua API và gọi hàm điều khiển với dịch vụ AI đám mây.*
 
 *Nguồn: Google Developers.*
 
-Khi thiết lập phiên làm việc qua API, thiết bị trung tâm khai báo sẵn danh sách các chức năng điều khiển và tra cứu được phép thực thi. Khi nhận câu nói của người dùng, mô hình đám mây tự phân tích ý định. Nếu câu nói mang yêu cầu điều khiển thiết bị hoặc hỏi thông số phòng, dịch vụ trả về yêu cầu gọi đúng tên hàm kèm bộ tham số tương ứng. Thiết bị ứng dụng thực thi tác vụ phần cứng thực tế, gửi kết quả trở lại API để dịch vụ tổng hợp thành câu phản hồi tiếng Việt chính xác. Điều này giúp phần mềm nhúng không cần tự xử lý ngữ pháp phức tạp mà vẫn điều khiển thiết bị theo ngôn ngữ tự nhiên. Hạn chế của hướng tiếp cận này là phụ thuộc vào kết nối Internet ổn định, phát sinh độ trễ truyền dẫn mạng và chi phí sử dụng dịch vụ theo lưu lượng, do đó không hợp lý nếu đẩy toàn bộ âm thanh sinh hoạt hàng ngày lên máy chủ.
-
 ### 1.2.3. Kết hợp trí tuệ nhân tạo tại biên và đám mây
 
-Từ phân tích đặc tính kỹ thuật ở hai mục trên, có thể thấy trí tuệ nhân tạo tại biên và trí tuệ nhân tạo đám mây bổ trợ lẫn nhau để giải quyết bài toán cân bằng giữa độ trễ, khả năng chạy ngoại tuyến, chi phí băng thông và sự thông minh trong giao tiếp. Nếu hệ thống chỉ đặt AI tại biên thì phản hồi nhanh và không cần Internet, nhưng trải nghiệm người dùng bị giới hạn vào vài mẫu câu ngắn. Ngược lại, nếu đẩy mọi tín hiệu lên đám mây thì lãng phí băng thông, tăng độ trễ các thao tác đóng ngắt đơn giản và ngừng hoạt động mỗi khi mạng Internet gián đoạn.
-
-Do đó, mô hình điện toán phân tầng kết hợp giữa biên và đám mây được áp dụng rộng rãi trong các hệ thống IoT thông minh hiện đại.
+Từ phân tích hai hướng tiếp cận trên, có thể thấy trí tuệ nhân tạo tại biên và trí tuệ nhân tạo đám mây bổ trợ cho nhau theo nguyên tắc phân tầng xử lý. Việc lựa chọn đặt một tác vụ ở biên hay đưa lên đám mây không dựa trên một tiêu chí đơn lẻ mà cần cân nhắc đồng thời độ nhạy về độ trễ, yêu cầu duy trì hoạt động khi mất Internet, giới hạn băng thông và chi phí truyền dữ liệu, mức độ phức tạp ngữ nghĩa của đầu vào, cũng như tài nguyên tính toán và bộ nhớ khả dụng của thiết bị cục bộ.
 
 ![Hình 1.8: Mô hình phân tầng kết hợp xử lý tại biên và đám mây](report_assets/reference_images/Hinh_1.8_ref_Edge_Cloud_Paradigm.png)
 
@@ -148,7 +144,7 @@ Do đó, mô hình điện toán phân tầng kết hợp giữa biên và đám
 
 *Nguồn: Wikimedia Commons.*
 
-Phía biên nằm gần nguồn phát sinh dữ liệu, còn phía đám mây cung cấp tài nguyên xử lý và lưu trữ tập trung. Ứng dụng có thể đặt các nhiệm vụ có đầu vào xác định trước tại biên và sử dụng API cho những yêu cầu cần hiểu ngôn ngữ rộng hơn. Việc lựa chọn thời điểm gửi dữ liệu cần đánh đổi giữa độ trễ, lưu lượng và nhu cầu bảo vệ thông tin người dùng. Khi kết nối gián đoạn, mức chức năng còn duy trì phụ thuộc vào những thành phần đã được triển khai cục bộ.
+Trong mô hình kết hợp ở Hình 1.8, lớp biên nằm gần nguồn phát sinh dữ liệu đảm nhận sàng lọc tín hiệu, phát hiện sự kiện khởi phát và xử lý các tác vụ có cấu trúc xác định trước hoặc yêu cầu phản ứng nhanh mà không cần kết nối mạng ngoài. Lớp đám mây chỉ được kích hoạt theo phiên khi cần suy luận ngôn ngữ tự nhiên phức tạp, xử lý ngữ cảnh mở hoặc tổng hợp phản hồi linh hoạt. Cách phân chia theo ngưỡng chức năng này giúp tránh việc truyền liên tục toàn bộ dữ liệu thô lên mạng, đồng thời vẫn bảo đảm khả năng mở rộng tương tác thông minh khi hệ thống có kết nối Internet.
 
 ---
 
@@ -178,23 +174,23 @@ Sau lấy mẫu, tín hiệu có thể được lọc thông cao để giảm th
 
 ### 1.3.2. Nhận dạng từ khóa và khẩu lệnh
 
-Bài toán nhận dạng từ khóa KWS trên vi điều khiển giải quyết mục tiêu phát hiện nhanh và chính xác sự xuất hiện của một số cụm từ mục tiêu ngắn trong luồng âm thanh liên tục. Khác với các hệ thống nhận dạng tiếng nói tổng quát cần bộ từ vựng hàng chục nghìn từ và tài nguyên máy chủ lớn, bài toán KWS chỉ làm việc trên tập từ vựng đóng cỡ nhỏ nhưng đòi hỏi độ trễ thấp, bộ nhớ gọn nhẹ và hoạt động ổn định trước tạp âm sinh hoạt cũng như sự đa dạng giọng nói.
+Bài toán nhận dạng từ khóa KWS trên vi điều khiển nhằm phát hiện nhanh và chính xác một tập cụm từ mục tiêu đóng trong tín hiệu âm thanh. Cần phân biệt hai nhánh ứng dụng gồm phát hiện từ khóa đánh thức và nhận dạng khẩu lệnh điều khiển. Bộ phát hiện từ khóa đánh thức nhận đầu vào là luồng âm thanh liên tục để xuất tín hiệu kích hoạt nhị phân hoặc xác suất xuất hiện từ khóa mở phiên, trong khi bộ nhận dạng khẩu lệnh nhận đoạn âm thanh ngắn sau thời điểm kích hoạt hoặc phát hiện tiếng nói để phân loại vào một trong các nhãn lệnh điều khiển hoặc trạng thái không hợp lệ.
 
-Về nguyên lý, mô hình KWS áp dụng cơ chế cửa sổ trượt theo thời gian trên tín hiệu âm thanh liên tục. Một đoạn âm thanh có độ dài cố định thường quanh 1 giây được trượt tiến từng bước ngắn vài trăm mili giây. Mỗi cửa sổ sau khi trích xuất đặc trưng sẽ đi qua mạng nơ-ron gọn nhẹ để tính xác suất rơi vào lớp từ khóa mục tiêu hay các lớp nền.
+Về nguyên lý xử lý, dữ liệu âm thanh được cắt theo cửa sổ thời gian cố định và trượt tiến theo bước nhảy ngắn vài trăm mili giây đối với chế độ quét liên tục, hoặc căn chỉnh theo đoạn tiếng nói đã tách đối với chế độ nhận dạng theo lượt. Mỗi cửa sổ tín hiệu đi qua khâu trích xuất đặc trưng phổ âm học rồi đưa vào mô hình phân loại gọn nhẹ để tính điểm tin cậy cho từng lớp. Quyết định đầu ra chỉ được xác nhận khi điểm tin cậy của lớp mục tiêu vượt qua ngưỡng quy định và thỏa mãn điều kiện tách biệt so với lớp nền hoặc điều kiện lặp lại qua các cửa sổ liên tiếp, giúp hạn chế dao động nhất thời. Hình 1.11 và Hình 1.12 minh họa hai quy trình tham chiếu tiêu biểu cho nhận dạng từ khóa đánh thức và nhận dạng khẩu lệnh điều khiển.
 
-![Hình 1.11: Nguyên lý nhận dạng từ khóa đánh thức theo cửa sổ trượt](report_assets/reference_images/Hinh_1.11_ref_WakeNet_Workflow.png)
+![Hình 1.11: Minh họa nguyên lý nhận dạng từ khóa đánh thức theo cửa sổ trượt](report_assets/reference_images/Hinh_1.11_ref_WakeNet_Workflow.png)
 
-*Hình 1.11. Nguyên lý nhận dạng từ khóa đánh thức theo cửa sổ trượt.*
+*Hình 1.11. Minh họa nguyên lý nhận dạng từ khóa đánh thức theo cửa sổ trượt.*
+
+*Nguồn: Espressif Systems.*
+
+![Hình 1.12: Minh họa quy trình nhận dạng tập khẩu lệnh điều khiển tại chỗ](report_assets/reference_images/Hinh_1.12_ref_MultiNet_Workflow.png)
+
+*Hình 1.12. Minh họa quy trình nhận dạng tập khẩu lệnh điều khiển tại chỗ.*
 
 *Nguồn: Espressif Systems.*
 
-Khi quét âm thanh liên tục, bộ nhận dạng phải đánh đổi giữa bỏ sót từ khóa và kích hoạt nhầm bởi tiếng nói hoặc tạp âm. Một hướng tổ chức là chỉ chạy bộ phát hiện từ khóa khi chờ, sau đó mới mở khoảng nhận dạng khẩu lệnh. Cách này giới hạn thời gian được phép thực hiện lệnh, nhưng làm tăng số bước xử lý và có thể bỏ sót câu lệnh nếu người dùng nói quá sớm. Các mẫu ngoài từ khóa và mẫu gần âm giúp kiểm tra ranh giới phân loại; hiệu quả phụ thuộc tập dữ liệu, ngưỡng quyết định và điều kiện thu âm.
-
-![Hình 1.12: Quy trình nhận dạng tập khẩu lệnh điều khiển tại chỗ](report_assets/reference_images/Hinh_1.12_ref_MultiNet_Workflow.png)
-
-*Hình 1.12. Quy trình nhận dạng tập khẩu lệnh điều khiển tại chỗ.*
-
-*Nguồn: Espressif Systems.*
+Trong thực tế, dữ liệu huấn luyện cho KWS không chỉ gồm các mẫu phát âm đúng từ khóa hay khẩu lệnh mà cần bổ sung mẫu nhiễu nền môi trường, mẫu câu nói ngoài tập từ vựng và các mẫu từ gần âm có cấu trúc âm tiết tương tự từ khóa. Khi vận hành, mô hình thường đối mặt ba dạng lỗi chính gồm bỏ sót từ khóa hoặc khẩu lệnh hợp lệ, kích hoạt nhầm trước tiếng ồn hoặc lời nói thường ngày, và nhận nhầm giữa các lệnh trong tập đóng. Do đó, việc chọn ngưỡng quyết định và độ dài cửa sổ luôn là bài toán đánh đổi trực tiếp giữa độ nhạy phát hiện, độ trễ phản hồi và tỷ lệ kích hoạt nhầm theo điều kiện phòng thu thực tế.
 
 ### 1.3.3. Trích xuất đặc trưng âm học MFCC
 
@@ -236,51 +232,63 @@ Tại rìa mạng, bộ định tuyến biên OTBR đóng vai trò cầu nối c
 
 ### 1.4.2. Các giao thức truyền thông trên nền TCP/IP
 
-Trên phân đoạn mạng Wi-Fi và đường truyền Internet kết nối thiết bị trung tâm với máy chủ bên ngoài, ba giao thức tầng ứng dụng phổ biến gồm HTTP/HTTPS, MQTT và WebSocket được sử dụng tùy theo đặc tính dữ liệu cần truyền.
+Trên phân đoạn mạng Wi-Fi và đường truyền Internet kết nối thiết bị trung tâm với máy chủ hoặc thiết bị người dùng, ba giao thức tầng ứng dụng phổ biến gồm HTTP/HTTPS, MQTT và WebSocket được sử dụng tùy theo mô hình trao đổi dữ liệu và yêu cầu thời gian thực.
 
-HTTP trao đổi yêu cầu và phản hồi giữa máy khách với máy chủ. HTTPS sử dụng TLS để bảo vệ kết nối. Các phiên bản HTTP có cơ chế dùng lại kết nối, nên chi phí trao đổi phụ thuộc cách ứng dụng duy trì phiên. Trong ứng dụng IoT, HTTP phù hợp cho truy cập cấu hình, đọc tài nguyên và tải tệp.
+#### a) Giao thức HTTP và HTTPS
 
-MQTT vận hành theo mô hình xuất bản và đăng ký tin nhắn thông qua một máy chủ trung gian Broker. Với tiêu đề tối thiểu chỉ 2 byte, gói giữ kết nối nhẹ và tách biệt bên gửi với bên nhận theo từng chủ đề bản tin, MQTT rất phù hợp để đẩy dữ liệu cảm biến, cập nhật trạng thái thiết bị và nhận lệnh điều khiển từ xa trên nền tảng IoT Cloud.
+HTTP vận hành theo mô hình yêu cầu và phản hồi giữa máy khách và máy chủ trên nền TCP, trong đó máy khách chủ động gửi yêu cầu chứa phương thức, đường dẫn tài nguyên và phần đầu thông tin để máy chủ xử lý rồi trả về mã trạng thái cùng nội dung đáp ứng, như minh họa ở Hình 1.16. HTTPS không phải là một giao thức tầng ứng dụng tách rời về ngữ nghĩa trao đổi mà là HTTP được bọc qua lớp bảo mật truyền tải TLS nhằm mã hóa nội dung, bảo đảm toàn vẹn gói tin và xác thực danh tính máy chủ. Các phiên bản HTTP hiện đại cho phép tái sử dụng kết nối TCP qua cơ chế giữ phiên, nhưng mỗi lượt trao đổi vẫn tuân theo cặp yêu cầu và phản hồi riêng biệt. Trong hệ thống IoT nhúng, HTTP/HTTPS phù hợp cho trang web cấu hình thiết bị cục bộ ở giai đoạn khởi tạo hoặc truyền tải tệp dữ liệu thu âm và tài nguyên theo từng phiên yêu cầu rõ ràng.
 
-![Hình 1.16: Mô hình xuất bản và đăng ký tin nhắn của giao thức MQTT](report_assets/reference_images/Hinh_1.16_ref_MQTT_PubSub.png)
+![Hình 1.16: Mô hình trao đổi yêu cầu và phản hồi giữa máy khách và máy chủ](report_assets/reference_images/Hinh_1.15_ref_HTTP_Client_Server.png)
 
-*Hình 1.16. Mô hình xuất bản và đăng ký tin nhắn của giao thức MQTT.*
+*Hình 1.16. Mô hình trao đổi yêu cầu và phản hồi giữa máy khách và máy chủ.*
 
 *Nguồn: Wikimedia Commons.*
 
-WebSocket giữ một kết nối TCP duy nhất sau bước nâng cấp kết nối ban đầu để truyền nhận dữ liệu hai chiều đồng thời theo thời gian thực. Vì loại bỏ được độ trễ bắt tay lặp lại giữa các gói tin, phiên bản bảo mật WebSocket TLS phù hợp cho việc truyền liên tục luồng âm thanh tiếng nói đi và nhận âm thanh phản hồi từ dịch vụ trí tuệ nhân tạo đám mây. Bảng 1.1 đối chiếu các tiêu chí chính của bốn giao thức sử dụng trong hai phân đoạn mạng.
+#### b) Giao thức MQTT
 
-![Hình 1.17: Cơ chế thiết lập kết nối và truyền nhận hai chiều WebSocket](report_assets/reference_images/Hinh_1.17_ref_WebSocket_Handshake.png)
+MQTT vận hành theo mô hình xuất bản và đăng ký tin nhắn thông qua một máy chủ trung gian Broker, trong đó bên gửi xuất bản bản tin gắn với tên chủ đề còn bên nhận đăng ký theo dõi các chủ đề quan tâm. Với phần đầu tối thiểu chỉ 2 byte, cơ chế gói giữ kết nối nhẹ và khả năng tách biệt trực tiếp giữa bên phát và bên nhận, MQTT có thể chạy trên TCP thuần trong mạng nội bộ hoặc qua TLS khi kết nối tới máy chủ đám mây. Nhờ chi phí tiêu đề thấp và hỗ trợ truyền thông bất đồng bộ hai chiều thông qua Broker, giao thức này đặc biệt phù hợp để gửi dữ liệu đo lường cảm biến định kỳ, cập nhật thuộc tính trạng thái thiết bị và tiếp nhận lệnh điều khiển từ xa trên nền tảng IoT Cloud (Hình 1.17).
 
-*Hình 1.17. Cơ chế thiết lập kết nối và truyền nhận hai chiều WebSocket.*
+![Hình 1.17: Mô hình xuất bản và đăng ký tin nhắn của giao thức MQTT](report_assets/reference_images/Hinh_1.16_ref_MQTT_PubSub.png)
+
+*Hình 1.17. Mô hình xuất bản và đăng ký tin nhắn của giao thức MQTT.*
+
+*Nguồn: Wikimedia Commons.*
+
+#### c) Giao thức WebSocket
+
+WebSocket khởi tạo bằng bước bắt tay nâng cấp từ HTTP trên một kết nối TCP duy nhất, sau đó chuyển sang kênh truyền khung dữ liệu song công toàn phần cho phép cả hai phía chủ động gửi và nhận liên tục theo thời gian thực mà không phải lặp lại tiêu đề yêu cầu cho từng gói tin (Hình 1.18). Khi kết hợp thêm lớp bảo mật TLS để tạo thành phiên bản WebSocket bảo mật WSS, giao thức vẫn giữ nguyên đặc tính kênh song công ít trễ của WebSocket nhưng bổ sung mã hóa và xác thực đường truyền qua Internet. Do đó, WSS phù hợp cho việc truyền liên tục luồng âm thanh tiếng nói đi và nhận luồng âm thanh phản hồi từ dịch vụ trí tuệ nhân tạo đám mây. Bảng 1.1 tổng hợp đối chiếu các tiêu chí chính của bốn giao thức sử dụng trong hai phân đoạn mạng.
+
+![Hình 1.18: Cơ chế thiết lập kết nối và truyền nhận hai chiều WebSocket](report_assets/reference_images/Hinh_1.17_ref_WebSocket_Handshake.png)
+
+*Hình 1.18. Cơ chế thiết lập kết nối và truyền nhận hai chiều WebSocket.*
 
 *Nguồn: Wikimedia Commons.*
 
 Bảng 1.1. Tổng hợp so sánh các giao thức truyền thông chính sử dụng trong hệ thống IoT.
 
-| Tiêu chí so sánh | CoAP (trên Thread Mesh) | HTTP / HTTPS | MQTT | WebSocket (WSS) |
+| Tiêu chí so sánh | CoAP (trên Thread Mesh) | HTTP / HTTPS | MQTT / MQTTS | WebSocket / WSS |
 | :--- | :--- | :--- | :--- | :--- |
-| Mô hình truyền thông | Yêu cầu / Đáp ứng | Yêu cầu / Đáp ứng | Xuất bản / Đăng ký qua Broker | Hai chiều đồng thời liên tục |
-| Giao vận nền | UDP / 6LoWPAN (IPv6) | TCP / TLS | TCP / TLS | TCP / TLS |
-| Đơn vị trao đổi | Bản tin CoAP | Yêu cầu và phản hồi | Bản tin theo chủ đề | Khung WebSocket |
-| Phù hợp luồng liên tục | Thấp, tối ưu bản tin ngắn | Phụ thuộc cách tổ chức yêu cầu | Trung bình, tối ưu tin trạng thái | Rất cao, truyền luồng thoại liên tục |
-| Vai trò tiêu biểu | Điều khiển nút mạng nội bộ và đọc cảm biến | Cấu hình ban đầu và tải tệp dữ liệu | Đồng bộ dữ liệu và điều khiển qua IoT Cloud | Truyền nhận âm thanh thời gian thực với AI đám mây |
+| Mô hình truyền thông | Yêu cầu / Đáp ứng | Yêu cầu / Đáp ứng | Xuất bản / Đăng ký qua Broker | Song công hai chiều liên tục |
+| Giao vận và bảo mật | UDP / DTLS trên 6LoWPAN (IPv6) | TCP (HTTP) hoặc TCP / TLS (HTTPS) | TCP (MQTT) hoặc TCP / TLS (MQTTS) | TCP (WS) hoặc TCP / TLS (WSS) |
+| Đơn vị trao đổi | Bản tin CoAP | Yêu cầu và phản hồi HTTP | Bản tin theo chủ đề | Khung dữ liệu WebSocket |
+| Phù hợp luồng liên tục | Thấp, tối ưu bản tin ngắn | Thấp đến trung bình, chi phí tiêu đề lớn hơn | Trung bình, tối ưu bản tin trạng thái | Rất cao, truyền luồng thoại liên tục |
+| Vai trò tiêu biểu | Điều khiển nút mạng nội bộ và đọc cảm biến | Trang cấu hình Wi-Fi cục bộ và tải tệp thu âm | Đồng bộ dữ liệu đo và điều khiển qua IoT Cloud | Truyền nhận âm thanh thời gian thực với AI đám mây |
 
 ### 1.4.3. Nền tảng IoT Cloud ThingsBoard
 
 ThingsBoard là nền tảng IoT mã nguồn mở hỗ trợ quản lý thiết bị kết nối, lưu trữ dữ liệu chuỗi thời gian, thiết lập chuỗi luật xử lý sự kiện và thiết kế bảng điều khiển trực quan trên trình duyệt web. Kiến trúc lõi của nền tảng gồm lớp truyền nhận giao thức, chuỗi luật xử lý, dịch vụ lõi và cơ sở dữ liệu lưu trữ.
 
-![Hình 1.18: Kiến trúc xử lý dữ liệu và chuỗi luật của nền tảng ThingsBoard](report_assets/reference_images/Hinh_1.18_ref_ThingsBoard_Architecture.png)
+![Hình 1.19: Kiến trúc xử lý dữ liệu và chuỗi luật của nền tảng ThingsBoard](report_assets/reference_images/Hinh_1.18_ref_ThingsBoard_Architecture.png)
 
-*Hình 1.18. Kiến trúc xử lý dữ liệu và chuỗi luật của nền tảng ThingsBoard.*
+*Hình 1.19. Kiến trúc xử lý dữ liệu và chuỗi luật của nền tảng ThingsBoard.*
 
 *Nguồn: ThingsBoard.*
 
 Trên giao diện giao thức MQTT của ThingsBoard, luồng dữ liệu thiết bị được phân chia thành ba nhóm rõ ràng: dữ liệu đo lường chuỗi thời gian phục vụ lưu trữ và vẽ đồ thị biến thiên môi trường. Thuộc tính thiết bị lưu thông số định danh hoặc cấu hình thiết bị. Và cơ chế gọi thủ tục từ xa RPC cho phép người dùng bấm nút hoặc kéo thanh trượt trên giao diện web để gửi lệnh qua lớp vận chuyển xuống thiết bị và nhận xác nhận trạng thái ngược lại. Qua đó, ThingsBoard đóng vai trò giao diện giám sát và điều khiển từ xa đồng bộ với các thiết bị trong nhà.
 
-![Hình 1.19: Luồng thực thi lệnh gọi thủ tục từ xa RPC trên ThingsBoard](report_assets/reference_images/Hinh_1.19_ref_ThingsBoard_RPC.png)
+![Hình 1.20: Luồng thực thi lệnh gọi thủ tục từ xa RPC trên ThingsBoard](report_assets/reference_images/Hinh_1.19_ref_ThingsBoard_RPC.png)
 
-*Hình 1.19. Luồng thực thi lệnh gọi thủ tục từ xa RPC trên ThingsBoard.*
+*Hình 1.20. Luồng thực thi lệnh gọi thủ tục từ xa RPC trên ThingsBoard.*
 
 *Nguồn: ThingsBoard.*
 
@@ -327,11 +335,11 @@ Tín hiệu tiếng nói được thu nhận và tiền xử lý trước khi x�
 
 *Hình 2.3. Sơ đồ kiến trúc mạng Thread Mesh và vai trò các nút.*
 
-Mạng cục bộ tổ chức các nút theo chức năng điều khiển và đo lường. Thiết bị trung tâm quản lý yêu cầu từ người dùng, còn nút thực hiện thao tác trên tải hoặc cung cấp số đo. Các lựa chọn về dịch vụ và quản lý mạng được phân tích tại mục 2.2.3.
+Mạng cục bộ trong hệ thống được tổ chức theo cấu trúc lưới không dây giữa bộ điều khiển trung tâm và ba nhóm nút chức năng đại diện cho các thiết bị trong nhà, như minh họa ở Hình 2.3. Thiết bị trung tâm đóng vai trò điều phối yêu cầu từ người dùng và tập hợp trạng thái toàn mạng, trong khi ba nhóm nút đảm nhận chức năng ứng dụng riêng biệt gồm nút công tắc đóng ngắt tải điện, nút đèn điều chỉnh độ sáng và nút cảm biến đo nhiệt độ, độ ẩm môi trường. Về phân tách phạm vi kết nối, mạng Thread Mesh chỉ đảm nhận trao đổi bản tin điều khiển và số đo công suất thấp giữa các nút trong nhà; việc kết nối với mạng nội bộ gia đình và các dịch vụ trên Internet đi qua phân đoạn Wi-Fi của thiết bị trung tâm.
 
-Thiết bị trung tâm tiếp nhận lệnh người dùng và trao đổi với ba loại nút. Nút công tắc đóng ngắt tải, nút đèn nhận mức sáng và nút cảm biến cung cấp nhiệt độ, độ ẩm. Các nút có khả năng chuyển tiếp cho phép xây dựng đường truyền nhiều chặng khi liên kết trực tiếp không đáp ứng. Đường đi thực tế do giao thức mạng xác lập theo trạng thái liên kết.
+Trong không gian nhiều phòng có tường ngăn cách, đường truyền giữa thiết bị trung tâm và từng nút có thể đi trực tiếp một chặng khi chất lượng tín hiệu tốt hoặc chuyển tiếp đa chặng qua các nút có năng lực định tuyến khi gặp suy hao hoặc vật cản. Khi một liên kết trung gian suy giảm, giao thức lưới tự động chuyển sang tuyến dự phòng khả dụng mà không làm thay đổi cách phần mềm ứng dụng gọi tới từng nút. Cần phân biệt rõ hai lớp vai trò trong kiến trúc này: ở lớp mạng, một số nút có thể tham gia chuyển tiếp gói tin cho nút khác theo trạng thái liên kết vô tuyến; ở lớp ứng dụng, mỗi nút chỉ thực thi chức năng tải hoặc đo lường của riêng mình, còn bộ điều khiển trung tâm giữ nhiệm vụ quản lý danh sách thiết bị, ghép cặp và đồng bộ trạng thái.
 
-Hai chiều dữ liệu có yêu cầu khác nhau. Lệnh điều khiển cần kết quả phản hồi để người dùng biết thao tác có được tiếp nhận hay không. Số đo được gửi theo chu kỳ và phải gắn với thời điểm cập nhật để nhận biết dữ liệu đã cũ. Thiết kế vì vậy quản lý riêng việc nút còn liên lạc được và việc số đo còn sử dụng được. Khi một nút bị ngắt nguồn, các nút còn kết nối với trung tâm vẫn có thể tiếp tục phục vụ chức năng của chúng.
+Hai chiều trao đổi dữ liệu trên mạng đặt ra yêu cầu xử lý khác nhau. Luồng điều khiển đi từ trung tâm xuống nút công tắc hoặc nút đèn đòi hỏi gói tin có xác nhận phản hồi nhằm khẳng định thao tác đóng ngắt hay thay đổi mức sáng đã được nút tiếp nhận. Ngược lại, luồng số đo từ nút cảm biến gửi về trung tâm theo chu kỳ được gắn kèm mốc thời gian cập nhật để phần mềm nhận biết dữ liệu còn hợp lệ hay đã quá hạn. Khi đường truyền Internet hoặc kết nối tới dịch vụ đám mây bị gián đoạn, mạng Thread Mesh cùng các tác vụ điều khiển tại chỗ vẫn vận hành bình thường giữa thiết bị trung tâm và các nút; trường hợp một nút đơn lẻ mất nguồn hoặc rời vùng phủ, hệ thống cô lập trạng thái mất liên lạc của nút đó trong khi các nút còn kết nối vẫn tiếp tục phục vụ. Các lựa chọn cụ thể về tách phần cứng vô tuyến, định địa chỉ và giám sát trực tuyến được trình bày chi tiết ở mục 2.2.3.
 
 ---
 
@@ -391,19 +399,6 @@ Nút cảm biến môi trường ghép nối ESP32-C6 với mô đun cảm biế
 
 *Hình 2.10. Mô đun cảm biến nhiệt độ và độ ẩm số DHT11.*
 
-Bảng 2.1. Chuẩn giao tiếp và tài nguyên phần cứng cấp khối.
-
-| Khối chức năng | Phần cứng lựa chọn | Giao tiếp | Tài nguyên và yêu cầu sử dụng |
-| :--- | :--- | :--- | :--- |
-| Xử lý trung tâm | ESP32-S3 N16R8 | Wi-Fi, I2S, SPI, UART | Hai nhân xử lý, flash 16 MB, PSRAM 8 MB |
-| Vô tuyến bên trong trung tâm | ESP32-H2 | UART Spinel, IEEE 802.15.4 | Chạy chức năng RCP để phục vụ mạng Thread |
-| Thu tiếng nói | INMP441 | I2S | Tín hiệu số, đầu vào xử lý ở 16 kHz |
-| Phát lời đáp | MAX98357A và loa | I2S | Luồng âm thanh phản hồi ở 24 kHz |
-| Hiển thị và cảm ứng | ST7789V, XPT2046 | Hai đường SPI | Màn hình 320 × 240 điểm ảnh, thao tác chạm |
-| Công tắc | ESP32-H2, mô đun rơ-le | Thread, ngõ ra số | Đóng ngắt tải thử và nút nhấn tại chỗ |
-| Đèn điều sáng | ESP32-C6, tải LED | Thread, PWM | Tần số 5 kHz, độ phân giải 13 bit |
-| Đo môi trường | ESP32-C6, DHT11 | Thread, một đường dữ liệu | Đo nhiệt độ, độ ẩm theo chu kỳ 60 giây |
-
 ### 2.2.3. Thiết kế mạng Thread Mesh
 
 ![Hình 2.11: Lưu đồ quy trình ghép nối, đăng ký dịch vụ và quản lý nút Thread Mesh](report_assets/diagrams_png/Hinh_2.11_Luu_do_ghep_noi_va_quan_ly_Thread.png)
@@ -462,15 +457,15 @@ Khi triển khai thực tế trên vi điều khiển hai nhân ESP32-S3 với d
 
 #### a) Phân công tác vụ trên hai nhân
 
-Tác vụ âm thanh phải được phục vụ theo tốc độ phát sinh mẫu, trong khi khối mạng và giao diện có tải thay đổi theo bản tin và thao tác người dùng. Phần mềm bố trí cập nhật giao diện, giám sát Thread và xử lý yêu cầu đến nút trên nhân 0. Nhân 1 thực hiện thu, phát âm thanh, suy luận tại biên và các tác vụ gửi, xử lý dữ liệu thoại đám mây. Cách phân công giảm tải cạnh tranh giữa giao diện và âm thanh, đồng thời vẫn cần mức ưu tiên phù hợp giữa các tác vụ trên cùng một nhân.
+Tác vụ âm thanh phải được phục vụ theo tốc độ phát sinh mẫu, trong khi khối mạng và giao diện có tải thay đổi theo bản tin và thao tác người dùng. Phần mềm bố trí cập nhật giao diện, giám sát Thread và xử lý yêu cầu đến nút trên Core 0. Core 1 thực hiện thu, phát âm thanh, suy luận tại biên và các tác vụ gửi, xử lý dữ liệu thoại đám mây. Cách phân công giảm tải cạnh tranh giữa giao diện và âm thanh, đồng thời vẫn cần mức ưu tiên phù hợp giữa các tác vụ trên cùng một nhân.
 
 Trên nhân xử lý âm thanh Core 1, thứ tự ưu tiên được phân cấp chặt chẽ theo độ nhạy với trễ phần cứng: luồng phát âm thanh ra loa giữ mức ưu tiên cao nhất (mức 8) để giảm nguy cơ thiếu mẫu khi phát, kế đến là tác vụ giải mã âm thanh và JSON (mức 7), tiếp theo là tác vụ thu âm kèm lọc thông cao, tách tiếng nói và chạy mô hình từ khóa đánh thức (mức 6), gửi luồng thoại cùng nút nhấn vật lý (mức 5), còn tác vụ suy luận khẩu lệnh nặng hơn được tách sang luồng bất đồng bộ (mức 4) nhằm không chặn vòng lấy mẫu DMA liên tục. Đồng thời, thiết kế tách hoàn toàn bước lắp khung gói tin WebSocket trên Core 0 khỏi bước phân tích chuỗi JSON và gọi lệnh điều khiển CoAP trên Core 1 thông qua hàng đợi bản tin trung gian, vì vậy thời gian chờ phản hồi từ nút Thread không làm treo luồng đọc gói tin từ máy chủ đám mây.
 
-Các nhóm tác vụ sử dụng SRAM và PSRAM theo yêu cầu của từng bộ đệm. Hai vùng nhớ đều là tài nguyên dùng chung của các nhân xử lý. Phân nhóm trong sơ đồ thể hiện nhu cầu sử dụng chính, còn vị trí cấp phát cụ thể của âm thanh, giao diện và bản tin được phân tích dưới đây. Tác vụ gửi thoại cũng được bố trí trên nhân 1 để phối hợp với quá trình thu âm.
+Các nhóm tác vụ sử dụng SRAM và PSRAM theo yêu cầu của từng bộ đệm. Hai vùng nhớ đều là tài nguyên dùng chung của các nhân xử lý. Phân nhóm trong sơ đồ thể hiện nhu cầu sử dụng chính, còn vị trí cấp phát cụ thể của âm thanh, giao diện và bản tin được phân tích dưới đây. Tác vụ gửi thoại cũng được bố trí trên Core 1 để phối hợp với quá trình thu âm.
 
 #### b) Bộ nhớ hai tầng và khởi tạo an toàn
 
-SRAM nội được dành cho các bộ đệm phục vụ DMA và những vùng cần truy cập theo yêu cầu của trình điều khiển. Các vùng lớn gồm bộ đệm vòng phát âm thanh 1 MiB, vùng ghép thông điệp WebSocket 256 KiB và vùng giải mã PCM 192 KiB được cấp phát trên PSRAM. Việc chuyển các vùng này ra bộ nhớ ngoài giúp giữ lại SRAM cho ngoại vi và ngăn xếp hệ thống. Chi phí đi kèm là thời gian truy cập và sự phụ thuộc vào bộ nhớ đệm, nên việc lựa chọn vị trí cấp phát phải xét theo từng loại dữ liệu.
+SRAM nội được dành cho các bộ đệm phục vụ DMA và những vùng cần truy cập theo yêu cầu của trình điều khiển. Các vùng lớn gồm bộ đệm vòng phát âm thanh 1 MB, vùng ghép thông điệp WebSocket 256 KB và vùng giải mã PCM 192 KB được cấp phát trên PSRAM. Việc chuyển các vùng này ra bộ nhớ ngoài giúp giữ lại SRAM cho ngoại vi và ngăn xếp hệ thống. Chi phí đi kèm là thời gian truy cập và sự phụ thuộc vào bộ nhớ đệm, nên việc lựa chọn vị trí cấp phát phải xét theo từng loại dữ liệu.
 
 Chiều thu I2S được cấu hình với 16 bộ mô tả, mỗi bộ 500 khung, tương ứng 8 000 khung hay khoảng 500 ms ở tần số 16 kHz. Chiều phát dùng 10 bộ mô tả, mỗi bộ 480 khung, tương ứng khoảng 200 ms ở tần số 24 kHz. Các khoảng này biểu thị dung lượng đệm theo cấu hình. Khi tác vụ bị trì hoãn lâu hơn khả năng chứa của bộ đệm, nguy cơ mất mẫu hoặc ngắt tiếng vẫn tồn tại. Vì vậy, dung lượng DMA cần được xem cùng thời gian xử lý và mức ưu tiên tác vụ.
 
@@ -538,9 +533,9 @@ Hai nhiệm vụ có tiêu chí lỗi khác nhau. Ở trạng thái chờ, một
 
 Từ quy trình huấn luyện trên Edge Impulse Studio đã trình bày ở mục 2.3.3, hai mô hình tại biên chuyển hóa tín hiệu âm thanh thành ma trận đặc trưng MFCC trước khi đi qua mạng nơ-ron tích chập một chiều lượng tử hóa INT8 để phân loại từ khóa và khẩu lệnh.
 
-Khối trích xuất MFCC sử dụng 16 hệ số cepstral trên 32 bộ lọc Mel với kích thước FFT 256 điểm, khung 20 ms dịch bước 15 ms, hệ số nhấn trước 0,98 và lọc cắt thấp 80 Hz nhằm loại tạp âm nền tần số thấp ngay ở khâu đặc trưng. Tiếp nối là ba tầng tích chập một chiều với tầng đầu 16 bộ lọc nhân kích thước 5 và hai tầng kế tiếp 32 rồi 64 bộ lọc nhân kích thước 3 xen kẽ các lớp gộp giảm chiều MaxPooling cùng lớp Dropout 0,25 để trích rút đặc trưng ngữ âm bất biến nhẹ theo thời gian và hạn chế quá khớp. Kết thúc mạng là tầng Flatten, tầng phân loại Dense với hàm Softmax ở đầu ra, được lượng tử hóa INT8 và biên dịch tĩnh qua EON Compiler giữ vùng nhớ suy luận Tensor Arena dưới 5 KB cho mỗi mô hình. Bảng 2.2 tổng hợp đầy đủ các tham số thiết kế của hai mô hình.
+Khối trích xuất MFCC sử dụng 16 hệ số cepstral trên 32 bộ lọc Mel với kích thước FFT 256 điểm, khung 20 ms dịch bước 15 ms, hệ số nhấn trước 0,98 và lọc cắt thấp 80 Hz nhằm loại tạp âm nền tần số thấp ngay ở khâu đặc trưng. Tiếp nối là ba tầng tích chập một chiều với tầng đầu 16 bộ lọc nhân kích thước 5 và hai tầng kế tiếp 32 rồi 64 bộ lọc nhân kích thước 3 xen kẽ các lớp gộp giảm chiều MaxPooling cùng lớp Dropout 0,25 để trích rút đặc trưng ngữ âm bất biến nhẹ theo thời gian và hạn chế quá khớp. Kết thúc mạng là tầng Flatten, tầng phân loại Dense với hàm Softmax ở đầu ra, được lượng tử hóa INT8 và biên dịch tĩnh qua EON Compiler giữ vùng nhớ suy luận Tensor Arena dưới 5 KB cho mỗi mô hình. Bảng 2.1 tổng hợp đầy đủ các tham số thiết kế của hai mô hình.
 
-Bảng 2.2. Tham số thiết kế khối trích xuất MFCC và kiến trúc mạng CNN của hai mô hình tại biên.
+Bảng 2.1. Tham số thiết kế khối trích xuất MFCC và kiến trúc mạng CNN của hai mô hình tại biên.
 
 | Tham số thiết kế | Mô hình 1: Từ khóa đánh thức | Mô hình 2: Khẩu lệnh điều khiển |
 | :--- | :--- | :--- |
@@ -551,7 +546,7 @@ Bảng 2.2. Tham số thiết kế khối trích xuất MFCC và kiến trúc m�
 | Kích thước véc-tơ đặc trưng | 1056 phần tử (66 khung nhân 16 hệ số) | 1264 phần tử (79 khung nhân 16 hệ số) |
 | Kiến trúc mạng CNN | Ba tầng Conv1D (16 nhân 5, 32 nhân 3, 64 nhân 3) + MaxPooling + Dropout 0,25 -> Flatten 576 -> Output 4 lớp | Ba tầng Conv1D (16 nhân 5, 32 nhân 3, 64 nhân 3) + MaxPooling + Dropout 0,25 -> Flatten 640 -> Output 6 lớp |
 | Các lớp đầu ra | 4 lớp: từ khóa "Hey Cherry", nhiễu nền, từ gần âm, câu khác | 6 lớp: bật công tắc, bật đèn, tắt công tắc, tắt đèn, nhiễu nền, câu khác |
-| Vùng nhớ Tensor Arena (INT8) | 4496 byte (xấp xỉ 4,39 KiB) | 4880 byte (xấp xỉ 4,77 KiB) |
+| Vùng nhớ Tensor Arena (INT8) | 4496 byte (xấp xỉ 4,39 KB) | 4880 byte (xấp xỉ 4,77 KB) |
 
 ### 2.4.3. Tổ chức tập dữ liệu và chuẩn hóa tín hiệu
 
@@ -559,9 +554,9 @@ Tập dữ liệu cần phản ánh đặc tính micro trên thiết bị, sự 
 
 Khi triển khai suy luận trên thiết bị, tín hiệu đầu vào của hai mô hình cần giải quyết hai bài toán chuẩn hóa khác nhau. Với Mô hình 1 quét trượt liên tục, việc lấy đỉnh biên độ tức thời dễ bị méo bởi xung va chạm đột ngột làm tụt sai hệ số khuếch đại. Do đó bộ chuẩn hóa sử dụng giá trị trung vị 3 điểm trên các khung quét gần nhất kết hợp ngưỡng năng lượng tối thiểu để chỉ khuếch đại tiếng nói thực sự. Ngoài ra, cơ chế quyết định tích hợp bộ lọc khóa chặn nhầm khi lớp từ gần âm chiếm ưu thế và hỗ trợ xác nhận theo cả mức đỉnh đơn khung lẫn tính ổn định qua hai khung liên tiếp.
 
-Với Mô hình 2 đánh giá khẩu lệnh theo từng lượt sau tiếng chuông báo, biên độ được chuẩn hóa theo ngưỡng phân vị nhằm loại bỏ ảnh hưởng của tiếng nổ gió ở đầu hoặc cuối câu nói, đồng thời đưa phần lời nói về chính giữa khung 1,2 giây để suy luận đồng thời ở vị trí tâm và hai vị trí dịch chuyển nhằm bù sai lệch căn thời gian. Đặc biệt, phần khoảng trống hai đầu khung được đệm bằng chính đoạn nhiễu nền êm nhất đo được trong căn phòng thay vì chèn giá trị bằng không, giúp tránh phát sinh xung biên do đệm giá trị bằng không gây méo đặc trưng MFCC. Toàn bộ các tham số chuẩn hóa và ngưỡng quyết định cụ thể của hai mô hình được tổng hợp trong Bảng 2.3.
+Với Mô hình 2 đánh giá khẩu lệnh theo từng lượt sau tiếng chuông báo, biên độ được chuẩn hóa theo ngưỡng phân vị nhằm loại bỏ ảnh hưởng của tiếng nổ gió ở đầu hoặc cuối câu nói, đồng thời đưa phần lời nói về chính giữa khung 1,2 giây để suy luận đồng thời ở vị trí tâm và hai vị trí dịch chuyển nhằm bù sai lệch căn thời gian. Đặc biệt, phần khoảng trống hai đầu khung được đệm bằng chính đoạn nhiễu nền êm nhất đo được trong căn phòng thay vì chèn giá trị bằng không, giúp tránh phát sinh xung biên do đệm giá trị bằng không gây méo đặc trưng MFCC. Toàn bộ các tham số chuẩn hóa và ngưỡng quyết định cụ thể của hai mô hình được tổng hợp trong Bảng 2.2.
 
-Bảng 2.3. Tham số chuẩn hóa tín hiệu và ngưỡng quyết định của hai mô hình tại biên.
+Bảng 2.2. Tham số chuẩn hóa tín hiệu và ngưỡng quyết định của hai mô hình tại biên.
 
 | Tham số xử lý và quyết định | Mô hình 1: Từ khóa đánh thức | Mô hình 2: Khẩu lệnh điều khiển |
 | :--- | :--- | :--- |
@@ -624,7 +619,7 @@ Trong cấu hình hiện tại, khi hàng đợi nhận không còn chỗ sau th
 
 #### c) Bộ đệm phát loa và bù trễ
 
-Âm thanh từ máy chủ đến không đều theo thời gian, trong khi bộ phát phải cung cấp mẫu theo tốc độ 24 kHz. Bộ đệm vòng 1 MiB trên PSRAM hấp thụ chênh lệch tạm thời giữa hai tốc độ. Trước khi phát, chương trình tích lũy lượng dữ liệu tương đương 900 ms âm thanh; quá trình chờ có thể kết thúc sớm khi máy chủ đã hoàn tất câu trả lời, hoặc kết thúc sau 1 200 ms nếu đã có dữ liệu. Cách này tăng thời gian chờ ban đầu để giảm nguy cơ ngắt tiếng giữa câu.
+Âm thanh từ máy chủ đến không đều theo thời gian, trong khi bộ phát phải cung cấp mẫu theo tốc độ 24 kHz. Bộ đệm vòng 1 MB trên PSRAM hấp thụ chênh lệch tạm thời giữa hai tốc độ. Trước khi phát, chương trình tích lũy lượng dữ liệu tương đương 900 ms âm thanh; quá trình chờ có thể kết thúc sớm khi máy chủ đã hoàn tất câu trả lời, hoặc kết thúc sau 1 200 ms nếu đã có dữ liệu. Cách này tăng thời gian chờ ban đầu để giảm nguy cơ ngắt tiếng giữa câu.
 
 Trong lúc một lượt phản hồi còn hoạt động, nếu bộ phát không nhận thêm dữ liệu trong khoảng 450 ms, chương trình chuyển sang tích lũy lại lượng âm thanh tương đương 400 ms và giới hạn thời gian chờ ở 500 ms. Mốc 450 ms là thời gian thiếu dữ liệu được theo dõi, không phải lượng âm thanh còn lại trong bộ đệm. Cơ chế này chỉ bù được gián đoạn trong phạm vi hữu hạn; mạng chậm kéo dài vẫn có thể gây ngắt tiếng. Đánh giá thực tế phải ghi riêng thời điểm bắt đầu phát và tình trạng gián đoạn trong câu trả lời.
 
@@ -812,7 +807,7 @@ Mô hình khẩu lệnh đạt độ chính xác 95,0%, hàm mất mát 0,16 và
 
 Các chỉ số trên phản ánh kết quả kiểm định của lần huấn luyện, chưa đại diện cho tỷ lệ nhận đúng trong mọi điều kiện sử dụng. Khi thử trên thiết bị, sai số còn phát sinh từ micro, căn chỉnh câu nói, ngưỡng chấp nhận và tiếng nền. Cần tách thời gian MFCC cùng suy luận khỏi thời gian chờ thu đủ câu và thời gian truyền lệnh đến tải để xác định giới hạn của từng phép đo.
 
-Bảng 3.2 phân biệt ba nhóm thông tin: chỉ số kiểm định trên dữ liệu của dự án, tài nguyên do công cụ triển khai ước lượng và thời gian đo trên ESP32-S3. Tensor Arena là vùng làm việc của mô hình, không phải tổng RAM của toàn bộ ứng dụng. Đơn vị K trên ảnh công cụ chưa được quy đổi thành KB hoặc KiB khi chưa xác định cách tính; hai giá trị này được giữ nguyên nhãn đơn vị để tránh sai lệch khi so sánh.
+Bảng 3.2 phân biệt ba nhóm thông tin: chỉ số kiểm định trên dữ liệu của dự án, tài nguyên do công cụ triển khai ước lượng và thời gian đo trên ESP32-S3. Tensor Arena là vùng làm việc của mô hình, không phải tổng RAM của toàn bộ ứng dụng. Đơn vị K trên ảnh công cụ chưa được quy đổi thành KB khi chưa xác định cách tính; hai giá trị này được giữ nguyên nhãn đơn vị để tránh sai lệch khi so sánh.
 
 Bảng 3.2. Chỉ số kiểm định và tài nguyên suy luận của hai mô hình lượng tử hóa trên thiết bị trung tâm.
 
@@ -822,7 +817,7 @@ Bảng 3.2. Chỉ số kiểm định và tài nguyên suy luận của hai mô 
 | Giá trị hàm mất mát trên tập kiểm định | 0,26 | 0,16 |
 | Chỉ số diện tích dưới đường cong ROC | 0,99 | 1,00 |
 | Điểm F1 trung bình theo trọng số | 0,95 | 0,95 |
-| Kích thước Tensor Arena tĩnh (INT8) | 4496 byte (xấp xỉ 4,39 KiB) | 4880 byte (xấp xỉ 4,77 KiB) |
+| Kích thước Tensor Arena tĩnh (INT8) | 4496 byte (xấp xỉ 4,39 KB) | 4880 byte (xấp xỉ 4,77 KB) |
 | Bộ nhớ RAM đỉnh ước lượng của công cụ | 22,9 K (đơn vị hiển thị của công cụ) | [BỔ SUNG] |
 | Bộ nhớ flash ước lượng của công cụ | 59,2 K (đơn vị hiển thị của công cụ) | [BỔ SUNG] |
 | Thời gian suy luận ước lượng của công cụ | 13 ms | [BỔ SUNG] ms |
@@ -908,13 +903,13 @@ Bộ nhớ được theo dõi ở trạng thái chờ, trong nhiều lượt tho
 
 Bảng 3.5. Kết quả theo dõi bộ nhớ trên thiết bị trung tâm.
 
-| Điều kiện vận hành | Thời gian theo dõi | SRAM nội trống cuối lượt (KiB) | SRAM nội trống thấp nhất (KiB) | Khối SRAM nội trống lớn nhất cuối lượt (KiB) | PSRAM trống cuối lượt (KiB) |
+| Điều kiện vận hành | Thời gian theo dõi | SRAM nội trống cuối lượt (KB) | SRAM nội trống thấp nhất (KB) | Khối SRAM nội trống lớn nhất cuối lượt (KB) | PSRAM trống cuối lượt (KB) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Chờ, duy trì ba nút Thread và ThingsBoard | [BỔ SUNG] | [BỔ SUNG] | [BỔ SUNG] | [BỔ SUNG] | [BỔ SUNG] |
 | Lặp nhiều lượt thoại và cập nhật giao diện | [BỔ SUNG] | [BỔ SUNG] | [BỔ SUNG] | [BỔ SUNG] | [BỔ SUNG] |
 | Trở về chờ sau chuỗi lượt thoại | [BỔ SUNG] | [BỔ SUNG] | [BỔ SUNG] | [BỔ SUNG] | [BỔ SUNG] |
 
-Các số liệu phải lấy với cùng tiêu chí vùng nhớ và cùng cách quy đổi, trong đó 1 KiB bằng 1 024 byte. Nếu bộ nhớ trống hoặc khối liên tục lớn nhất giảm qua các chuỗi thao tác giống nhau mà không phục hồi ở trạng thái chờ, cần kiểm tra cấp phát còn giữ lại và khả năng phân mảnh. Một lần khởi động không lỗi chưa đủ chứng minh vận hành ổn định lâu dài. Số lần khởi động lại ngoài dự kiến và số lượt không hoàn tất trong thời gian theo dõi lần lượt là [BỔ SUNG] và [BỔ SUNG].
+Các số liệu phải lấy với cùng tiêu chí vùng nhớ và cùng cách quy đổi, trong đó 1 KB bằng 1 024 byte. Nếu bộ nhớ trống hoặc khối liên tục lớn nhất giảm qua các chuỗi thao tác giống nhau mà không phục hồi ở trạng thái chờ, cần kiểm tra cấp phát còn giữ lại và khả năng phân mảnh. Một lần khởi động không lỗi chưa đủ chứng minh vận hành ổn định lâu dài. Số lần khởi động lại ngoài dự kiến và số lượt không hoàn tất trong thời gian theo dõi lần lượt là [BỔ SUNG] và [BỔ SUNG].
 
 #### c) Truyền tin và khả năng phục hồi
 
