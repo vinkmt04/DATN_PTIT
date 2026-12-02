@@ -262,6 +262,7 @@ static void ui_display_task(void *pvParameters) {
                     case UI_EVT_VOICE_SHOW:
                         cancel_toast_hide_timer();
                         st7789v_set_backlight(100);
+                        ui_voice_overlay_update_wifi(sys_core_is_wifi_connected());
                         ui_voice_overlay_show();
                         break;
                     case UI_EVT_VOICE_HIDE:
@@ -279,8 +280,19 @@ static void ui_display_task(void *pvParameters) {
                             s_is_idle = false;
                             lv_scr_load(s_scr_dash);
                         }
+                        const char *action_text = "Đã thực hiện";
+                        if (strcmp(msg.data.cmd.cmd_name, "bat_den") == 0) {
+                            action_text = "Đã bật đèn";
+                        } else if (strcmp(msg.data.cmd.cmd_name, "tat_den") == 0) {
+                            action_text = "Đã tắt đèn";
+                        } else if (strcmp(msg.data.cmd.cmd_name, "bat_cong_tac") == 0) {
+                            action_text = "Đã bật công tắc";
+                        } else if (strcmp(msg.data.cmd.cmd_name, "tat_cong_tac") == 0) {
+                            action_text = "Đã tắt công tắc";
+                        }
                         char toast_buf[64];
-                        snprintf(toast_buf, sizeof(toast_buf), "Đã thực hiện • %lums (Cục bộ)", (unsigned long)msg.data.cmd.latency);
+                        snprintf(toast_buf, sizeof(toast_buf), "%s • %lums (Cục bộ)",
+                                 action_text, (unsigned long)msg.data.cmd.latency);
                         ui_voice_overlay_set_status(toast_buf, UI_COLOR_ACCENT_GREEN);
                         s_toast_hide_timer = lv_timer_create(auto_hide_toast_cb, 2000, NULL);
                         s_last_interaction_us = esp_timer_get_time();
@@ -376,6 +388,7 @@ static void ui_display_task(void *pvParameters) {
                 ui_screen_idle_update_status(wifi_ok, cloud_ok, online_nodes, total_nodes);
                 ui_screen_dashboard_update_time(&timeinfo);
                 ui_screen_dashboard_update_network(wifi_ok, ip_str, rssi, cloud_ok);
+                ui_voice_overlay_update_wifi(wifi_ok);
 
                 static bool s_was_provisioning = false;
                 bool is_prov = sys_core_is_provisioning();

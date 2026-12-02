@@ -15,7 +15,11 @@ static lv_obj_t *s_lbl_status = NULL;
 static lv_obj_t *s_wave_bars[NUM_WAVE_BARS];
 static lv_obj_t *s_btn_finish = NULL;
 static lv_obj_t *s_btn_abort = NULL;
+static lv_obj_t *s_icon_wifi = NULL;
+static lv_obj_t *s_slash_wifi = NULL;
 static lv_timer_t *s_anim_timer = NULL;
+
+static const lv_point_t s_wifi_slash_pts[] = {{1, 13}, {13, 1}};
 
 static uint16_t s_target_rms = 0;
 
@@ -93,6 +97,30 @@ void ui_voice_overlay_init(void) {
     lv_obj_set_style_shadow_width(s_overlay_container, 0, 0);
     lv_obj_set_style_pad_all(s_overlay_container, 0, 0);
     lv_obj_clear_flag(s_overlay_container, LV_OBJ_FLAG_SCROLLABLE);
+
+    // 0. Góc trên phải: Icon Wi-Fi độc lập (xanh ngọc khi có mạng, xám + gạch chéo đỏ khi mất mạng)
+    lv_obj_t *cont_wifi = lv_obj_create(s_overlay_container);
+    lv_obj_set_size(cont_wifi, 24, 24);
+    lv_obj_align(cont_wifi, LV_ALIGN_TOP_RIGHT, -14, 12);
+    lv_obj_set_style_bg_opa(cont_wifi, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(cont_wifi, 0, 0);
+    lv_obj_set_style_pad_all(cont_wifi, 0, 0);
+    lv_obj_clear_flag(cont_wifi, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(cont_wifi, LV_OBJ_FLAG_CLICKABLE);
+
+    s_icon_wifi = lv_label_create(cont_wifi);
+    lv_obj_center(s_icon_wifi);
+    lv_obj_set_style_text_color(s_icon_wifi, UI_COLOR_WEATHER_MOON, 0);
+    lv_obj_set_style_text_font(s_icon_wifi, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_icon_wifi, LV_SYMBOL_WIFI);
+
+    s_slash_wifi = lv_line_create(cont_wifi);
+    lv_line_set_points(s_slash_wifi, s_wifi_slash_pts, 2);
+    lv_obj_set_style_line_color(s_slash_wifi, UI_COLOR_ACCENT_RED, 0);
+    lv_obj_set_style_line_width(s_slash_wifi, 2, 0);
+    lv_obj_set_style_line_rounded(s_slash_wifi, true, 0);
+    lv_obj_center(s_slash_wifi);
+    lv_obj_add_flag(s_slash_wifi, LV_OBJ_FLAG_HIDDEN);
 
     // 1. Cụm thanh sóng âm (Audio Waveform Bars) được đưa lên cao hơn (Y = -42) để tạo khoảng cách thoáng đãng
     lv_obj_t *wave_container = lv_obj_create(s_overlay_container);
@@ -247,4 +275,24 @@ void ui_voice_overlay_set_status(const char *status_text, lv_color_t color) {
     if (!s_lbl_status || !status_text) return;
     lv_label_set_text(s_lbl_status, status_text);
     lv_obj_set_style_text_color(s_lbl_status, color, 0);
+}
+
+void ui_voice_overlay_update_wifi(bool wifi_ok) {
+    if (!s_icon_wifi || !s_slash_wifi) return;
+
+    static bool s_wifi_inited = false;
+    static bool s_last_wifi_ok = false;
+    if (s_wifi_inited && s_last_wifi_ok == wifi_ok) {
+        return;
+    }
+    s_wifi_inited = true;
+    s_last_wifi_ok = wifi_ok;
+
+    if (wifi_ok) {
+        lv_obj_set_style_text_color(s_icon_wifi, UI_COLOR_WEATHER_MOON, 0);
+        lv_obj_add_flag(s_slash_wifi, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_set_style_text_color(s_icon_wifi, UI_COLOR_STANDBY_MUTED, 0);
+        lv_obj_clear_flag(s_slash_wifi, LV_OBJ_FLAG_HIDDEN);
+    }
 }

@@ -1361,17 +1361,35 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_ext_click_area(btn_ai_wake, 4);
     lv_obj_add_event_cb(btn_ai_wake, btn_ai_wake_event_cb, LV_EVENT_PRESSED, NULL);
 
-    lv_obj_t *dot_ai = lv_obj_create(btn_ai_wake);
-    lv_obj_set_size(dot_ai, 5, 5);
-    lv_obj_align(dot_ai, LV_ALIGN_TOP_LEFT, 23, 10);
-    lv_obj_set_style_radius(dot_ai, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(dot_ai, UI_COLOR_SIRI_CYAN, 0);
-    lv_obj_set_style_border_width(dot_ai, 0, 0);
-    lv_obj_set_style_pad_all(dot_ai, 0, 0);
-    lv_obj_clear_flag(dot_ai, LV_OBJ_FLAG_CLICKABLE);
+    // 2 vòng cung sóng phát thanh cyan phía trên-phải chữ "AI" (giống nút AI tham chiếu)
+    lv_obj_t *arc_ai_inner = lv_arc_create(btn_ai_wake);
+    lv_obj_set_size(arc_ai_inner, 16, 16);
+    lv_obj_align(arc_ai_inner, LV_ALIGN_TOP_LEFT, 18, 12);
+    lv_arc_set_bg_angles(arc_ai_inner, 0, 360);
+    lv_arc_set_angles(arc_ai_inner, 270, 350);
+    lv_obj_set_style_arc_opa(arc_ai_inner, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(arc_ai_inner, UI_COLOR_SIRI_CYAN, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(arc_ai_inner, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(arc_ai_inner, true, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(arc_ai_inner, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(arc_ai_inner, 0, LV_PART_KNOB);
+    lv_obj_clear_flag(arc_ai_inner, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *arc_ai_outer = lv_arc_create(btn_ai_wake);
+    lv_obj_set_size(arc_ai_outer, 24, 24);
+    lv_obj_align(arc_ai_outer, LV_ALIGN_TOP_LEFT, 14, 8);
+    lv_arc_set_bg_angles(arc_ai_outer, 0, 360);
+    lv_arc_set_angles(arc_ai_outer, 270, 350);
+    lv_obj_set_style_arc_opa(arc_ai_outer, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(arc_ai_outer, UI_COLOR_SIRI_CYAN, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(arc_ai_outer, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(arc_ai_outer, true, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(arc_ai_outer, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(arc_ai_outer, 0, LV_PART_KNOB);
+    lv_obj_clear_flag(arc_ai_outer, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t *lbl_ai = lv_label_create(btn_ai_wake);
-    lv_obj_align(lbl_ai, LV_ALIGN_TOP_LEFT, 17, 19);
+    lv_obj_align(lbl_ai, LV_ALIGN_TOP_LEFT, 16, 20);
     lv_obj_set_style_text_font(lbl_ai, &ui_font_vn_14, 0);
     lv_obj_set_style_text_color(lbl_ai, lv_color_white(), 0);
     lv_label_set_text(lbl_ai, "AI");

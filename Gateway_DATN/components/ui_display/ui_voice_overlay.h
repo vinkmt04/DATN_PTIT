@@ -29,6 +29,9 @@ void ui_voice_overlay_set_rms(uint16_t rms);
 // Cập nhật dòng trạng thái (VD: "Đang nghe...", "Đã bật đèn • 45ms", "Gemini Live...")
 void ui_voice_overlay_set_status(const char *status_text, lv_color_t color);
 
+// Cập nhật biểu tượng Wi-Fi trên màn hình gọi AI (xanh ngọc khi có mạng, xám + gạch chéo đỏ khi mất mạng)
+void ui_voice_overlay_update_wifi(bool wifi_ok);
+
 #ifdef __cplusplus
 }
 #endif
