@@ -21,8 +21,8 @@ static const char *TAG = "ai_edge";
 
 #define BOOT_BUTTON_GPIO         0
 #define STREAM_CHUNK_SAMPLES            960    // 60ms @ 16kHz
-#define STREAM_SILENCE_TARGET           30     // 30 * 60ms = 1800ms im lặng dự phòng (Client VAD Fallback; Server Neural VAD chốt chính)
-#define PRE_COMMIT_CLEAN_SILENCE_CHUNKS 14     // 14 * 60ms = 840ms im lặng sạch trước khi bật Wi-Fi TX (chốt câu ngắn cho Model 2)
+#define VOICE_START_MIN_CHUNKS           3      // 180ms liên tục; pre-roll vẫn giữ đầu câu
+#define STREAM_SILENCE_TARGET           20     // 20 * 60ms = 1200ms im lặng sau lời nói cuối
 
 // =============================================================================
 // UNIFIED VOICE ENDPOINTER (Single Truth VAD State Machine)
@@ -343,32 +343,6 @@ static void cmd_infer_task(void *arg) {
         int rel_peak_gate = (int)(max_speech_rms * 0.32f);
         int user_voice_thresh = (min_ambient_gate > rel_peak_gate) ? min_ambient_gate : rel_peak_gate;
 
-        // Near-field Voice Validation (thích ứng theo sàn ồn thực tế thay vì ngưỡng cứng 150)
-        int min_valid_rms = ambient_noise * 2 + 45;
-        if (min_valid_rms < 75) min_valid_rms = 75;
-        if (max_speech_rms < min_valid_rms) {
-            ESP_LOGW(TAG, ">>> [NOISE REJECTION (ASYNC)] Tạp âm môi trường xa (MaxRMS: %d < %d) -> Hủy bỏ lượt thu âm <<<",
-                     max_speech_rms, min_valid_rms);
-            taskENTER_CRITICAL(&s_infer_mux);
-            bool is_valid_turn = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
-            if (is_valid_turn) {
-                s_edge_turn_id++;
-                s_turn_cloud_attached = false;
-                s_manual_finish_requested = false;
-                s_wakeword_reset_needed = true;
-                s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
-            }
-            s_cmd_infer_busy = false;
-            taskEXIT_CRITICAL(&s_infer_mux);
-
-            if (is_valid_turn) {
-                ui_display_hide_voice_overlay();
-                s_cloud_speaking_notified = false;
-                ai_cloud_cancel_turn();
-            }
-            continue;
-        }
-
         int b_ambient_gate = (int)(ambient_noise * 1.6f + 15.0f);
         int b_rel_gate = (int)(max_speech_rms * 0.18f);
         int boundary_thresh = (b_ambient_gate > b_rel_gate) ? b_ambient_gate : b_rel_gate;
@@ -531,8 +505,6 @@ static void cmd_infer_task(void *arg) {
         const char *best_valid_lbl = NULL;
         float best_valid_conf = 0.0f;
         const char *best_valid_slice_name = NULL;
-        bool matched_disabled_cmd = false;
-        float noise_conf = 0.0f;
         float last_conf = 0.0f;
         const char *last_lbl = "unknown";
         int64_t infer_start_us = esp_timer_get_time();
@@ -545,7 +517,6 @@ static void cmd_infer_task(void *arg) {
                 ESP_LOGW(TAG, ">>> [MODEL 2 ABORTED] Turn ID changed (%lu != %lu) or IDLE -> Bỏ qua kết quả! <<<",
                          (unsigned long)local_turn_id, (unsigned long)s_edge_turn_id);
                 best_valid_lbl = NULL;
-                noise_conf = 0.0f;
                 break;
             }
             if (!slice_ptrs[s]) {
@@ -584,20 +555,14 @@ static void cmd_infer_task(void *arg) {
                     break;
                 }
             } else if (match) {
-                matched_disabled_cmd = true;
                 ESP_LOGI(TAG, ">>> [LOCAL IGNORE]: Khớp nhãn '%s' (%.1f%%) nhưng thiết bị đang tắt/chưa có -> Bỏ qua <<<",
                          lbl ? lbl : "none", conf * 100.0f);
             } else if (lbl && strcmp(lbl, "noise") == 0) {
-                if (conf > noise_conf) {
-                    noise_conf = conf;
-                }
                 if (s == 0 && conf >= 0.85f) {
                     break;
                 }
             }
         }
-
-        bool strong_human_speech = (total_user_chunks >= 5 && webrtc_speech_chunks >= 4 && max_speech_rms >= 110);
 
         if (best_valid_lbl) {
             if (!is_command_device_online(best_valid_lbl)) {
@@ -628,37 +593,6 @@ static void cmd_infer_task(void *arg) {
                     ai_cloud_cancel_turn();
                 } else {
                     ESP_LOGW(TAG, ">>> [MODEL 2 STALE RESULT] Turn đã bị hủy trước khi khớp lệnh '%s' -> Bỏ qua! <<<", best_valid_lbl);
-                }
-                continue;
-            }
-        } else {
-            bool insufficient_speech = (total_user_chunks < 4 || webrtc_speech_chunks < 3);
-            bool top_is_noise = (last_lbl && strcmp(last_lbl, "noise") == 0 && last_conf >= 0.78f);
-            bool definite_noise = (noise_conf >= 0.82f) || (last_lbl && strcmp(last_lbl, "noise") == 0 && last_conf >= 0.82f);
-            bool short_noise_burst = (last_lbl && strcmp(last_lbl, "noise") == 0 && last_conf >= 0.65f && total_user_chunks <= 6);
-            bool model_noise_reject = definite_noise || short_noise_burst || (!strong_human_speech && (noise_conf >= 0.78f || top_is_noise));
-
-            if (!matched_disabled_cmd && (insufficient_speech || model_noise_reject)) {
-                taskENTER_CRITICAL(&s_infer_mux);
-                bool is_valid_silent = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
-                if (is_valid_silent) {
-                    s_edge_turn_id++;
-                    s_turn_cloud_attached = false;
-                    s_manual_finish_requested = false;
-                    s_wakeword_reset_needed = true;
-                    s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
-                }
-                s_cmd_infer_busy = false;
-                taskEXIT_CRITICAL(&s_infer_mux);
-
-                if (is_valid_silent) {
-                    ESP_LOGW(TAG, ">>> [%s] UserChunks:%d, WebRTC:%d, MaxRMS:%d, NoiseConf:%.1f%%, Top:'%s' (%.1f%%) -> Hủy êm! <<<",
-                             insufficient_speech ? "SILENT CANCEL GATE" : "SMART NOISE GUARD",
-                             total_user_chunks, webrtc_speech_chunks, max_speech_rms,
-                             noise_conf * 100.0f, last_lbl ? last_lbl : "none", last_conf * 100.0f);
-                    ui_display_hide_voice_overlay();
-                    s_cloud_speaking_notified = false;
-                    ai_cloud_cancel_turn();
                 }
                 continue;
             }
@@ -1060,10 +994,25 @@ static void audio_recording_task(void *arg) {
                             cmd_start_voice_streak = 0;
                         }
 
-                        if (cmd_start_voice_streak >= 2) {
+                        // Hết thời gian tính từ lúc mở mic, kể cả khi nhiễu tạo vài chunk có tiếng rời rạc.
+                        if (command_total_chunks >= 67 && cmd_start_voice_streak < VOICE_START_MIN_CHUNKS) {
+                            ESP_LOGI(TAG, ">>> [NO-SPEECH GUARD] Không xác nhận tiếng nói sau 4.0s -> Hủy lượt & tiếp tục lắng nghe. <<<");
+                            taskENTER_CRITICAL(&s_infer_mux);
+                            s_edge_turn_id++;
+                            s_turn_cloud_attached = false;
+                            s_manual_finish_requested = false;
+                            s_wakeword_reset_needed = true;
+                            s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
+                            taskEXIT_CRITICAL(&s_infer_mux);
+                            ui_display_hide_voice_overlay();
+                            ai_cloud_stop_session();
+                            break;
+                        }
+
+                        if (cmd_start_voice_streak >= VOICE_START_MIN_CHUNKS) {
                             command_speech_started = true;
                             s_endpointer.silence_counter = 0;
-                            s_endpointer.speech_streak = 2;
+                            s_endpointer.speech_streak = cmd_start_voice_streak;
                             s_endpointer.speech_rms_ema = fmaxf((float)rms, 80.0f);
                             ESP_LOGI(TAG, ">>> [VOICE START] Bắt đầu nói (RMS: %d, Thresh: %d, Sàn ồn: %d) -> Lùi %dms giữ trọn phụ âm đầu! <<<",
                                      rms, (int)voice_thresh, (int)s_endpointer.noise_floor_ema, preroll_count * 60);
@@ -1103,20 +1052,6 @@ static void audio_recording_task(void *arg) {
                             }
                         } else if (!has_voice) {
                             audio_dsp_update_ambient_noise(rms);
-                            // Quá ~4.0s không ai nói gì: No-Speech Guard (67 chunks * 60ms = 4.02s)
-                            if (command_total_chunks >= 67) {
-                                ESP_LOGI(TAG, ">>> [NO-SPEECH GUARD] Không phát hiện tiếng nói sau 4.0s -> Hủy lượt & tiếp tục lắng nghe. <<<");
-                                taskENTER_CRITICAL(&s_infer_mux);
-                                s_edge_turn_id++;
-                                s_turn_cloud_attached = false;
-                                s_manual_finish_requested = false;
-                                s_wakeword_reset_needed = true;
-                                s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
-                                taskEXIT_CRITICAL(&s_infer_mux);
-                                ui_display_hide_voice_overlay();
-                                ai_cloud_stop_session();
-                                break;
-                            }
                             break;
                         } else {
                             break;
@@ -1233,36 +1168,6 @@ static void audio_recording_task(void *arg) {
 
                     ai_cloud_send_audio_chunk((uint8_t *)stream_chunk_buffer, bytes_read);
 
-                    // Nguồn chốt câu chính: Server Neural VAD (Gemini Live) hoặc toolCall / inlineData đã kết thúc pha thu âm
-                    taskENTER_CRITICAL(&s_infer_mux);
-                    bool infer_busy_now = s_cmd_infer_busy;
-                    taskEXIT_CRITICAL(&s_infer_mux);
-                    if (sys_core_is_wifi_connected() && !infer_busy_now && !ai_cloud_is_accepting_audio()) {
-                        ESP_LOGI(TAG, ">>> [SERVER VAD END] Gemini đã chốt dứt câu -> Dừng thu âm & chờ phát loa! <<<");
-                        taskENTER_CRITICAL(&s_infer_mux);
-                        s_manual_finish_requested = false;
-                        s_edge_state = AI_EDGE_STATE_AI_RESPONDING;
-                        taskEXIT_CRITICAL(&s_infer_mux);
-                        ei_wakeword_reset();
-                        s_responding_silent_cycles = 0;
-                        responding_log_counter = 0;
-                        break;
-                    }
-
-                    // Chốt sạch câu ngắn trước khi bật Wi-Fi TX (khi Model 2 đang suy luận và ai_cloud vẫn BUFFERING, mic cực sạch)
-                    if (infer_busy_now && s_endpointer.silence_counter >= PRE_COMMIT_CLEAN_SILENCE_CHUNKS) {
-                        ESP_LOGI(TAG, ">>> [PRE-COMMIT CUTOFF] Đã im lặng %dms trước khi bật Wi-Fi TX -> Chốt câu & chờ Model 2! <<<",
-                                 PRE_COMMIT_CLEAN_SILENCE_CHUNKS * 60);
-                        taskENTER_CRITICAL(&s_infer_mux);
-                        s_manual_finish_requested = false;
-                        s_edge_state = AI_EDGE_STATE_AI_RESPONDING; // KHÔNG tăng s_edge_turn_id để cmd_infer_task vẫn hoàn tất hợp lệ
-                        taskEXIT_CRITICAL(&s_infer_mux);
-                        ei_wakeword_reset();
-                        s_responding_silent_cycles = 0;
-                        responding_log_counter = 0;
-                        break;
-                    }
-
                     streaming_counter++;
                     if (streaming_counter % 8 == 0) {
                         ESP_LOGI(TAG, "[STREAM VAD] RMS: %4d (Thresh: %3d, Floor: %2d, EMA: %3d, VAD:%d) | %s | Silence: %2d/%d",
@@ -1272,7 +1177,7 @@ static void audio_recording_task(void *arg) {
                                  s_endpointer.silence_counter, STREAM_SILENCE_TARGET);
                     }
 
-                    // Cầu chì dự phòng (Client VAD Fallback: 30 chunks * 60ms = 1800ms im lặng tuyệt đối)
+                    // Một mốc chốt câu tại Gateway; kết quả Model 2 không đóng mic.
                     if (s_endpointer.silence_counter >= STREAM_SILENCE_TARGET) {
                         ESP_LOGI(TAG, ">>> [CLIENT VAD] Dứt câu nói (%dms im lặng) -> Chuyển sang chờ Model 2 / Gemini Live <<<", STREAM_SILENCE_TARGET * 60);
                         taskENTER_CRITICAL(&s_infer_mux);
