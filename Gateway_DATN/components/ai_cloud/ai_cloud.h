@@ -35,8 +35,9 @@ void ai_cloud_end_turn_buffered_auto(void);
 // Báo hiệu người dùng bấm nút gửi ngay trên màn hình (luôn chốt phản hồi)
 void ai_cloud_end_turn_manual(void);
 
-// Báo hiệu khi loa đã phát xong toàn bộ dữ liệu âm thanh và chuyển về trạng thái nghỉ
-void ai_cloud_on_playback_idle(void);
+// Báo kết quả lệnh cục bộ đã khớp Model 2 nhưng thiết bị chưa ghép nối hoặc đang ngoại tuyến
+// (Gửi trực tiếp ngữ cảnh tiếng Việt qua clientContent thay vì xả raw audio để tránh STT nghe nhầm)
+void ai_cloud_report_unmet_local_command(const char *cmd_label, bool is_registered);
 
 // Hủy phiên khẩn cấp khi có lỗi mạng (phát âm thanh lỗi và ngắt WebSocket)
 void ai_cloud_abort(void);

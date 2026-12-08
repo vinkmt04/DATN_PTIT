@@ -13,6 +13,12 @@ using namespace ModelWakeWord;
 #include <stdlib.h>
 #include <math.h>
 
+static_assert(EI_CLASSIFIER_PROJECT_ID == 1142431, "Unexpected wake word project");
+static_assert(EI_CLASSIFIER_FREQUENCY == 16000, "Wake word input must be 16 kHz");
+static_assert(EI_CLASSIFIER_RAW_SAMPLE_COUNT == 16000, "Wake word window must be 1 second");
+static_assert(EI_CLASSIFIER_SLICE_SIZE == EI_WAKEWORD_SLICE_SAMPLES, "Wake word slice size mismatch");
+static_assert(EI_CLASSIFIER_LABEL_COUNT == 4, "Wake word label count mismatch");
+
 static const char *TAG = "ei_wakeword";
 
 // Cấp phát trong PSRAM để tiết kiệm ~8KB DRAM
@@ -20,6 +26,7 @@ static int16_t *s_boosted_slice_buffer = nullptr;
 static float s_prev_hey_cherry_score = 0.0f;
 static float s_prev_similar_score = 0.0f;
 static int64_t s_veto_until_ms = 0;
+static bool s_last_match_was_dual = false;
 
 // Bộ đệm lưu đỉnh âm thanh của 4 lát cắt gần nhất (4 * 250ms = 1000ms) để tính Window-Peak chuẩn hóa
 static int16_t s_slice_peaks[4] = {0, 0, 0, 0};
@@ -44,6 +51,7 @@ bool ei_wakeword_init(void) {
     s_prev_hey_cherry_score = 0.0f;
     s_prev_similar_score = 0.0f;
     s_veto_until_ms = 0;
+    s_last_match_was_dual = false;
     memset(s_slice_peaks, 0, sizeof(s_slice_peaks));
     s_peak_idx = 0;
     s_smooth_gain = 4.0f;
@@ -62,8 +70,9 @@ bool ei_wakeword_init(void) {
     }
     memset(s_boosted_slice_buffer, 0, EI_WAKEWORD_SLICE_SAMPLES * sizeof(int16_t));
 
-    ESP_LOGI(TAG, "Wake Word Engine Ready -> Project ID: %lu | Window: %lu samples (%lums) | Slice: %lu samples (%lums)",
+    ESP_LOGI(TAG, "Wake Word Engine Ready -> Project ID: %lu | Deploy: %lu | Window: %lu samples (%lums) | Slice: %lu samples (%lums)",
              (unsigned long)ModelWakeWord::ei_default_impulse.impulse->project_id,
+             (unsigned long)ModelWakeWord::ei_default_impulse.impulse->deploy_version,
              (unsigned long)ModelWakeWord::ei_default_impulse.impulse->raw_sample_count,
              (unsigned long)((ModelWakeWord::ei_default_impulse.impulse->raw_sample_count * 1000.0f) / ModelWakeWord::ei_default_impulse.impulse->frequency),
              (unsigned long)ModelWakeWord::ei_default_impulse.impulse->slice_size,
@@ -80,6 +89,7 @@ void ei_wakeword_reset(void) {
     s_prev_hey_cherry_score = 0.0f;
     s_prev_similar_score = 0.0f;
     s_veto_until_ms = 0;
+    s_last_match_was_dual = false;
     memset(s_slice_peaks, 0, sizeof(s_slice_peaks));
     s_peak_idx = 0;
     s_smooth_gain = 4.0f;
@@ -88,8 +98,13 @@ void ei_wakeword_reset(void) {
     ESP_LOGD(TAG, "Wake Word rolling buffer & state reset.");
 }
 
+bool ei_wakeword_last_match_was_dual(void) {
+    return s_last_match_was_dual;
+}
+
 bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples, 
                                float *out_confidence, const char **out_label) {
+    s_last_match_was_dual = false;
     if (audio_chunk == nullptr || chunk_samples == 0) return false;
     if (!s_boosted_slice_buffer) return false;
 
@@ -98,14 +113,20 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
         return false;
     }
 
-    // 1. DIGITAL AUTO-GAIN THEO CỬA SỔ 1000MS (4 LÁT CẮT GẦN NHẤT) KHỚP 100% DATASET_RECORDER_MAIN.C
-    // Lọc 3-point median để loại bỏ gai nhiễu điện tử đơn lẻ
+    // Runtime gain uses a rolling 1 s peak. The dataset recorder normalizes the
+    // entire recording, so these two preprocessing paths are not identical.
+    // Lọc 3-point median để loại bỏ gai nhiễu điện tử đơn lẻ, đồng thời lấy true_abs_peak chống cắt ngọn
     int16_t raw_peak = 0;
+    int16_t true_abs_peak = 0;
     if (chunk_samples >= 3) {
+        int16_t first_abs = (int16_t)abs(audio_chunk[0]);
+        int16_t last_abs = (int16_t)abs(audio_chunk[chunk_samples - 1]);
+        true_abs_peak = (first_abs > last_abs) ? first_abs : last_abs;
         for (size_t i = 1; i < chunk_samples - 1; i++) {
             int16_t v0 = abs(audio_chunk[i - 1]);
             int16_t v1 = abs(audio_chunk[i]);
             int16_t v2 = abs(audio_chunk[i + 1]);
+            if (v1 > true_abs_peak) true_abs_peak = v1;
             int16_t med = (v0 < v1) ? ((v1 < v2) ? v1 : ((v0 < v2) ? v2 : v0))
                                     : ((v0 < v2) ? v0 : ((v1 < v2) ? v2 : v1));
             if (med > raw_peak) raw_peak = med;
@@ -114,6 +135,7 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
         for (size_t i = 0; i < chunk_samples; i++) {
             int16_t abs_v = abs(audio_chunk[i]);
             if (abs_v > raw_peak) raw_peak = abs_v;
+            if (abs_v > true_abs_peak) true_abs_peak = abs_v;
         }
     }
 
@@ -133,17 +155,34 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
         target_gain = (float)TARGET_PEAK / (float)window_peak;
         if (target_gain > 14.0f) target_gain = 14.0f; // Giới hạn trần 14.0x (+23 dB) khớp dataset_recorder.c
         if (target_gain < 1.0f) target_gain = 1.0f;
-        // Fast attack khi bắt đầu có giọng nói để nhanh chóng đạt mức khuếch đại chuẩn (tránh làm tụt boosted peak)
+        // Tăng gain từ tốn khi yên tĩnh, nhưng hạ gain nhanh khi giọng nói vọt lên để tránh clipping
         if (target_gain > s_smooth_gain) {
-            s_smooth_gain = 0.25f * s_smooth_gain + 0.75f * target_gain;
+            s_smooth_gain = 0.55f * s_smooth_gain + 0.45f * target_gain;
         } else {
-            s_smooth_gain = 0.7f * s_smooth_gain + 0.3f * target_gain;
+            s_smooth_gain = 0.20f * s_smooth_gain + 0.80f * target_gain;
         }
     } else {
         target_gain = 4.0f;
-        s_smooth_gain = 4.0f; // Duy trì gain cơ sở khi hoàn toàn im lặng
+        s_smooth_gain = 0.75f * s_smooth_gain + 0.25f * target_gain;
     }
+
+    // Chốt chặn chống bão hòa cắt ngọn tức thì (Instant Anti-Clipping Limiter)
     float gain = s_smooth_gain;
+    if (raw_peak > 100) {
+        float raw_safe_gain = 27500.0f / (float)raw_peak;
+        if (raw_safe_gain < 1.0f) raw_safe_gain = 1.0f;
+        if (gain > raw_safe_gain) {
+            gain = raw_safe_gain;
+            s_smooth_gain = gain;
+        }
+    }
+    if (true_abs_peak > 100) {
+        float peak_safe_gain = 29500.0f / (float)true_abs_peak;
+        if (peak_safe_gain < 1.0f) peak_safe_gain = 1.0f;
+        if (gain > peak_safe_gain) {
+            gain = peak_safe_gain;
+        }
+    }
 
     int16_t boosted_peak = 0;
     for (size_t i = 0; i < chunk_samples; i++) {
@@ -159,7 +198,6 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     s_recent_boosted_peaks[s_boosted_peak_idx] = boosted_peak;
     s_boosted_peak_idx = (s_boosted_peak_idx + 1) % 4;
 
-    int16_t max_recent_raw_peak = window_peak;
     int16_t max_recent_boosted_peak = 0;
     for (int p = 0; p < 4; p++) {
         if (s_recent_boosted_peaks[p] > max_recent_boosted_peak) max_recent_boosted_peak = s_recent_boosted_peaks[p];
@@ -208,11 +246,6 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     if (out_confidence) *out_confidence = hey_cherry_score;
     if (out_label) *out_label = best_label;
 
-    bool is_top = (strcmp(best_label, "hey_cherry") == 0);
-
-    static int s_eval_log_counter = 0;
-    s_eval_log_counter++;
-
     if (hey_cherry_score >= 0.50f) {
         ESP_LOGI(TAG, "[EVAL] hey_cherry: %4.1f%% | similar: %4.1f%% | unknown: %4.1f%% | noise: %4.1f%% (RawPk: %d, x%.1f->%d | Top: '%s') | DSP: %ums, NN: %ums",
                  hey_cherry_score * 100.0f, similar_score * 100.0f, unknown_score * 100.0f, noise_score * 100.0f, 
@@ -228,20 +261,27 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     int64_t now_ms = esp_timer_get_time() / 1000;
 
     // 1. KIỂM TRA VETO LOCKOUT (ƯU TIÊN SỐ 1):
-    // Khóa 350ms nếu phát hiện dấu hiệu rõ ràng từ tương đồng (Hey Siri, Berry, Harry...)
-    if ((similar_score >= 0.55f && similar_score > hey_cherry_score * 1.5f) ||
+    // Khóa 350ms nếu phát hiện từ đồng âm (Hey Siri, Berry, Harry...).
+    // LƯU Ý: Nếu ngay trước đó (250ms trước) vừa là "hey_cherry" sạch >= 70%, việc 'similar' vọt lên ở slice sau
+    // là do chữ "Hey" đã trượt khỏi mép trái cửa sổ 1s để lại "...rry" — KHÔNG được kích hoạt Veto Lock lên âm đuôi này!
+    if ((similar_score >= EI_WAKEWORD_VETO_SIMILAR_THRESH && similar_score > hey_cherry_score * 1.5f) ||
         (similar_score >= 0.70f)) {
-        s_veto_until_ms = now_ms + EI_WAKEWORD_VETO_DURATION_MS;
-        s_prev_hey_cherry_score = 0.0f; // BẮT BUỘC: Reset ngay tích lũy để không cộng dồn sang nhịp sau
+        bool is_cherry_tail_slideout = (s_prev_hey_cherry_score >= 0.70f && s_prev_similar_score <= 0.12f);
+        s_prev_hey_cherry_score = 0.0f;
         s_prev_similar_score = 0.0f;
-        ESP_LOGW(TAG, ">>> [VETO LOCK] Phát hiện dấu hiệu từ đồng âm (similar: %.1f%%, cherry: %.1f%%) -> Khóa %dms! <<<",
-                 similar_score * 100.0f, hey_cherry_score * 100.0f, EI_WAKEWORD_VETO_DURATION_MS);
+        if (is_cherry_tail_slideout) {
+            ESP_LOGD(TAG, "Tail slide-out after strong hey_cherry (similar: %.1f%%) -> Skip veto lock", similar_score * 100.0f);
+        } else {
+            s_veto_until_ms = now_ms + EI_WAKEWORD_VETO_DURATION_MS;
+            ESP_LOGW(TAG, ">>> [VETO LOCK] Phát hiện dấu hiệu từ đồng âm (similar: %.1f%%, cherry: %.1f%%) -> Khóa %dms! <<<",
+                     similar_score * 100.0f, hey_cherry_score * 100.0f, EI_WAKEWORD_VETO_DURATION_MS);
+        }
         return false;
     }
 
     // 2. NẾU ĐANG TRONG THỜI GIAN KHÓA VETO:
     if (now_ms < s_veto_until_ms) {
-        if (hey_cherry_score >= EI_WAKEWORD_PEAK_THRESHOLD) {
+        if (hey_cherry_score >= EI_WAKEWORD_CANDIDATE_THRESHOLD) {
             ESP_LOGW(TAG, ">>> [VETO BLOCKED] Bỏ qua hey_cherry %.1f%% do dính đuôi từ similar trước đó (còn %lld ms) <<<",
                      hey_cherry_score * 100.0f, (long long)(s_veto_until_ms - now_ms));
         }
@@ -253,71 +293,81 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     // 3. KIỂM TRA KÍCH HOẠT HYBRID (Chỉ thực thi khi now_ms >= s_veto_until_ms):
 
     // CHỐT CHẶN BIÊN ĐỘ GIỌNG NÓI TỐI THIỂU (ACOUSTIC PEAK GATE):
-    // Giọng người thật sự (kể cả nói nhỏ) luôn phải đạt: max_recent_raw_peak >= EI_WAKEWORD_MIN_RAW_PEAK VÀ max_recent_boosted_peak >= EI_WAKEWORD_MIN_BOOSTED_PEAK
-    bool has_speech_energy = (max_recent_raw_peak >= EI_WAKEWORD_MIN_RAW_PEAK) &&
+    // Giọng người thật sự (kể cả nói nhỏ) luôn phải đạt: window_peak >= EI_WAKEWORD_MIN_RAW_PEAK VÀ max_recent_boosted_peak >= EI_WAKEWORD_MIN_BOOSTED_PEAK
+    bool has_speech_energy = (window_peak >= EI_WAKEWORD_MIN_RAW_PEAK) &&
                              (max_recent_boosted_peak >= EI_WAKEWORD_MIN_BOOSTED_PEAK);
 
     if (!has_speech_energy) {
-        if (hey_cherry_score >= EI_WAKEWORD_PEAK_THRESHOLD ||
-            (s_prev_hey_cherry_score >= EI_WAKEWORD_CANDIDATE_THRESHOLD && hey_cherry_score >= EI_WAKEWORD_CANDIDATE_THRESHOLD)) {
+        if (s_prev_hey_cherry_score >= EI_WAKEWORD_CANDIDATE_THRESHOLD && hey_cherry_score >= EI_WAKEWORD_CANDIDATE_THRESHOLD) {
             ESP_LOGW(TAG, ">>> [ENERGY GATE BLOCKED] Bỏ qua kích hoạt giả khi im lặng (hey_cherry: %.1f%% | RawPk=%d, min=%d | BoostedPk=%d, min=%d) <<<",
-                     hey_cherry_score * 100.0f, max_recent_raw_peak, EI_WAKEWORD_MIN_RAW_PEAK, max_recent_boosted_peak, EI_WAKEWORD_MIN_BOOSTED_PEAK);
+                     hey_cherry_score * 100.0f, window_peak, EI_WAKEWORD_MIN_RAW_PEAK, max_recent_boosted_peak, EI_WAKEWORD_MIN_BOOSTED_PEAK);
         }
         s_prev_hey_cherry_score = 0.0f;
         s_prev_similar_score = 0.0f;
         return false;
     }
 
-    // Nhánh 1 (Peak Trigger - Bắt tức thì câu nói nằm trọn tâm cửa sổ):
-    // Phân tầng kiểm tra độ tinh khiết (purity) để chặn đứng "Hey Siri" vọt 75-90%:
-    // - Trường hợp A: Điểm tuyệt đối cực cao và sạch: >= 92% và similar < 6%
-    // - Trường hợp B: Điểm từ 75% -> 91% (vùng nhạy cảm dễ trùng tông Siri): BẮT BUỘC similar <= 4% và unknown <= 10%
-    // Nếu đạt 75% - 90% nhưng similar > 4% (nghi vấn "Hey Siri"), KHÔNG kích hoạt ở Nhánh 1,
-    // mà để nó rơi xuống Nhánh 2 (Dual-Slice Accumulator) chờ lát cắt 250ms tiếp theo xác nhận!
-    bool is_clean_ultra_peak = (hey_cherry_score >= 0.88f) &&
-                               (similar_score <= 0.10f) &&
-                               (hey_cherry_score > unknown_score);
+    // Two agreeing windows can wake immediately. A clean single-window peak
+    // remains a candidate; ai_edge verifies it against the following slice.
+    bool has_wake_candidate = false;
+    bool is_dual = false;
+    float out_score = hey_cherry_score;
 
-    bool is_clean_standard_peak = (hey_cherry_score >= EI_WAKEWORD_PEAK_THRESHOLD) &&
-                                  (similar_score <= 0.10f) &&
-                                  ((hey_cherry_score - similar_score) >= 0.45f) &&
-                                  ((hey_cherry_score - unknown_score) >= 0.20f);
+    bool sustained_clean_peak = (s_prev_hey_cherry_score >= 0.70f) &&
+                                (hey_cherry_score >= 0.70f) &&
+                                (similar_score <= 0.12f) &&
+                                (s_prev_similar_score <= 0.15f) &&
+                                (hey_cherry_score > unknown_score) &&
+                                ((hey_cherry_score - unknown_score) >= 0.15f);
 
-    bool is_peak_trigger = is_clean_ultra_peak || is_clean_standard_peak;
-
-    if (is_peak_trigger) {
-        ESP_LOGW(TAG, ">>> [PEAK TRIGGER] WAKE WORD DETECTED! Score: %.1f%% (similar: %.1f%%, unknown: %.1f%%) <<<",
-                 hey_cherry_score * 100.0f, similar_score * 100.0f, unknown_score * 100.0f);
-        s_prev_hey_cherry_score = 0.0f;
-        s_prev_similar_score = 0.0f;
-        ei_wakeword_reset();
-        return true;
+    bool is_dual_trigger = false;
+    float avg_score = (s_prev_hey_cherry_score + hey_cherry_score) * 0.5f;
+    if (s_prev_hey_cherry_score >= 0.45f && hey_cherry_score >= 0.60f) {
+        is_dual_trigger = (avg_score >= EI_WAKEWORD_AVERAGE_THRESHOLD) &&
+                          ((hey_cherry_score - similar_score) >= EI_WAKEWORD_DUAL_MARGIN) &&
+                          (similar_score <= 0.12f) &&
+                          (s_prev_similar_score <= 0.20f) &&
+                          (hey_cherry_score > unknown_score);
     }
 
-    // Nhánh 2 (Dual-Slice Accumulator - Bắt câu nói lướt bị cắt đôi giữa 2 nhịp 250ms):
-    if (s_prev_hey_cherry_score >= EI_WAKEWORD_CANDIDATE_THRESHOLD &&
-        hey_cherry_score >= EI_WAKEWORD_CANDIDATE_THRESHOLD) {
+    bool is_clean_centered_peak = ((hey_cherry_score >= 0.88f) &&
+                                   (similar_score <= 0.10f) &&
+                                   (hey_cherry_score > unknown_score)) ||
+                                  ((hey_cherry_score >= 0.75f) &&
+                                   (similar_score <= 0.10f) &&
+                                   ((hey_cherry_score - similar_score) >= 0.45f) &&
+                                   ((hey_cherry_score - unknown_score) >= 0.20f));
 
-        float avg_score = (s_prev_hey_cherry_score + hey_cherry_score) * 0.5f;
-        bool is_dual_trigger = (avg_score >= EI_WAKEWORD_AVERAGE_THRESHOLD) &&
-                               ((hey_cherry_score - similar_score) >= EI_WAKEWORD_DUAL_MARGIN) &&
-                               (similar_score <= 0.15f) &&
-                               (s_prev_similar_score <= 0.20f) &&
-                               (hey_cherry_score > unknown_score);
-
-        if (is_dual_trigger) {
-            ESP_LOGW(TAG, ">>> [DUAL-SLICE TRIGGER] WAKE WORD DETECTED! Curr: %.1f%% | Prev: %.1f%% | Avg: %.1f%% | Similar: %.1f%% (Natural Speech) <<<",
-                     hey_cherry_score * 100.0f, s_prev_hey_cherry_score * 100.0f, avg_score * 100.0f, similar_score * 100.0f);
-            if (out_confidence) *out_confidence = avg_score;
-            s_prev_hey_cherry_score = 0.0f;
-            s_prev_similar_score = 0.0f;
-            ei_wakeword_reset();
-            return true;
-        }
+    if (sustained_clean_peak) {
+        out_score = (s_prev_hey_cherry_score > hey_cherry_score) ? s_prev_hey_cherry_score : hey_cherry_score;
+        has_wake_candidate = true;
+        is_dual = true;
+        ESP_LOGI(TAG, "[WAKE_CANDIDATE] sustained curr=%.1f%% prev=%.1f%% similar=%.1f%% unknown=%.1f%%",
+                 hey_cherry_score * 100.0f, s_prev_hey_cherry_score * 100.0f,
+                 similar_score * 100.0f, unknown_score * 100.0f);
+    } else if (is_dual_trigger) {
+        out_score = (hey_cherry_score > avg_score && hey_cherry_score >= 0.80f) ? hey_cherry_score : avg_score;
+        has_wake_candidate = true;
+        is_dual = true;
+        ESP_LOGI(TAG, "[WAKE_CANDIDATE] dual curr=%.1f%% prev=%.1f%% avg=%.1f%% similar=%.1f%%",
+                 hey_cherry_score * 100.0f, s_prev_hey_cherry_score * 100.0f,
+                 avg_score * 100.0f, similar_score * 100.0f);
+    } else if (is_clean_centered_peak) {
+        has_wake_candidate = true;
+        is_dual = false;
+        ESP_LOGI(TAG, "[WAKE_CANDIDATE] peak_1slice curr=%.1f%% prev=%.1f%% similar=%.1f%% unknown=%.1f%%",
+                 hey_cherry_score * 100.0f, s_prev_hey_cherry_score * 100.0f,
+                 similar_score * 100.0f, unknown_score * 100.0f);
     }
 
-    // 4. CẬP NHẬT CHO CHU KỲ 250MS TIẾP THEO:
+    // 4. CẬP NHẬT CHO CHU KỲ 250MS TIẾP THEO (Luôn giữ lịch sử để ai_edge đánh giá liên tục nếu từ chối):
     s_prev_hey_cherry_score = hey_cherry_score;
     s_prev_similar_score = similar_score;
+
+    if (has_wake_candidate) {
+        s_last_match_was_dual = is_dual;
+        if (out_confidence) *out_confidence = out_score;
+        return true;
+    }
     return false;
 }

@@ -28,9 +28,6 @@ void audio_hal_set_turn_active(bool active);
 // Phát âm thanh báo thức (wake sound) từ flash
 void audio_hal_play_wake_sound(void);
 
-// Kiểm tra tiếng chuông báo thức có đang phát hay không
-bool audio_hal_is_wake_sound_playing(void);
-
 // Kiểm tra đã đến thời điểm bắt đầu thu âm hay chưa (100ms trước khi chuông Ding kết thúc)
 bool audio_hal_is_wake_recording_ready(void);
 
@@ -64,10 +61,6 @@ void audio_hal_reset_dc_filter(void);
 // Kiểm tra raw WebRTC VAD Mode 3 cho một chunk âm thanh 16kHz (chia khung 30ms = 480 mẫu)
 bool audio_vad_raw_webrtc_chunk(const int16_t *buffer, size_t num_samples);
 
-// VAD Phần Cứng Espressif (WebRTC GMM Mode 3 Very Aggressive) kết hợp cổng năng lượng âm thanh
-// Trả về true nếu phát hiện giọng nói người thật sự, đồng thời gán RMS qua out_rms (nếu out_rms != NULL)
-bool audio_vad_is_speech_chunk(int16_t *buffer, size_t num_samples, int *out_rms);
-
 // Tính toán cường độ âm thanh (RMS) của một chunk
 int audio_vad_get_rms(const int16_t *buffer, size_t num_samples);
 
@@ -76,17 +69,6 @@ void audio_dsp_update_ambient_noise(int current_rms);
 
 // Lấy mức nhiễu nền môi trường ước lượng hiện tại (RMS)
 int audio_dsp_get_ambient_noise(void);
-
-// Tương thích ngược: Alias cho các hàm noise floor cũ
-void audio_vad_update_noise_floor(int current_rms);
-int audio_vad_get_noise_floor(void);
-
-// Tương thích ngược
-bool audio_vad_is_speech_adaptive(const int16_t *buffer, size_t num_samples, bool is_already_speaking);
-bool audio_vad_is_speech(const int16_t *buffer, size_t num_samples);
-
-// [DEBUG TEST] Phát lại âm thanh 16kHz ra loa 24kHz để người dùng kiểm tra chất lượng thu
-void audio_hal_debug_play_captured_audio(const int16_t *audio_16k, size_t num_samples);
 
 #ifdef __cplusplus
 }

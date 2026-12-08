@@ -36,14 +36,9 @@ void audio_hal_set_turn_active(bool active) {
 
 #include "error_sound.h"
 
-// Gọi hàm này từ ai_cloud để ngắt mạng nếu cần
-extern void ai_cloud_abort(void);
-extern void ai_cloud_on_playback_idle(void);
-
 static volatile bool s_speaker_active = false;
 static volatile bool s_is_wake_sound_playing = false;
 static TickType_t s_wake_sound_start_tick = 0;
-static bool s_idle_notified = false;
 
 static uint32_t get_tx_buffered_bytes(void) {
     if (!tx_ringbuf || s_tx_rb_size == 0) return 0;
@@ -126,7 +121,6 @@ static void audio_playback_task(void *arg) {
         if (item != NULL) {
             idle_time_ms = 0;
             underrun_empty_ms = 0;
-            s_idle_notified = false;
             s_speaker_active = true;
             if (!is_i2s_enabled) {
                 esp_err_t err = i2s_channel_enable(tx_handle);
@@ -163,10 +157,8 @@ static void audio_playback_task(void *arg) {
                     }
                 }
 
-                if (idle_time_ms >= 400 && !s_idle_notified) {
-                    s_idle_notified = true;
+                if (idle_time_ms >= 400) {
                     s_is_wake_sound_playing = false;
-                    ai_cloud_on_playback_idle(); // Báo cho ai_cloud biết âm thanh đã phát xong hoàn toàn (1 lần)
                 }
             }
         }
@@ -174,7 +166,6 @@ static void audio_playback_task(void *arg) {
 }
 
 #define SAMPLE_RATE 16000
-#define VAD_THRESHOLD 280 // Ngưỡng năng lượng để nhận diện giọng nói (Điều chỉnh theo độ nhạy mic INMP441)
 
 void audio_hal_init(void) {
     ESP_LOGI(TAG, "Initializing Audio HAL (I2S)");
@@ -401,15 +392,6 @@ int audio_dsp_get_ambient_noise(void) {
     return (int)(s_ambient_noise_float + 0.5f);
 }
 
-// Alias tương thích ngược
-void audio_vad_update_noise_floor(int current_rms) {
-    audio_dsp_update_ambient_noise(current_rms);
-}
-
-int audio_vad_get_noise_floor(void) {
-    return audio_dsp_get_ambient_noise();
-}
-
 static bool webrtc_vad_eval_gain_x4(const int16_t *buffer, size_t num_samples) {
     if (!s_vad_inst || !buffer || num_samples == 0) return false;
     bool speech_detected = false;
@@ -432,32 +414,6 @@ static bool webrtc_vad_eval_gain_x4(const int16_t *buffer, size_t num_samples) {
     return speech_detected;
 }
 
-bool audio_vad_is_speech_chunk(int16_t *buffer, size_t num_samples, int *out_rms) {
-    if (!buffer || num_samples == 0) return false;
-
-    // 1. Tính RMS năng lượng âm thanh sạch (buffer đã được lọc DC trước khi truyền vào)
-    int rms = audio_vad_get_rms(buffer, num_samples);
-    if (out_rms) *out_rms = rms;
-
-    // 2. Nếu chưa khởi tạo esp_vad thì fallback bằng adaptive RMS
-    if (!s_vad_inst) {
-        int threshold = audio_dsp_get_ambient_noise() + 50;
-        return (rms >= threshold);
-    }
-
-    // 3. Phân tích qua Espressif WebRTC VAD Engine (VAD_MODE_3, x4 Pre-Gain, 60ms speech, 120ms noise)
-    bool speech_detected = webrtc_vad_eval_gain_x4(buffer, num_samples);
-
-    // 4. Điều kiện kết hợp:
-    // - VAD_MODE_3 với Trigger (60ms speech, 120ms noise) xác nhận có phổ giọng nói người
-    // - Năng lượng RMS sạch vượt ngưỡng cận trường (tối thiểu 80 RMS hoặc ambient * 2 + 35)
-    int ambient = audio_dsp_get_ambient_noise();
-    int min_speech_rms = ambient * 2 + 35;
-    if (min_speech_rms < 80) min_speech_rms = 80;
-
-    return (speech_detected && rms >= min_speech_rms);
-}
-
 bool audio_vad_raw_webrtc_chunk(const int16_t *buffer, size_t num_samples) {
     return webrtc_vad_eval_gain_x4(buffer, num_samples);
 }
@@ -466,15 +422,6 @@ void audio_vad_reset_trigger(void) {
     if (s_vad_inst) {
         vad_reset_trigger(s_vad_inst);
     }
-}
-
-bool audio_vad_is_speech_adaptive(const int16_t *buffer, size_t num_samples, bool is_already_speaking) {
-    int rms = 0;
-    return audio_vad_is_speech_chunk((int16_t *)buffer, num_samples, &rms);
-}
-
-bool audio_vad_is_speech(const int16_t *buffer, size_t num_samples) {
-    return audio_vad_is_speech_chunk((int16_t *)buffer, num_samples, NULL);
 }
 
 void audio_hal_play_wake_sound(void) {
@@ -570,68 +517,9 @@ void audio_hal_stop_playback(void) {
     s_flush_requested = true; // Yêu cầu luồng playback tự xả sạch an toàn
 }
 
-bool audio_hal_is_wake_sound_playing(void) {
-    return s_is_wake_sound_playing;
-}
-
 bool audio_hal_is_playing(void) {
     bool has_queued = (tx_ringbuf && s_tx_rb_size > 0 && xRingbufferGetCurFreeSize(tx_ringbuf) < s_tx_rb_size);
     return is_turn_active || s_speaker_active || s_is_wake_sound_playing || has_queued;
-}
-
-// [DEBUG TEST] Phát lại âm thanh Model 2 vừa thu ra loa (resample 16kHz -> 24kHz + Auto Boost Target ~26.000)
-void audio_hal_debug_play_captured_audio(const int16_t *audio_16k, size_t num_samples) {
-    if (!audio_16k || num_samples == 0 || tx_ringbuf == NULL) return;
-
-    // 1. Quét tìm đỉnh biên độ âm thanh thực tế
-    int16_t raw_peak = 0;
-    for (size_t i = 0; i < num_samples; i++) {
-        int16_t v = abs(audio_16k[i]);
-        if (v > raw_peak) raw_peak = v;
-    }
-
-    // 2. Tính hệ số khuếch đại (Target Peak ~26.000) để phát ra loa to rõ ràng ngang mức chuông Ding
-    float gain = 1.0f;
-    if (raw_peak > 50) {
-        gain = 26000.0f / (float)raw_peak;
-        if (gain > 15.0f) gain = 15.0f; // Max boost 15x (+23.5 dB)
-    }
-
-    ESP_LOGW(TAG, ">>> [DEBUG TEST] Phát lại %d mẫu (%.1fs @ 16kHz) -> Loa 24kHz | Peak: %d, Boost: %.2fx (Target ~26000) <<<",
-             (int)num_samples, (float)num_samples / 16000.0f, raw_peak, gain);
-
-    // 3. Resample 16kHz mono -> 24kHz mono (tỉ lệ 2:3) để khớp xung nhịp loa MAX98357A (24000Hz)
-    size_t out_samples = (num_samples * 3) / 2;
-    int16_t *resampled = (int16_t *)heap_caps_malloc(out_samples * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    if (!resampled) return;
-
-    for (size_t k = 0; k < out_samples; k++) {
-        size_t src_idx = (k * 2) / 3;
-        int frac = (k * 2) % 3;
-        int16_t s0 = audio_16k[src_idx];
-        int16_t s1 = (src_idx + 1 < num_samples) ? audio_16k[src_idx + 1] : s0;
-        int32_t val = s0 + ((int32_t)(s1 - s0) * frac) / 3;
-        val = (int32_t)(val * gain);
-        if (val > 30000) val = 30000;
-        else if (val < -30000) val = -30000;
-        resampled[k] = (int16_t)val;
-    }
-
-    // 4. Phát ra loa: Đánh dấu không phải cloud turn để luồng playback phát ngay lập tức
-    is_turn_active = false;
-    is_buffering = false;
-
-    // Đẩy từng khối nhỏ 4096 bytes vào RingBuffer để phát trơn tru
-    size_t bytes_to_send = out_samples * sizeof(int16_t);
-    const uint8_t *p = (const uint8_t *)resampled;
-    while (bytes_to_send > 0) {
-        size_t chunk = (bytes_to_send > 4096) ? 4096 : bytes_to_send;
-        audio_hal_play_chunk(p, chunk);
-        p += chunk;
-        bytes_to_send -= chunk;
-    }
-
-    free(resampled);
 }
 
 

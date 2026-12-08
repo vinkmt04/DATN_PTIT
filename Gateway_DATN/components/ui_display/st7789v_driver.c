@@ -94,7 +94,7 @@ esp_err_t st7789v_driver_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_i
         .timer_sel      = LCD_LEDC_TIMER,
         .intr_type      = LEDC_INTR_DISABLE,
         .gpio_num       = LCD_PIN_BL,
-        .duty           = 255, // Mặc định khởi động 100% độ sáng
+        .duty           = 128, // 50% until the UI selects its normal or idle level
         .hpoint         = 0
     };
     ledc_channel_config(&ledc_channel);
@@ -113,7 +113,7 @@ void st7789v_set_backlight(uint8_t brightness_percent) {
     } else if (brightness_percent == 0) {
         ledc_stop(LCD_LEDC_MODE, LCD_LEDC_CHANNEL, 0);
     } else {
-        // Tự động khôi phục xung PWM khi ở độ sáng trung bình (ví dụ Idle 30%)
+        // Restore PWM for normal (50%) or idle (20%) brightness.
         uint32_t duty = (brightness_percent * 255) / 100;
         ledc_set_duty(LCD_LEDC_MODE, LCD_LEDC_CHANNEL, duty);
         ledc_update_duty(LCD_LEDC_MODE, LCD_LEDC_CHANNEL);

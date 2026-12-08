@@ -12,7 +12,6 @@ extern "C" {
 
 #define ACTUATOR_PRESENCE_TIMEOUT_MS 75000  // 75s khong co phan hoi -> Coi nhu Offline cho Relay/Dimmer (2.5 chu ky hb 30s)
 #define SENSOR_PRESENCE_TIMEOUT_MS   75000  // 75s khong co phan hoi -> Coi nhu Offline cho Sensor (2.5 chu ky hb 30s)
-#define PRESENCE_ACTIVITY_TIMEOUT_MS ACTUATOR_PRESENCE_TIMEOUT_MS // Tương thích ngược
 
 /**
  * @brief Định danh kiểu thiết bị chuẩn hoá trong mạng Thread Mesh
@@ -82,9 +81,24 @@ esp_err_t device_registry_find_dimmer_locked(otInstance *instance, otIp6Address 
 esp_err_t device_registry_find_sensor_locked(otInstance *instance, otIp6Address *out_addr, uint16_t *out_port);
 
 /**
- * @brief Cập nhật trực tiếp địa chỉ IPv6 thực tế của thiết bị khi nhận được gói tin (ví dụ /report).
+ * @brief Cập nhật trực tiếp địa chỉ IPv6 thực tế của thiết bị đã đăng ký khi nhận được gói tin (ví dụ /report).
  */
 void device_registry_update_ip(thread_dev_type_t type, const otIp6Address *addr);
+
+/**
+ * @brief Cập nhật IPv6 tạm trong RAM (KHÔNG ghi NVS) cho ứng viên đang ghép nối; xóa sạch nếu ghép nối thất bại.
+ */
+void device_registry_update_candidate_ip_ram(thread_dev_type_t type, const otIp6Address *addr);
+void device_registry_clear_candidate_ram(void);
+void device_registry_set_pairing_probe(thread_dev_type_t type, bool active);
+bool device_registry_get_joiner_id(thread_dev_type_t type, char out_id[17]);
+esp_err_t device_registry_set_joiner_id(thread_dev_type_t type, const char *id);
+bool device_registry_match_registered_joiner(thread_dev_type_t type, const char *joiner_id,
+                                             uint32_t *out_version);
+bool device_registry_clear_if_version(thread_dev_type_t type, uint32_t expected_version);
+// Persist verified identity, IP and registration in one NVS transaction.
+// Call from the Commissioner task after a matching report and CoAP round-trip.
+esp_err_t device_registry_register_verified(thread_dev_type_t type, const char *joiner_id);
 
 /**
  * @brief Đếm số lượng thiết bị Thread thực tế đang ONLINE trong mạng.
@@ -127,19 +141,9 @@ bool device_registry_is_registered(const char *dev_name);
 void device_registry_get_registered(bool *out_relay, bool *out_dimmer, bool *out_sensor);
 
 /**
- * @brief Xóa cache IP của một thiết bị khi người dùng xóa khỏi mạng.
+ * @brief Xóa cache IP và trạng thái đăng ký của một thiết bị khi người dùng xóa khỏi mạng.
  */
 void device_registry_clear_cache(const char *dev_name);
-
-/**
- * @brief Kiểm tra thiết bị có địa chỉ IP cache hợp lệ hay không.
- */
-bool device_registry_has_cached_device(const char *dev_name);
-
-/**
- * @brief Xóa toàn bộ thiết bị và cache trong hệ thống.
- */
-void device_registry_clear_all(void);
 
 #ifdef __cplusplus
 }

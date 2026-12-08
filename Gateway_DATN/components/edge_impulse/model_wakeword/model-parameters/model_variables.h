@@ -154,11 +154,11 @@ const ei_impulse_t impulse_1142431_1 = {
     .project_name = "heycherry",
     .impulse_id = 1,
     .impulse_name = "Impulse #1",
-    .deploy_version = 9,
+    .deploy_version = 10,
 
     .nn_input_frame_size = 1056,
-    .raw_sample_count = 16000,
-    .raw_samples_per_frame = 1,
+    .raw_sample_count = 16000, // note a sample is 1 value from EVERY channel
+    .raw_samples_per_frame = 1, // aka total number of input axes/channels
     .dsp_input_frame_size = 16000 * 1,
     .input_width = 0,
     .input_height = 0,
@@ -199,5 +199,4 @@ constexpr auto& ei_classifier_inferencing_categories = ei_classifier_inferencing
 const auto ei_dsp_blocks_size = ei_dsp_blocks_1142431_1_size;
 ei_model_dsp_t *ei_dsp_blocks = ei_dsp_blocks_1142431_1;
 } // namespace ModelWakeWord
-
 #endif // _EI_CLASSIFIER_MODEL_VARIABLES_WAKEWORD_H_

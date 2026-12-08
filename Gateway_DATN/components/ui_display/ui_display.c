@@ -24,8 +24,13 @@
 
 static const char *TAG = "ui_display";
 
+#define UI_BACKLIGHT_NORMAL 50
+#define UI_BACKLIGHT_IDLE   20
+
 static SemaphoreHandle_t s_gui_mutex = NULL;
 static QueueHandle_t s_ui_event_queue = NULL;
+static QueueHandle_t s_ui_discovery_queue = NULL;
+static QueueHandle_t s_ui_pair_result_queue = NULL;
 
 static lv_obj_t *s_scr_splash = NULL;
 static lv_obj_t *s_scr_idle = NULL;
@@ -60,8 +65,6 @@ typedef enum {
     UI_EVT_VOICE_HIDE,
     UI_EVT_COMMAND_DONE,
     UI_EVT_CLOUD_SPEAKING,
-    UI_EVT_DISCOVERY_DEVICE,
-    UI_EVT_PAIRING_RESULT,
     UI_EVT_BOOT_PROGRESS,
     UI_EVT_BOOT_FINISH,
 } ui_event_type_t;
@@ -212,7 +215,7 @@ static void auto_hide_toast_cb(lv_timer_t *tmr) {
     s_toast_hide_timer = NULL;
     ui_voice_overlay_hide();
     if (s_is_idle) {
-        st7789v_set_backlight(30);
+        st7789v_set_backlight(UI_BACKLIGHT_IDLE);
     }
     lv_timer_del(tmr);
 }
@@ -246,6 +249,37 @@ static void ui_display_task(void *pvParameters) {
     int sec_counter = 0;
 
     while (1) {
+        ui_event_msg_t discovery;
+        if (s_ui_discovery_queue != NULL &&
+            xQueuePeek(s_ui_discovery_queue, &discovery, 0) == pdTRUE &&
+            xSemaphoreTake(s_gui_mutex, 0) == pdTRUE) {
+            if (xQueueReceive(s_ui_discovery_queue, &discovery, 0) == pdTRUE) {
+                st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
+                if (s_is_idle) {
+                    s_is_idle = false;
+                    lv_scr_load(s_scr_dash);
+                }
+                ui_screen_dashboard_on_device_discovered(
+                    (commissioner_dev_type_t)discovery.data.discovery.type,
+                    discovery.data.discovery.name,
+                    discovery.data.discovery.id_str,
+                    discovery.data.discovery.rssi);
+                s_last_interaction_us = esp_timer_get_time();
+            }
+            xSemaphoreGive(s_gui_mutex);
+        }
+        // Pair result is critical: retain it until LVGL lock is available.
+        ui_event_msg_t pair_result;
+        if (s_ui_pair_result_queue != NULL &&
+            xQueuePeek(s_ui_pair_result_queue, &pair_result, 0) == pdTRUE &&
+            xSemaphoreTake(s_gui_mutex, 0) == pdTRUE) {
+            if (xQueueReceive(s_ui_pair_result_queue, &pair_result, 0) == pdTRUE) {
+                ui_screen_dashboard_on_pairing_result(pair_result.data.pair_result.success,
+                                                      pair_result.data.pair_result.id_str);
+                s_last_interaction_us = esp_timer_get_time();
+            }
+            xSemaphoreGive(s_gui_mutex);
+        }
         // 1. Nhận và xử lý các sự kiện bất đồng bộ từ các module khác
         ui_event_msg_t msg;
         while (xQueueReceive(s_ui_event_queue, &msg, 0) == pdTRUE) {
@@ -261,7 +295,7 @@ static void ui_display_task(void *pvParameters) {
                     }
                     case UI_EVT_VOICE_SHOW:
                         cancel_toast_hide_timer();
-                        st7789v_set_backlight(100);
+                        st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                         ui_voice_overlay_update_wifi(sys_core_is_wifi_connected());
                         ui_voice_overlay_show();
                         break;
@@ -269,13 +303,13 @@ static void ui_display_task(void *pvParameters) {
                         cancel_toast_hide_timer();
                         ui_voice_overlay_hide();
                         if (s_is_idle) {
-                            st7789v_set_backlight(30);
+                            st7789v_set_backlight(UI_BACKLIGHT_IDLE);
                         }
                         s_last_interaction_us = esp_timer_get_time();
                         break;
                     case UI_EVT_COMMAND_DONE: {
                         cancel_toast_hide_timer();
-                        st7789v_set_backlight(100);
+                        st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                         if (s_is_idle) {
                             s_is_idle = false;
                             lv_scr_load(s_scr_dash);
@@ -300,27 +334,9 @@ static void ui_display_task(void *pvParameters) {
                     }
                     case UI_EVT_CLOUD_SPEAKING:
                         cancel_toast_hide_timer();
-                        st7789v_set_backlight(100);
+                        st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                         ui_voice_overlay_set_status("Gemini Live đang trả lời...", UI_COLOR_SIRI_PURPLE);
                         ui_voice_overlay_resume_anim();
-                        break;
-                    case UI_EVT_DISCOVERY_DEVICE:
-                        st7789v_set_backlight(100);
-                        if (s_is_idle) {
-                            s_is_idle = false;
-                            lv_scr_load(s_scr_dash);
-                        }
-                        ui_screen_dashboard_on_device_discovered(
-                            (commissioner_dev_type_t)msg.data.discovery.type,
-                            msg.data.discovery.name,
-                            msg.data.discovery.id_str,
-                            msg.data.discovery.rssi
-                        );
-                        s_last_interaction_us = esp_timer_get_time();
-                        break;
-                    case UI_EVT_PAIRING_RESULT:
-                        ui_screen_dashboard_on_pairing_result(msg.data.pair_result.success, msg.data.pair_result.id_str);
-                        s_last_interaction_us = esp_timer_get_time();
                         break;
                     case UI_EVT_BOOT_PROGRESS:
                         ui_screen_splash_set_progress(msg.data.boot.percent, msg.data.boot.status);
@@ -333,12 +349,13 @@ static void ui_display_task(void *pvParameters) {
                             if (!s_scr_prov) {
                                 s_scr_prov = ui_screen_prov_init();
                             }
-                            st7789v_set_backlight(100);
+                            st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                             lv_scr_load_anim(s_scr_prov, LV_SCR_LOAD_ANIM_FADE_ON, 350, 0, false);
                             ESP_LOGI(TAG, "Boot complete: Entering SoftAP QR Provisioning Screen");
                         } else {
                             s_is_idle = true;
                             lv_scr_load_anim(s_scr_idle, LV_SCR_LOAD_ANIM_FADE_ON, 350, 0, false);
+                            st7789v_set_backlight(UI_BACKLIGHT_IDLE);
                             ESP_LOGI(TAG, "Boot complete: Transitioned to Idle Screen (Ambient Clock)");
                         }
                         break;
@@ -351,7 +368,7 @@ static void ui_display_task(void *pvParameters) {
         if (xSemaphoreTake(s_gui_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             if (s_pending_wake_to_dash) {
                 s_pending_wake_to_dash = false;
-                st7789v_set_backlight(100);
+                st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                 ui_screen_dashboard_select_tab(0);
                 lv_scr_load(s_scr_dash);
                 ESP_LOGI(TAG, "Touch UI: Đánh thức từ Màn hình chờ -> Mở Tab Thiết bị");
@@ -401,12 +418,12 @@ static void ui_display_task(void *pvParameters) {
                         lv_scr_load(s_scr_prov);
                     }
                     ui_screen_prov_update_status(sys_core_get_prov_status_text());
-                    st7789v_set_backlight(100);
+                    st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                     s_last_interaction_us = esp_timer_get_time();
                 } else if (s_was_provisioning) {
                     s_is_idle = false;
                     s_last_interaction_us = esp_timer_get_time();
-                    st7789v_set_backlight(100);
+                    st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                     lv_scr_load_anim(s_scr_dash, LV_SCR_LOAD_ANIM_FADE_ON, 300, 0, false);
                     ui_screen_dashboard_select_tab(0);
                     ESP_LOGI(TAG, "Provisioning complete -> Transitioned to Dashboard");
@@ -419,8 +436,8 @@ static void ui_display_task(void *pvParameters) {
                     if ((now_us - s_last_interaction_us) > ((int64_t)UI_IDLE_TIMEOUT_SECONDS * 1000000LL)) {
                         s_is_idle = true;
                         lv_scr_load(s_scr_idle);
-                        st7789v_set_backlight(30); // Giảm đèn nền xuống 30% để tiết kiệm điện
-                        ESP_LOGI(TAG, "UI: 90s Timeout -> Chuyen sang man hinh Cho (Idle Screen) & Dimming 30%%");
+                        st7789v_set_backlight(UI_BACKLIGHT_IDLE);
+                        ESP_LOGI(TAG, "UI: 90s Timeout -> Chuyen sang man hinh Cho (Idle Screen) & Dimming 20%%");
                     }
                 }
                 xSemaphoreGive(s_gui_mutex);
@@ -436,6 +453,8 @@ void ui_display_init(void) {
 
     s_gui_mutex = xSemaphoreCreateMutex();
     s_ui_event_queue = xQueueCreate(16, sizeof(ui_event_msg_t));
+    s_ui_discovery_queue = xQueueCreate(1, sizeof(ui_event_msg_t));
+    s_ui_pair_result_queue = xQueueCreate(1, sizeof(ui_event_msg_t));
 
     // 1. Khởi tạo LVGL
     lv_init();
@@ -513,9 +532,9 @@ void ui_display_init(void) {
     s_scr_prov = NULL;
     ui_voice_overlay_init();
 
-    // Mặc định nạp màn hình Splash và đặt độ sáng đèn nền 100%
+    // Splash and normal UI use the same 50% backlight limit.
     lv_scr_load(s_scr_splash);
-    st7789v_set_backlight(100);
+    st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
     s_in_splash = true;
     s_is_idle = false;
 
@@ -604,9 +623,8 @@ void ui_display_trigger_wake(void) {
 }
 
 void ui_display_notify_discovery(commissioner_dev_type_t type, const char *name, const char *id_str, int8_t rssi) {
-    if (!s_ui_event_queue) return;
+    if (!s_ui_discovery_queue) return;
     ui_event_msg_t msg;
-    msg.type = UI_EVT_DISCOVERY_DEVICE;
     msg.data.discovery.type = type;
     if (name) {
         snprintf(msg.data.discovery.name, sizeof(msg.data.discovery.name), "%s", name);
@@ -619,20 +637,19 @@ void ui_display_notify_discovery(commissioner_dev_type_t type, const char *name,
         msg.data.discovery.id_str[0] = '\0';
     }
     msg.data.discovery.rssi = rssi;
-    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(20));
+    xQueueOverwrite(s_ui_discovery_queue, &msg);
 }
 
 void ui_display_notify_pair_result(bool success, const char *id_str) {
-    if (!s_ui_event_queue) return;
+    if (!s_ui_pair_result_queue) return;
     ui_event_msg_t msg;
-    msg.type = UI_EVT_PAIRING_RESULT;
     msg.data.pair_result.success = success;
     if (id_str) {
         snprintf(msg.data.pair_result.id_str, sizeof(msg.data.pair_result.id_str), "%s", id_str);
     } else {
         msg.data.pair_result.id_str[0] = '\0';
     }
-    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(50));
+    xQueueOverwrite(s_ui_pair_result_queue, &msg);
 }
 
 void ui_display_update_boot_progress(uint8_t percent, const char *status_msg) {

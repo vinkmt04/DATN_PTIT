@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "openthread/ip6.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,6 +28,9 @@ typedef struct {
     int               requested_value;
     actuator_status_t status;
     int64_t           last_confirmed_ms;
+    int64_t           last_get_response_ms;
+    bool              has_last_get_peer;
+    otIp6Address      last_get_peer;
 } actuator_snapshot_t;
 
 typedef void (*actuator_callback_t)(actuator_device_t device, actuator_status_t status, int confirmed_value);
@@ -37,7 +41,7 @@ esp_err_t actuator_set_brightness(int percent);
 esp_err_t actuator_read_relay(void);
 esp_err_t actuator_read_brightness(void);
 esp_err_t actuator_get_snapshot(actuator_device_t device, actuator_snapshot_t *out);
-esp_err_t actuator_send_unpair(actuator_device_t device);
+void      actuator_reset_snapshot(actuator_device_t device);
 void      actuator_client_set_callback(actuator_callback_t cb);
 
 #ifdef __cplusplus

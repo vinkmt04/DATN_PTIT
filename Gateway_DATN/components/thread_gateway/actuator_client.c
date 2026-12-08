@@ -57,6 +57,8 @@ typedef struct {
     otCoapCode            code;
     otError               error;
     int64_t               rx_time_ms;
+    bool                  has_peer_addr;
+    otIp6Address          peer_addr;
     uint32_t              seq_id;
     uint16_t              payload_len;
     char                  payload[ACTUATOR_PAYLOAD_MAX];
@@ -88,7 +90,6 @@ void actuator_client_set_callback(actuator_callback_t cb)
 {
     s_callback = cb;
 }
-
 static void actuator_publish_event(const actuator_event_t *event)
 {
     if (s_evt_queue != NULL) {
@@ -101,7 +102,6 @@ static void actuator_response_handler(void *context,
                                       const otMessageInfo *message_info,
                                       otError result)
 {
-    (void)message_info;
 
     uintptr_t ctx = (uintptr_t)context;
     actuator_event_t event;
@@ -128,6 +128,10 @@ static void actuator_response_handler(void *context,
 
     event.type = ACTUATOR_EVT_RESPONSE;
     event.code = otCoapMessageGetCode(message);
+    if (message_info != NULL) {
+        event.peer_addr = message_info->mPeerAddr;
+        event.has_peer_addr = true;
+    }
 
     uint16_t offset = otMessageGetOffset(message);
     uint16_t total  = otMessageGetLength(message);
@@ -250,6 +254,11 @@ static void actuator_verify_and_update(const actuator_command_t *cmd, const actu
             snap->has_confirmed_value = true;
             snap->confirmed_value = confirmed_val;
             snap->last_confirmed_ms = evt->rx_time_ms;
+            if (cmd->is_get && evt->code == OT_COAP_CODE_CONTENT && evt->has_peer_addr) {
+                snap->last_get_response_ms = evt->rx_time_ms;
+                snap->last_get_peer = evt->peer_addr;
+                snap->has_last_get_peer = true;
+            }
             device_registry_record_activity((cmd->device == ACTUATOR_RELAY) ? "relay" : "dimmer");
             ESP_LOGI(TAG, "Actuator %s CONFIRMED: value=%d",
                      (cmd->device == ACTUATOR_RELAY) ? "relay" : "dimmer", confirmed_val);
@@ -457,44 +466,20 @@ esp_err_t actuator_get_snapshot(actuator_device_t device, actuator_snapshot_t *o
     return ESP_OK;
 }
 
-esp_err_t actuator_send_unpair(actuator_device_t device)
+void actuator_reset_snapshot(actuator_device_t device)
 {
-    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(1000))) {
-        return ESP_ERR_TIMEOUT;
+    if (s_snapshot_mutex == NULL) return;
+    if (xSemaphoreTake(s_snapshot_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        actuator_snapshot_t *snap = (device == ACTUATOR_RELAY) ? &s_relay_snapshot : &s_dimmer_snapshot;
+        snap->has_confirmed_value = false;
+        snap->confirmed_value = 0;
+        snap->requested_value = 0;
+        snap->status = ACTUATOR_UNKNOWN;
+        snap->last_confirmed_ms = 0;
+        snap->last_get_response_ms = 0;
+        snap->has_last_get_peer = false;
+        memset(&snap->last_get_peer, 0, sizeof(snap->last_get_peer));
+        ++s_req_seq;
+        xSemaphoreGive(s_snapshot_mutex);
     }
-    otInstance *instance = esp_openthread_get_instance();
-    if (instance == NULL) {
-        esp_openthread_lock_release();
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    otMessageInfo message_info = {0};
-    esp_err_t find_err = ESP_ERR_NOT_FOUND;
-    if (device == ACTUATOR_RELAY) {
-        find_err = device_registry_find_relay_locked(instance, &message_info.mPeerAddr, &message_info.mPeerPort);
-    } else if (device == ACTUATOR_DIMMER) {
-        find_err = device_registry_find_dimmer_locked(instance, &message_info.mPeerAddr, &message_info.mPeerPort);
-    }
-
-    if (find_err != ESP_OK) {
-        esp_openthread_lock_release();
-        return find_err;
-    }
-
-    otMessage *msg = otCoapNewMessage(instance, NULL);
-    if (msg == NULL) {
-        esp_openthread_lock_release();
-        return ESP_ERR_NO_MEM;
-    }
-
-    otCoapMessageInit(msg, OT_COAP_TYPE_CONFIRMABLE, OT_COAP_CODE_POST);
-    otCoapMessageGenerateToken(msg, OT_COAP_DEFAULT_TOKEN_LENGTH);
-    otCoapMessageAppendUriPathOptions(msg, "unpair");
-    otError err = otCoapSendRequest(instance, msg, &message_info, NULL, NULL);
-    if (err != OT_ERROR_NONE) {
-        otMessageFree(msg);
-    }
-    esp_openthread_lock_release();
-    ESP_LOGI(TAG, "Sent CoAP POST /unpair (Confirmable) to actuator device %d (err=%d)", device, (int)err);
-    return (err == OT_ERROR_NONE) ? ESP_OK : ESP_FAIL;
 }

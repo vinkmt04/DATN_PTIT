@@ -102,6 +102,8 @@ static char s_last_stt_text[256] = {0};
 static volatile bool s_mute_response_audio = false;
 static volatile bool s_ws_rx_reset_req = false;
 static int64_t s_tool_resp_sent_ms = 0;
+static volatile bool s_pending_direct_text_turn = false;
+static char s_direct_text_prompt[384] = {0};
 
 // RingBuffer TX: Chứa âm thanh mic từ ai_edge truyền sang (256KB trong PSRAM ~ 8 giây âm thanh)
 // Giúp luồng thu âm mic KHÔNG BAO GIỜ BỊ BLOCK bởi mạng!
@@ -133,6 +135,8 @@ static void reset_turn_flags(bool reset_mute) {
     s_tool_resp_tx_done = false;
     s_gen_complete_received = false;
     s_abort_pending = false;
+    s_pending_direct_text_turn = false;
+    s_direct_text_prompt[0] = '\0';
     s_last_stt_text[0] = '\0';
     if (reset_mute) {
         s_mute_response_audio = false;
@@ -1033,7 +1037,7 @@ static void send_setup_frame(void) {
             "3. ĐIỀU KHIỂN THIẾT BỊ LINH HOẠT: Hiểu các cách nói tự nhiên và âm gần giống tiếng Việt (như 'bật/mở/tắt đèn', 'cho đèn sáng 50%%', 'bật/tắt công tắc', 'tắt hết các thiết bị'). Chỉ gọi 'control_dimmer' cho đèn/ánh sáng và 'control_relay' cho công tắc. Khi điều khiển nhiều thiết bị cùng lúc, hãy gọi ĐỒNG THỜI các hàm tương ứng trong cùng một 'toolCall'. "
             "4. THIẾT BỊ KHÔNG CÓ & LỖI NGOẠI TUYẾN: Nếu người dùng yêu cầu thiết bị không có trong nhà (quạt, tivi, điều hòa, máy bơm...), trả lời ngắn gọn 'Nhà hiện không có thiết bị này.' (nếu nằm trong câu ghép với thiết bị có sẵn, vẫn điều khiển thiết bị có sẵn rồi nói rõ thiết bị kia không có). Khi 'toolResponse' trả về 'error_permanent' hoặc 'do_not_retry: true', dừng gọi hàm và thông báo ngay tình trạng ngoại tuyến/lỗi bằng tiếng Việt. "
             "5. SAU KHI GỌI HÀM ĐIỀU KHIỂN THÀNH CÔNG: Phản hồi cực ngắn bằng tiếng Việt (dưới 5 từ, ví dụ: 'Đã bật đèn.', 'Đã tắt hết thiết bị.') và kết thúc lượt ngay. "
-            "6. CHỐNG BỊA CHUYỆN KHI NHIỄU & ĐỊNH DẠNG: Nếu âm thanh chỉ là tiếng ồn, tiếng thở hoặc mảnh từ rời rạc không rõ nghĩa, chỉ nói 'Tôi chưa nghe rõ, bạn nói lại giúp tôi nhé.'. Tuyệt đối không xuất thẻ XML, HTML, SSML hay ký tự định dạng.",
+            "6. HIỂU ÂM TIẾNG VIỆT KHI NHIỄU & ĐỊNH DẠNG: Người dùng nói tiếng Việt (chú ý các cụm lệnh ngắn như bật/tắt đèn, bật/tắt công tắc, hỏi nhiệt độ/độ ẩm dù nhận diện âm thanh gần giống từ nước ngoài). Chỉ nói 'Tôi chưa nghe rõ, bạn nói lại giúp tôi nhé.' khi thực sự chỉ có tiếng ồn hoặc hoàn toàn không có ý nghĩa. Tuyệt đối không xuất thẻ XML, HTML, SSML hay ký tự định dạng.",
             !st.dimmer_registered ? "Đèn chiếu sáng; " : "",
             !st.relay_registered ? "Công tắc điện; " : "",
             !st.sensor_registered ? "Cảm biến DHT11; " : ""
@@ -1079,7 +1083,12 @@ static void send_setup_frame(void) {
         }
 
         if (ws_mutex && xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            esp_websocket_client_send_text(ws_client, setup_buf, strlen(setup_buf), pdMS_TO_TICKS(4000));
+            int sent = esp_websocket_client_send_text(ws_client, setup_buf, strlen(setup_buf), pdMS_TO_TICKS(4000));
+            if (sent > 0) {
+                s_setup_reg_mask = (st.dimmer_registered ? 1 : 0) |
+                                   (st.relay_registered ? 2 : 0) |
+                                   (st.sensor_registered ? 4 : 0);
+            }
             xSemaphoreGive(ws_mutex);
         }
         ESP_LOGI(TAG, "Sent Dynamic Setup message (len: %d bytes, DIMMER=%d, RELAY=%d, DHT11=%d). Waiting for setupComplete...",
@@ -1656,6 +1665,43 @@ static void cloud_tx_task(void *arg) {
             continue;
         }
 
+        // 4.5 Nếu Edge AI đã xác định chắc chắn câu lệnh cho thiết bị chưa đăng ký hoặc ngoại tuyến:
+        // Gửi trực tiếp clientContent tiếng Việt (không xả raw audio để tránh STT nghe nhầm).
+        if (s_pending_direct_text_turn && s_direct_text_prompt[0] != '\0') {
+            bool text_sent = false;
+            if (s_tx_json_buf && ws_mutex && xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+                if (ws_client && s_is_ws_connected && s_setup_complete) {
+                    int json_len = snprintf(s_tx_json_buf, TX_JSON_BUF_SIZE,
+                        "{\"clientContent\":{\"turns\":[{\"role\":\"user\",\"parts\":[{\"text\":\"%s\"}]}],\"turnComplete\":true}}",
+                        s_direct_text_prompt);
+                    if (json_len > 0 && json_len < TX_JSON_BUF_SIZE) {
+                        int sent = esp_websocket_client_send_text(ws_client, s_tx_json_buf, json_len, pdMS_TO_TICKS(4000));
+                        if (sent > 0) {
+                            text_sent = true;
+                            ESP_LOGI(TAG, ">>> [DIRECT TEXT TURN] Sent unmet command context to Gemini Live (%d bytes) <<<", json_len);
+                        } else {
+                            ESP_LOGW(TAG, "Failed to send direct clientContent text (sent=%d)", sent);
+                        }
+                    }
+                }
+                xSemaphoreGive(ws_mutex);
+            }
+            s_pending_direct_text_turn = false;
+            s_direct_text_prompt[0] = '\0';
+            s_turn_ending = false;
+            if (text_sent) {
+                s_current_state = AI_STATE_WAITING_AI;
+                expecting_first_chunk = true;
+                if (s_session_timer) {
+                    xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(RESPONSE_TIMEOUT_MS), 0);
+                    xTimerStart(s_session_timer, 0);
+                }
+            } else if (!s_abort_pending && !s_abort_handling) {
+                ai_cloud_abort();
+            }
+            continue;
+        }
+
         // 5. Gom gói PCM 180ms (5760 bytes) vào s_tx_pcm_buf (PSRAM) để giảm tần suất xung Wi-Fi TX
         if (s_tx_pcm_buf && s_tx_pcm_len < TX_PCM_BATCH_BYTES) {
             size_t space = (TX_PCM_BATCH_BYTES - s_tx_pcm_len) & ~1;
@@ -1691,11 +1737,22 @@ static void cloud_tx_task(void *arg) {
 
         if (should_flush) {
             size_t flush_len = s_tx_pcm_len;
-            // Khuếch đại tuyến tính cố định x3 (giữ nguyên tỷ lệ SNR tự nhiên, không thổi bùng nhiễu Wi-Fi khi im lặng)
+            // Khuếch đại thích ứng có trần an toàn cho STT tiếng Việt (nhắm đỉnh ~14000 khi có tiếng nói, tối đa x6; giữ nền yên < 180 ở tối đa x2)
             int16_t *pcm = (int16_t *)s_tx_pcm_buf;
             size_t num_samples = flush_len / sizeof(int16_t);
+            int32_t batch_peak = 0;
             for (size_t i = 0; i < num_samples; i++) {
-                int32_t scaled = (int32_t)pcm[i] * 3;
+                int32_t a = (pcm[i] < 0) ? -(int32_t)pcm[i] : (int32_t)pcm[i];
+                if (a > batch_peak) batch_peak = a;
+            }
+            float tx_gain = 2.0f;
+            if (batch_peak >= 180) {
+                tx_gain = 14000.0f / (float)batch_peak;
+                if (tx_gain > 6.0f) tx_gain = 6.0f;
+                if (tx_gain < 1.0f) tx_gain = 1.0f;
+            }
+            for (size_t i = 0; i < num_samples; i++) {
+                int32_t scaled = (int32_t)((float)pcm[i] * tx_gain);
                 if (scaled > 32000) scaled = 32000;
                 else if (scaled < -32000) scaled = -32000;
                 pcm[i] = (int16_t)scaled;
@@ -2077,6 +2134,69 @@ void ai_cloud_end_turn_manual(void) {
     }
 }
 
+void ai_cloud_report_unmet_local_command(const char *cmd_label, bool is_registered) {
+    if (!cmd_label) return;
+    if (s_current_state != AI_STATE_BUFFERING && s_current_state != AI_STATE_RECORDING && s_current_state != AI_STATE_IDLE) {
+        return;
+    }
+
+    const char *action_vi = "thực hiện lệnh này";
+    const char *dev_vi = "Thiết bị";
+    if (strcmp(cmd_label, "bat_den") == 0) {
+        action_vi = "bật đèn";
+        dev_vi = "Đèn chiếu sáng";
+    } else if (strcmp(cmd_label, "tat_den") == 0) {
+        action_vi = "tắt đèn";
+        dev_vi = "Đèn chiếu sáng";
+    } else if (strcmp(cmd_label, "bat_cong_tac") == 0) {
+        action_vi = "bật công tắc";
+        dev_vi = "Công tắc điện";
+    } else if (strcmp(cmd_label, "tat_cong_tac") == 0) {
+        action_vi = "tắt công tắc";
+        dev_vi = "Công tắc điện";
+    }
+
+    if (s_tx_rb_mutex && xSemaphoreTake(s_tx_rb_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (s_tx_audio_ringbuf) {
+            size_t dummy_sz;
+            uint8_t *dummy_it;
+            while ((dummy_it = (uint8_t *)xRingbufferReceive(s_tx_audio_ringbuf, &dummy_sz, 0)) != NULL) {
+                vRingbufferReturnItem(s_tx_audio_ringbuf, (void *)dummy_it);
+            }
+        }
+        xSemaphoreGive(s_tx_rb_mutex);
+    }
+
+    if (s_session_timer) {
+        xTimerStop(s_session_timer, 0);
+    }
+    s_rx_flush_requested = true;
+    reset_turn_flags(true);
+    s_mute_response_audio = false;
+    expecting_first_chunk = true;
+
+    if (!is_registered) {
+        snprintf(s_direct_text_prompt, sizeof(s_direct_text_prompt),
+                 "Người dùng vừa ra lệnh %s, nhưng %s hiện chưa được ghép nối vào mạng Thread của nhà. "
+                 "Hãy trả lời ngắn gọn đúng 1 câu bằng tiếng Việt báo cho người dùng biết %s chưa được kết nối.",
+                 action_vi, dev_vi, dev_vi);
+    } else {
+        snprintf(s_direct_text_prompt, sizeof(s_direct_text_prompt),
+                 "Người dùng vừa ra lệnh %s, nhưng %s hiện đang ngoại tuyến mất kết nối. "
+                 "Hãy trả lời ngắn gọn đúng 1 câu bằng tiếng Việt nhắc người dùng kiểm tra nguồn điện của %s.",
+                 action_vi, dev_vi, dev_vi);
+    }
+    s_pending_direct_text_turn = true;
+    s_current_state = AI_STATE_RECORDING;
+
+    ai_cloud_prewarm_session();
+    if (s_tx_task_handle) {
+        xTaskNotify(s_tx_task_handle, CLOUD_EVT_COMMIT_TURN, eSetBits);
+    }
+    ESP_LOGI(TAG, ">>> [UNMET LOCAL CMD -> DIRECT TEXT] '%s' (reg=%d) queued for Gemini Live <<<",
+             cmd_label, is_registered ? 1 : 0);
+}
+
 void ai_cloud_stop_session(void) {
     if (s_abort_handling || s_abort_pending) {
         return;
@@ -2126,10 +2246,6 @@ void ai_cloud_cancel_turn(void) {
     if (s_tx_task_handle) {
         xTaskNotify(s_tx_task_handle, CLOUD_EVT_CANCEL, eSetBits);
     }
-}
-
-void ai_cloud_on_playback_idle(void) {
-    ESP_LOGD(TAG, "Audio playback idle notification received.");
 }
 
 bool ai_cloud_is_busy(void) {

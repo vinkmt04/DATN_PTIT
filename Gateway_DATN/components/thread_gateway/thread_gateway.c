@@ -1,11 +1,11 @@
 /*
  * THREAD GATEWAY - OpenThread Border Router Host Stack (ESP32-S3)
  *
- * Quan ly mang Thread Mesh qua Spinel UART (TX:13, RX:14 @ 460800bps) toi ESP32-H2 RCP.
+ * Quan ly mang Thread Mesh qua Spinel UART (TX:18, RX:14 @ 460800bps) toi ESP32-H2 RCP.
  * Cung cap cac dich vu:
  *   - OpenThread Border Router Host stack
- *   - Tu dong khoi phuc hoac sinh mang Thread bao mat (Unique Network Key)
- *   - SRP Server & Dynamic Service Registry (relay-01, dimmer-test-01, sensor-01)
+ *   - Tu dong khoi phuc hoac sinh Thread Operational Dataset
+ *   - SRP Server & Dynamic Service Registry (relay-01, dimmer-01, sensor-01)
  *   - CoAP Server & CoAP Clients (Actuator & Sensor)
  *   - OpenThread Commissioner ho tro quy trinh phe duyet (Approval Flow)
  */
@@ -15,7 +15,9 @@
 #include "device_registry.h"
 #include "thread_commissioner.h"
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
+#include "freertos/timers.h"
 
 #include "esp_log.h"
 #include "esp_check.h"
@@ -34,6 +36,7 @@
 
 #include "openthread/instance.h"
 #include "openthread/ip6.h"
+#include "openthread/link.h"
 #include "openthread/thread.h"
 #include "openthread/thread_ftd.h"
 #include "openthread/dataset.h"
@@ -41,6 +44,7 @@
 #include "openthread/srp_server.h"
 #include "openthread/border_agent.h"
 #include "openthread/coap.h"
+#include "openthread/message.h"
 #include "openthread/logging.h"
 
 #define TAG "THREAD_GW"
@@ -76,6 +80,115 @@ static void rcp_reset_failure_cb(void)
 
 static otCoapResource s_report_resource;
 static thread_report_callback_t s_report_cb = NULL;
+static const thread_dev_type_t s_unpair_types[THREAD_DEV_COUNT] = {
+    THREAD_DEV_RELAY, THREAD_DEV_DIMMER, THREAD_DEV_SENSOR
+};
+
+static void unpair_response_cb(void *context, otMessage *response,
+                               const otMessageInfo *message_info, otError result)
+{
+    (void)message_info;
+    const char *label = (context != NULL)
+                            ? device_registry_type_to_str(*(const thread_dev_type_t *)context)
+                            : "candidate";
+    bool acknowledged = result == OT_ERROR_NONE && response != NULL &&
+                        otCoapMessageGetCode(response) == OT_COAP_CODE_CHANGED;
+    if (acknowledged) {
+        ESP_LOGI(TAG, "Node [%s] acknowledged /unpair; node will erase its Thread dataset", label);
+    } else {
+        ESP_LOGW(TAG, "Node [%s] did not acknowledge /unpair (result=%d); gateway remains unregistered and will reject later reports",
+                 label, (int)result);
+    }
+}
+
+// Caller holds the OpenThread lock. Sending a Confirmable CoAP request only
+// queues it; the callback above reports whether the node actually replied.
+static otError send_unpair_request_locked(otInstance *instance, thread_dev_type_t type,
+                                          const otIp6Address *peer_addr, uint16_t peer_port,
+                                          const char *expected_joiner_id)
+{
+    if (instance == NULL || peer_addr == NULL || expected_joiner_id == NULL ||
+        strlen(expected_joiner_id) != 16) {
+        return OT_ERROR_INVALID_ARGS;
+    }
+    void *cb_ctx = (type >= 0 && type < THREAD_DEV_COUNT) ? (void *)&s_unpair_types[type] : NULL;
+    otMessage *request = otCoapNewMessage(instance, NULL);
+    if (request == NULL) return OT_ERROR_NO_BUFS;
+    otCoapMessageInit(request, OT_COAP_TYPE_CONFIRMABLE, OT_COAP_CODE_POST);
+    otCoapMessageGenerateToken(request, OT_COAP_DEFAULT_TOKEN_LENGTH);
+    otError err = otCoapMessageAppendUriPathOptions(request, "unpair");
+    if (err == OT_ERROR_NONE) err = otCoapMessageSetPayloadMarker(request);
+    if (err == OT_ERROR_NONE) err = otMessageAppend(request, "id=", 3);
+    if (err == OT_ERROR_NONE) err = otMessageAppend(request, expected_joiner_id, 16);
+    if (err == OT_ERROR_NONE) {
+        otMessageInfo peer = {0};
+        peer.mPeerAddr = *peer_addr;
+        peer.mPeerPort = peer_port != 0 ? peer_port : OT_DEFAULT_COAP_PORT;
+        err = otCoapSendRequest(instance, request, &peer, unpair_response_cb, cb_ctx);
+    }
+    if (err != OT_ERROR_NONE) otMessageFree(request);
+    return err;
+}
+
+static esp_err_t send_unpair_to_registered_node(thread_dev_type_t type)
+{
+    char expected_joiner_id[17] = {0};
+    if (!device_registry_get_joiner_id(type, expected_joiner_id)) {
+        // A legacy registration without identity cannot safely address /unpair.
+        // The next identified /report can trigger an identity-bound request.
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(1000))) return ESP_ERR_TIMEOUT;
+    otInstance *instance = esp_openthread_get_instance();
+    if (instance == NULL) {
+        esp_openthread_lock_release();
+        return ESP_ERR_INVALID_STATE;
+    }
+    otIp6Address addr = {0};
+    uint16_t port = 0;
+    esp_err_t resolved = device_registry_resolve_address_locked(instance, type, &addr, &port);
+    otError send_err = (resolved == ESP_OK)
+                           ? send_unpair_request_locked(instance, type, &addr, port,
+                                                        expected_joiner_id)
+                           : OT_ERROR_NOT_FOUND;
+    esp_openthread_lock_release();
+    if (resolved != ESP_OK) return resolved;
+    return send_err == OT_ERROR_NONE ? ESP_OK : ESP_FAIL;
+}
+
+static void process_node_leave(void *context, uint32_t expected_version)
+{
+    thread_dev_type_t type = (thread_dev_type_t)(uintptr_t)context;
+    const char *name = device_registry_type_to_str(type);
+    if (!device_registry_clear_if_version(type, expected_version)) {
+        ESP_LOGI(TAG, "Ignoring stale leave notice for [%s]", name);
+        return;
+    }
+    if (type == THREAD_DEV_RELAY) actuator_reset_snapshot(ACTUATOR_RELAY);
+    if (type == THREAD_DEV_DIMMER) actuator_reset_snapshot(ACTUATOR_DIMMER);
+    if (type == THREAD_DEV_SENSOR) sensor_client_reset_snapshot();
+    if (s_report_cb != NULL) {
+        const char *notice = (type == THREAD_DEV_RELAY) ? "relay:leave" :
+                             (type == THREAD_DEV_DIMMER) ? "dimmer:leave" : "sensor:leave";
+        s_report_cb(notice);
+    }
+    ESP_LOGI(TAG, "Node [%s] left Thread by local BOOT reset; registration cleared", name);
+}
+
+static void send_report_status(otInstance *instance, otMessage *request,
+                               const otMessageInfo *info, const char *status)
+{
+    if (instance == NULL || info == NULL || status == NULL ||
+        otCoapMessageGetType(request) != OT_COAP_TYPE_CONFIRMABLE) return;
+    otMessage *response = otCoapNewMessage(instance, NULL);
+    if (response == NULL) return;
+    otError err = otCoapMessageInitResponse(response, request,
+                                           OT_COAP_TYPE_ACKNOWLEDGMENT, OT_COAP_CODE_CHANGED);
+    if (err == OT_ERROR_NONE) err = otCoapMessageSetPayloadMarker(response);
+    if (err == OT_ERROR_NONE) err = otMessageAppend(response, status, strlen(status));
+    if (err == OT_ERROR_NONE) err = otCoapSendResponse(instance, response, info);
+    if (err != OT_ERROR_NONE) otMessageFree(response);
+}
 
 void thread_gateway_set_report_callback(thread_report_callback_t cb)
 {
@@ -87,27 +200,21 @@ static void report_request_handler(void *aContext, otMessage *aMessage,
 {
     otInstance *instance = (aContext != NULL) ? (otInstance *)aContext : esp_openthread_get_instance();
 
-    if (instance != NULL && aMessageInfo != NULL &&
-        otCoapMessageGetType(aMessage) == OT_COAP_TYPE_CONFIRMABLE &&
-        aMessageInfo->mSockAddr.mFields.m8[0] != 0xff) {
-        otMessage *ack = otCoapNewMessage(instance, NULL);
-        if (ack != NULL) {
-            if (otCoapMessageInitResponse(ack, aMessage, OT_COAP_TYPE_ACKNOWLEDGMENT, OT_COAP_CODE_CHANGED) == OT_ERROR_NONE) {
-                if (otCoapSendResponse(instance, ack, aMessageInfo) != OT_ERROR_NONE) {
-                    otMessageFree(ack);
-                }
-            } else {
-                otMessageFree(ack);
-            }
-        }
-    }
-
     char payload[64] = {0};
     uint16_t offset = otMessageGetOffset(aMessage);
     uint16_t length = otMessageGetLength(aMessage) - offset;
     if (length > 0 && length < sizeof(payload)) {
         otMessageRead(aMessage, offset, payload, length);
         payload[length] = '\0';
+    }
+    char report_id[17] = {0};
+    char *id_field = strstr(payload, "|id=");
+    if (id_field != NULL) {
+        if (strlen(id_field + 4) == 16 &&
+            strspn(id_field + 4, "0123456789abcdefABCDEF") == 16) {
+            memcpy(report_id, id_field + 4, 16);
+        }
+        *id_field = '\0';
     }
     ESP_LOGI(TAG, "Gateway CoAP received /report: '%s'", payload);
 
@@ -122,47 +229,74 @@ static void report_request_handler(void *aContext, otMessage *aMessage,
 
     // Kiểm tra tính hợp lệ của thiết bị gửi report
     if (dev_type != THREAD_DEV_UNKNOWN) {
-        if (!device_registry_is_type_registered(dev_type)) {
-            bool in_pairing_mode = thread_commissioner_is_scanning() || thread_commissioner_is_pairing_active();
-            if (in_pairing_mode) {
-                // Đang trong cửa sổ quét tìm hoặc đang duyệt ghép nối -> Đây là node ứng viên mới vừa join Thread!
-                // TUYỆT ĐỐI KHÔNG GỬI /unpair! Cập nhật IP peer và chuyển tiếp report để Commissioner / UI nhận diện!
-                ESP_LOGI(TAG, "Gateway received /report from candidate node (type=%d) during pairing scan. Updating cache & forwarding.", dev_type);
-                if (aMessageInfo != NULL) {
-                    device_registry_update_ip(dev_type, &aMessageInfo->mPeerAddr);
-                }
-                if (s_report_cb != NULL) {
-                    s_report_cb(payload);
-                }
-                return;
+        char registered_id[17] = {0};
+        bool has_registered_id = device_registry_get_joiner_id(dev_type, registered_id);
+        bool registered = device_registry_is_type_registered(dev_type);
+        const char *leave_payload = (dev_type == THREAD_DEV_RELAY) ? "relay:leave" :
+                                    (dev_type == THREAD_DEV_DIMMER) ? "dimmer:leave" : "sensor:leave";
+        if (strcmp(payload, leave_payload) == 0) {
+            uint32_t version = 0;
+            if (device_registry_match_registered_joiner(dev_type, report_id, &version) &&
+                xTimerPendFunctionCall(process_node_leave, (void *)(uintptr_t)dev_type,
+                                       version, 0) == pdPASS) {
+                send_report_status(instance, aMessage, aMessageInfo, "accepted");
             } else {
-                // Thiết bị này KHÔNG được đăng ký trong Gateway VÀ Gateway KHÔNG ở chế độ ghép nối
-                // (Node mồ côi hoặc vừa bị xóa trên Gateway trong lúc node offline)!
-                ESP_LOGW(TAG, "Gateway received /report from UNREGISTERED node (type=%d) while not in pairing mode! Ejecting via CoAP POST /unpair...", dev_type);
-                if (aMessageInfo != NULL) {
-                    otInstance *instance = esp_openthread_get_instance();
-                    if (instance != NULL) {
-                        otMessage *unpair_msg = otCoapNewMessage(instance, NULL);
-                        if (unpair_msg != NULL) {
-                            otCoapMessageInit(unpair_msg, OT_COAP_TYPE_CONFIRMABLE, OT_COAP_CODE_POST);
-                            otCoapMessageGenerateToken(unpair_msg, OT_COAP_DEFAULT_TOKEN_LENGTH);
-                            otCoapMessageAppendUriPathOptions(unpair_msg, "unpair");
-                            otMessageInfo unpair_info = {0};
-                            unpair_info.mPeerAddr = aMessageInfo->mPeerAddr;
-                            unpair_info.mPeerPort = OT_DEFAULT_COAP_PORT;
-                            otError err = otCoapSendRequest(instance, unpair_msg, &unpair_info, NULL, NULL);
-                            if (err != OT_ERROR_NONE) {
-                                otMessageFree(unpair_msg);
-                            } else {
-                                ESP_LOGW(TAG, "Ejection CoAP /unpair sent successfully to unregistered node");
-                            }
-                        }
-                    }
-                }
-                return; // Chặn hoàn toàn: Không cập nhật IP cache, không chuyển tiếp cho controller!
+                ESP_LOGW(TAG, "Rejected local leave for %s: missing/mismatched registered Joiner ID", leave_payload);
+            }
+            return;
+        }
+        // A node reset by its BOOT button can still have an old registration
+        // on this Gateway. A finalized Joiner ID in the current scan wins over
+        // that stale registration, but an ordinary heartbeat never does.
+        bool valid_pairing_candidate =
+            (thread_commissioner_is_scanning() || thread_commissioner_is_pairing_active()) &&
+            thread_commissioner_is_current_candidate(report_id);
+        if (valid_pairing_candidate) {
+            ESP_LOGI(TAG, "Gateway received /report from finalized candidate (type=%d, previously_registered=%d)",
+                     dev_type, registered);
+            int8_t rssi = (aMessage != NULL) ? otMessageGetRss(aMessage) : -45;
+            if (rssi >= 0 || rssi < -120) rssi = -45;
+            if (aMessageInfo != NULL) {
+                device_registry_update_candidate_ip_ram(dev_type, &aMessageInfo->mPeerAddr);
+            }
+            thread_commissioner_notify_report_received((commissioner_dev_type_t)dev_type,
+                                                       report_id,
+                                                       (aMessageInfo != NULL) ? &aMessageInfo->mPeerAddr : NULL,
+                                                       rssi);
+            send_report_status(instance, aMessage, aMessageInfo, "pending");
+            return;
+        }
+        if (registered && !has_registered_id && report_id[0] != '\0') {
+            esp_err_t bind_err = device_registry_set_joiner_id(dev_type, report_id);
+            if (bind_err == ESP_OK) {
+                has_registered_id = true;
+                memcpy(registered_id, report_id, sizeof(registered_id));
+            } else {
+                ESP_LOGE(TAG, "Cannot bind legacy %s Joiner ID: %s",
+                         device_registry_type_to_str(dev_type), esp_err_to_name(bind_err));
             }
         }
+        if (!registered || !has_registered_id || strcmp(registered_id, report_id) != 0) {
+                // Thiết bị này KHÔNG được đăng ký trong Gateway (hoặc chưa từng hoàn tất Joiner / vừa bị xóa)
+                // -> Đẩy gói CoAP POST /unpair yêu cầu node xóa Dataset!
+                ESP_LOGW(TAG, "Gateway received /report from unregistered/wrong-ID node (type=%d) -> removing", dev_type);
+                // Report status alone must never erase a node. Send an
+                // identity-bound /unpair to the reporting address instead.
+                send_report_status(instance, aMessage, aMessageInfo, "rejected");
+                if (aMessageInfo != NULL && report_id[0] != '\0') {
+                    otError err = send_unpair_request_locked(instance, dev_type,
+                                                              &aMessageInfo->mPeerAddr,
+                                                              OT_DEFAULT_COAP_PORT,
+                                                              report_id);
+                    if (err != OT_ERROR_NONE) ESP_LOGW(TAG, "Ejection /unpair queue failed: %d", (int)err);
+                } else {
+                    ESP_LOGW(TAG, "Cannot safely unpair %s: report has no Joiner ID", device_registry_type_to_str(dev_type));
+                }
+                return; // Chặn hoàn toàn: Không cập nhật IP cache, không chuyển tiếp cho controller!
+        }
     }
+
+    send_report_status(instance, aMessage, aMessageInfo, "accepted");
 
     if (aMessageInfo != NULL && dev_type != THREAD_DEV_UNKNOWN) {
         device_registry_update_ip(dev_type, &aMessageInfo->mPeerAddr);
@@ -203,19 +337,21 @@ static esp_err_t thread_coap_server_start(void)
 static void gateway_ot_state_changed_cb(otChangedFlags flags, void *context)
 {
     otInstance *instance = (otInstance *)context;
-    if (flags & OT_CHANGED_THREAD_ROLE) {
+    if (flags & (OT_CHANGED_THREAD_ROLE | OT_CHANGED_THREAD_PARTITION_ID)) {
         otDeviceRole role = otThreadGetDeviceRole(instance);
-        ESP_LOGI(TAG, "OpenThread Gateway role changed to: %d (%s)", (int)role, otThreadDeviceRoleToString(role));
-        if (role == OT_DEVICE_ROLE_CHILD) {
-            ESP_LOGI(TAG, "Gateway attached as Child -> upgrading to Router & Leader...");
-            otThreadBecomeRouter(instance);
-            otThreadBecomeLeader(instance);
-        } else if (role == OT_DEVICE_ROLE_ROUTER) {
-            ESP_LOGI(TAG, "Gateway is Router -> claiming Leader role (weight 255)...");
-            otThreadBecomeLeader(instance);
-            thread_commissioner_on_role_changed(role);
-        } else if (role == OT_DEVICE_ROLE_LEADER) {
-            thread_commissioner_on_role_changed(role);
+        if (flags & OT_CHANGED_THREAD_ROLE) {
+            ESP_LOGI(TAG, "OpenThread Gateway role changed to: %d (%s)", (int)role, otThreadDeviceRoleToString(role));
+        }
+        if (role == OT_DEVICE_ROLE_CHILD || role == OT_DEVICE_ROLE_ROUTER ||
+            role == OT_DEVICE_ROLE_LEADER) {
+            const otExtAddress *ext_addr = otLinkGetExtendedAddress(instance);
+            if (ext_addr != NULL) {
+                ESP_LOGI(TAG, "[THREAD_TOPOLOGY] role=%s ext_addr=%02x%02x%02x%02x%02x%02x%02x%02x partition=0x%08lx",
+                         otThreadDeviceRoleToString(role),
+                         ext_addr->m8[0], ext_addr->m8[1], ext_addr->m8[2], ext_addr->m8[3],
+                         ext_addr->m8[4], ext_addr->m8[5], ext_addr->m8[6], ext_addr->m8[7],
+                         (unsigned long)otThreadGetPartitionId(instance));
+            }
         }
     }
 }
@@ -269,7 +405,8 @@ static void ot_task_worker(void *aContext)
         otBorderAgentSetEnabled(instance, true);
         ESP_LOGI(TAG, "OpenThread Border Agent enabled (UDP port %u)", (unsigned)otBorderAgentGetUdpPort(instance));
 
-        // Thiết lập trọng số Leader tuyệt đối (255 = mức cao nhất của OpenThread) để Gateway luôn luôn là Leader
+        // Ưu tiên Gateway khi hình thành partition; trọng số không chiếm quyền
+        // Leader của một partition mà Gateway đã tham gia với vai trò Router.
         otThreadSetLocalLeaderWeight(instance, 255);
         otSetStateChangedCallback(instance, gateway_ot_state_changed_cb, instance);
 
@@ -322,8 +459,7 @@ static void ot_task_worker(void *aContext)
                 otDatasetSetActive(instance, &dataset);
                 otIp6SetEnabled(instance, true);
                 otThreadSetEnabled(instance, true);
-                otError lead_err = otThreadBecomeLeader(instance);
-                ESP_LOGI(TAG, "New Thread network '%s' created and active as Leader! (lead_res=%d)", net_name, (int)lead_err);
+                ESP_LOGI(TAG, "Thread dataset '%s' activated; waiting for natural attach/leader election", net_name);
             } else {
                 ESP_LOGE(TAG, "Failed to create random Thread network dataset");
             }
@@ -462,45 +598,88 @@ esp_err_t thread_gateway_remove_device(const char *dev_id_str)
     if (dev_id_str == NULL) return ESP_ERR_INVALID_ARG;
     ESP_LOGW(TAG, ">>> Removing device [%s] from Thread Gateway <<<", dev_id_str);
 
-    // 1. Gui lenh CoAP POST /unpair de yeu cau Node tu xoa dataset va restart
-    if (strstr(dev_id_str, "relay") != NULL) {
-        actuator_send_unpair(ACTUATOR_RELAY);
-    } else if (strstr(dev_id_str, "dimmer") != NULL) {
-        actuator_send_unpair(ACTUATOR_DIMMER);
-    } else if (strstr(dev_id_str, "sensor") != NULL) {
-        sensor_send_unpair();
+    thread_dev_type_t dev_type = device_registry_str_to_type(dev_id_str);
+    if (dev_type == THREAD_DEV_UNKNOWN) return ESP_ERR_INVALID_ARG;
+
+    // Remove the application registration immediately, including for an
+    // offline node. A CoAP ACK is tracked separately; it cannot be assumed
+    // merely because otCoapSendRequest() accepted the packet.
+    esp_err_t unpair_err = send_unpair_to_registered_node(dev_type);
+    if (unpair_err != ESP_OK) {
+        ESP_LOGW(TAG, "Node [%s] unavailable for /unpair (%s); removal will be enforced on its next /report",
+                 dev_id_str, esp_err_to_name(unpair_err));
+    }
+    if (dev_type == THREAD_DEV_RELAY) {
+        actuator_reset_snapshot(ACTUATOR_RELAY);
+    } else if (dev_type == THREAD_DEV_DIMMER) {
+        actuator_reset_snapshot(ACTUATOR_DIMMER);
+    } else if (dev_type == THREAD_DEV_SENSOR) {
+        sensor_client_reset_snapshot();
     }
 
-    // 2. Xoa khoi NVS IP Cache
+    // A later identified /report is rejected and followed by an identity-bound
+    // /unpair request. Do not purge the SRP server for unrelated devices.
     device_registry_clear_cache(dev_id_str);
-
-    // 3. Danh dau offline ngay lap tuc trong registry
-    device_registry_mark_offline(dev_id_str);
-
-    // 4. Purge SRP Server bang cach reset SRP Server
-    thread_gateway_purge_srp_server();
-
-    // 5. Xoa khoi Commissioner approved registry
-    return thread_commissioner_remove_device(dev_id_str);
+    ESP_LOGI(TAG, "Device [%s] removed from registry", dev_id_str);
+    return ESP_OK;
 }
 
-void thread_gateway_purge_srp_server(void)
+esp_err_t thread_gateway_eject_candidate(commissioner_dev_type_t comm_type,
+                                         const otIp6Address *peer_addr,
+                                         const char *joiner_id)
 {
-    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(1000))) {
-        return;
+    if (!s_rcp_connected || joiner_id == NULL || strlen(joiner_id) != 16) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // Nếu node từng đăng ký trước đó rồi bị reset cục bộ ngoài vùng sóng và nay người dùng bấm Hủy,
+    // gỡ luôn bản ghi cũ khớp cùng Joiner ID để lần /report kế tiếp cũng bị từ chối sạch sẽ.
+    for (int i = 0; i < THREAD_DEV_COUNT; i++) {
+        uint32_t ver = 0;
+        thread_dev_type_t t = (thread_dev_type_t)i;
+        if (device_registry_match_registered_joiner(t, joiner_id, &ver)) {
+            ESP_LOGW(TAG, "Clearing stale registration for rejected re-pairing candidate [%s] (%s)",
+                     device_registry_type_to_str(t), joiner_id);
+            process_node_leave((void *)(uintptr_t)t, ver);
+        }
+    }
+
+    thread_dev_type_t dev_type = (comm_type == COMMISSIONER_DEV_RELAY)  ? THREAD_DEV_RELAY :
+                                 (comm_type == COMMISSIONER_DEV_DIMMER) ? THREAD_DEV_DIMMER :
+                                 (comm_type == COMMISSIONER_DEV_SENSOR) ? THREAD_DEV_SENSOR :
+                                                                          THREAD_DEV_UNKNOWN;
+
+    otIp6Address target_ip = {0};
+    bool has_target_ip = false;
+    if (peer_addr != NULL && !otIp6IsAddressUnspecified(peer_addr)) {
+        target_ip = *peer_addr;
+        has_target_ip = true;
+    }
+
+    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(500))) {
+        return ESP_ERR_TIMEOUT;
     }
     otInstance *instance = esp_openthread_get_instance();
+    otError send_err = OT_ERROR_NOT_FOUND;
     if (instance != NULL) {
-        ESP_LOGI(TAG, "Purging SRP Server entries to clear stale keys...");
-        otSrpServerSetEnabled(instance, false);
-        otSrpServerSetEnabled(instance, true);
-        otSrpServerLeaseConfig lease_cfg = {
-            .mMinLease    = 30,
-            .mMaxLease    = 7200,
-            .mMinKeyLease = 30,
-            .mMaxKeyLease = 120,
-        };
-        otSrpServerSetLeaseConfig(instance, &lease_cfg);
+        if (!has_target_ip && dev_type != THREAD_DEV_UNKNOWN) {
+            uint16_t port = 0;
+            if (device_registry_resolve_address_locked(instance, dev_type, &target_ip, &port) == ESP_OK) {
+                has_target_ip = true;
+            }
+        }
+        if (has_target_ip) {
+            send_err = send_unpair_request_locked(instance, dev_type, &target_ip,
+                                                  OT_DEFAULT_COAP_PORT, joiner_id);
+        }
     }
     esp_openthread_lock_release();
+
+    if (send_err == OT_ERROR_NONE) {
+        ESP_LOGW(TAG, ">>> Sent immediate /unpair ejection to rejected/unapproved candidate [%s] <<<", joiner_id);
+        return ESP_OK;
+    }
+    ESP_LOGI(TAG, "Candidate [%s] has not reported unicast IP yet (err=%d); will auto-eject on its first /report",
+             joiner_id, (int)send_err);
+    return ESP_ERR_NOT_FOUND;
 }

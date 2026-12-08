@@ -17,10 +17,6 @@ static const int16_t *s_raw_audio_ptr = nullptr;
 static size_t s_raw_audio_len = 0;
 static float s_command_gain = 2.5f;
 
-// Bộ đệm 1.2s cho Model 2 (19.200 mẫu @ 16kHz) - Cấp phát động trong PSRAM chỉ khi gọi ei_command_slide_chunk để tiết kiệm 38.4KB DRAM
-static int16_t *s_command_window = nullptr;
-static size_t s_window_samples_fed = 0;
-
 static int get_command_audio_signal_data(size_t offset, size_t length, float *out_ptr) {
     if (!s_raw_audio_ptr) return -1;
     for (size_t i = 0; i < length; i++) {
@@ -39,9 +35,8 @@ static int get_command_audio_signal_data(size_t offset, size_t length, float *ou
 }
 
 bool ei_command_init(void) {
-    ESP_LOGI(TAG, "Initializing Model 2: Smart Home Command Engine (1.2s Window, 400ms Stride)...");
+    ESP_LOGI(TAG, "Initializing Model 2: Smart Home Command Engine (1.2s Window)...");
     run_classifier_init(&ModelCommand::ei_default_impulse);
-    ei_command_reset_window();
 
     ESP_LOGI(TAG, "Command Engine Ready -> Project ID: %lu | Window: %lu samples (%lums) | Labels: %lu",
              (unsigned long)ModelCommand::ei_default_impulse.impulse->project_id,
@@ -51,14 +46,6 @@ bool ei_command_init(void) {
     return true;
 }
 
-void ei_command_reset_window(void) {
-    if (s_command_window) {
-        memset(s_command_window, 0, EI_COMMAND_WINDOW_SAMPLES * sizeof(int16_t));
-    }
-    s_window_samples_fed = 0;
-    ESP_LOGD(TAG, "Command sliding window reset (zeroed).");
-}
-
 static bool is_valid_local_command(const char *label) {
     if (!label) return false;
     // Hệ thống thực tế chỉ giữ Đèn và Công tắc Relay 1 kênh (bỏ Quạt)
@@ -66,34 +53,6 @@ static bool is_valid_local_command(const char *label) {
             strcmp(label, "tat_cong_tac") == 0 ||
             strcmp(label, "bat_den") == 0 ||
             strcmp(label, "tat_den") == 0);
-}
-
-bool ei_command_slide_chunk(const int16_t *chunk_400ms, size_t num_samples,
-                            float *out_confidence, const char **out_label) {
-    if (chunk_400ms == nullptr || num_samples == 0) return false;
-
-    if (!s_command_window) {
-        s_command_window = (int16_t *)heap_caps_malloc(EI_COMMAND_WINDOW_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_command_window) {
-            s_command_window = (int16_t *)malloc(EI_COMMAND_WINDOW_SAMPLES * sizeof(int16_t));
-        }
-        if (!s_command_window) return false;
-        memset(s_command_window, 0, EI_COMMAND_WINDOW_SAMPLES * sizeof(int16_t));
-    }
-
-    // 1. Trượt cửa sổ: Dịch dữ liệu cũ sang trái, đưa chunk 400ms mới vào cuối
-    if (num_samples >= EI_COMMAND_WINDOW_SAMPLES) {
-        memcpy(s_command_window, chunk_400ms + (num_samples - EI_COMMAND_WINDOW_SAMPLES),
-               EI_COMMAND_WINDOW_SAMPLES * sizeof(int16_t));
-    } else {
-        size_t shift_samples = EI_COMMAND_WINDOW_SAMPLES - num_samples;
-        memmove(s_command_window, s_command_window + num_samples, shift_samples * sizeof(int16_t));
-        memcpy(s_command_window + shift_samples, chunk_400ms, num_samples * sizeof(int16_t));
-    }
-    s_window_samples_fed += num_samples;
-
-    // 2. Chạy suy luận trên toàn bộ cửa sổ 1.2s hiện tại
-    return ei_command_classify(s_command_window, EI_COMMAND_WINDOW_SAMPLES, out_confidence, out_label);
 }
 
 bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, 

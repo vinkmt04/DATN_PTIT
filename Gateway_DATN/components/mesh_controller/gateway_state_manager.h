@@ -32,14 +32,12 @@ typedef struct {
     uint8_t dimmer_brightness;      // Độ sáng hiện tại (0 - 100%)
     uint8_t dimmer_last_brightness; // Độ sáng ghi nhớ trước khi tắt (mặc định 80%)
 
-    // Công tắc Relay 1 kênh & Đo công suất
+    // Công tắc Relay 1 kênh
     bool relay_on;
-    float power_watts;              // Công suất tiêu thụ tức thời (W) đo từ INA219/ACS712
 
-    // Cảm biến môi trường (DHT22 & BH1750)
+    // Cảm biến môi trường (DHT11)
     float temperature;              // Nhiệt độ (°C)
     float humidity;                 // Độ ẩm (%RH)
-    uint16_t light_lux;             // Cường độ ánh sáng (Lux)
     bool sensor_valid;
 
     // Tùy chọn phản hồi giọng nói khi thực thi lệnh thành công (false = Im lặng mặc định, true = Đọc xác nhận)
@@ -84,13 +82,11 @@ void gateway_state_set_mesh_count(uint8_t count);
 // Cập nhật trạng thái Đèn Dimmer
 void gateway_state_set_dimmer(bool on, uint8_t brightness);
 
-// Cập nhật trạng thái Relay & Công suất
+// Cập nhật trạng thái Relay
 void gateway_state_set_relay(bool on);
-void gateway_state_set_power(float watts);
 
 // Cập nhật số liệu cảm biến môi trường từ Node Thread
 void gateway_state_set_sensor(float temperature, float humidity);
-void gateway_state_set_light(uint16_t lux);
 
 // Bật / tắt phản hồi giọng nói khi điều khiển thiết bị qua trợ lý ảo (Persisted in NVS)
 bool gateway_state_get_tool_voice_feedback(void);

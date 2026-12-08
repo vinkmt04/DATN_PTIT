@@ -31,10 +31,8 @@ static gateway_device_state_t s_device_state = {
     .dimmer_brightness = 0,
     .dimmer_last_brightness = 80,
     .relay_on = false,
-    .power_watts = 0.0f,
     .temperature = 0.0f,
     .humidity = 0.0f,
-    .light_lux = 0,
     .sensor_valid = false,
     .tool_voice_feedback = false,
 };
@@ -208,7 +206,7 @@ void gateway_state_set_device_registered(const char *dev_type, bool registered) 
         xSemaphoreGive(s_state_mutex);
     }
 
-    if (reg_name != NULL) {
+    if (reg_name != NULL && device_registry_is_registered(reg_name) != registered) {
         device_registry_set_registered(reg_name, registered);
     }
 
@@ -422,34 +420,6 @@ void gateway_state_set_mesh_count(uint8_t count) {
         xSemaphoreGive(s_state_mutex);
     }
     if (changed) {
-        notify_state_changed(&copy);
-    }
-}
-
-void gateway_state_set_power(float watts) {
-    bool locked = false;
-    gateway_device_state_t copy;
-    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
-        s_device_state.power_watts = watts;
-        memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
-        locked = true;
-        xSemaphoreGive(s_state_mutex);
-    }
-    if (locked) {
-        notify_state_changed(&copy);
-    }
-}
-
-void gateway_state_set_light(uint16_t lux) {
-    bool locked = false;
-    gateway_device_state_t copy;
-    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
-        s_device_state.light_lux = lux;
-        memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
-        locked = true;
-        xSemaphoreGive(s_state_mutex);
-    }
-    if (locked) {
         notify_state_changed(&copy);
     }
 }

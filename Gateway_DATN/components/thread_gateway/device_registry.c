@@ -30,6 +30,7 @@
 #define NVS_NS_LEGACY_1 "gw_dev_reg"
 #define NVS_NS_LEGACY_2 "tg_devs"
 #define NVS_NS_LEGACY_3 "dev_ip_cache"
+#define REG_VERSION_MASK 0x1FFFFFFFU
 
 typedef struct {
     char key[16];
@@ -40,11 +41,6 @@ static void nvs_persist_ip(const char *key, const otIp6Address *addr) {
     if (!key || !addr) return;
     nvs_handle_t h;
     if (nvs_open(NVS_NS_UNIFIED, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_blob(h, key, addr, sizeof(otIp6Address));
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    if (nvs_open(NVS_NS_LEGACY_3, NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_blob(h, key, addr, sizeof(otIp6Address));
         nvs_commit(h);
         nvs_close(h);
@@ -122,6 +118,11 @@ typedef struct {
     bool         has_cached_ip;
     otIp6Address cached_ip;
     bool         deleted_runtime;
+    bool         pairing_probing;
+    bool         has_candidate_ip;
+    otIp6Address candidate_ip;
+    char         joiner_id[17];
+    uint32_t     registration_version;
 } thread_dev_entry_t;
 
 static thread_dev_entry_t s_entries[THREAD_DEV_COUNT] = {0};
@@ -172,30 +173,41 @@ static void ensure_inited_locked(void)
                 }
                 nvs_close(h_leg);
             }
-            // Nạp IP cache cũ từ dev_ip_cache
-            if (!s_entries[i].has_cached_ip && nvs_open(NVS_NS_LEGACY_3, NVS_READONLY, &h_leg) == ESP_OK) {
+            // Nạp IP cache cũ từ dev_ip_cache CHỈ khi thiết bị đã được đăng ký hợp lệ (KHÔNG tự bật registered chỉ từ IP cache)
+            if (s_entries[i].registered && !s_entries[i].has_cached_ip && nvs_open(NVS_NS_LEGACY_3, NVS_READONLY, &h_leg) == ESP_OK) {
                 size_t ip_len = sizeof(otIp6Address);
                 if (nvs_get_blob(h_leg, desc->nvs_ip_key, &s_entries[i].cached_ip, &ip_len) == ESP_OK &&
                     ip_len == sizeof(otIp6Address)) {
                     s_entries[i].has_cached_ip = true;
-                    if (!loaded) {
-                        s_entries[i].registered = true;
-                    }
                 }
                 nvs_close(h_leg);
             }
 
-            // Ghi cấu hình đã di trú vào mesh_registry
-            if (has_unified && s_entries[i].registered) {
-                nvs_set_u8(h, desc->nvs_reg_key, 1);
-                if (s_entries[i].has_cached_ip) {
+            // Record both true and false. A false value is a tombstone that
+            // prevents stale legacy keys from resurrecting a removed device.
+            if (has_unified && loaded) {
+                nvs_set_u8(h, desc->nvs_reg_key, s_entries[i].registered ? 1 : 0);
+                if (s_entries[i].registered && s_entries[i].has_cached_ip) {
                     nvs_set_blob(h, desc->nvs_ip_key, &s_entries[i].cached_ip, sizeof(otIp6Address));
                 }
             }
         }
 
+        // Nếu chưa đăng ký, xóa sạch IP cache RAM còn sót để tránh giải phân giải nhầm
+        if (!s_entries[i].registered) {
+            s_entries[i].has_cached_ip = false;
+            memset(&s_entries[i].cached_ip, 0, sizeof(otIp6Address));
+        }
+
         s_entries[i].last_seen_ms = 0;
         s_entries[i].deleted_runtime = false;
+        s_entries[i].pairing_probing = false;
+        if (has_unified) {
+            size_t id_len = sizeof(s_entries[i].joiner_id);
+            if (nvs_get_str(h, desc->name, s_entries[i].joiner_id, &id_len) != ESP_OK || id_len != 17) {
+                s_entries[i].joiner_id[0] = '\0';
+            }
+        }
 
         ESP_LOGI(TAG, "Device [%s]: Registered=%d, CachedIP=%d",
                  desc->name, s_entries[i].registered, s_entries[i].has_cached_ip);
@@ -256,50 +268,74 @@ bool device_registry_is_registered(const char *dev_name)
     return (type != THREAD_DEV_UNKNOWN) ? device_registry_is_type_registered(type) : false;
 }
 
-static void nvs_persist_reg(thread_dev_type_t type, bool registered) {
+static void nvs_persist_reg(thread_dev_type_t type, bool registered, uint32_t version) {
     if (type < 0 || type >= THREAD_DEV_COUNT) return;
     const thread_dev_desc_t *desc = &s_device_descs[type];
     nvs_handle_t h;
 
-    // 1. Lưu vào unified namespace
-    if (nvs_open(NVS_NS_UNIFIED, NVS_READWRITE, &h) == ESP_OK) {
-        if (registered) {
-            nvs_set_u8(h, desc->nvs_reg_key, 1);
-        } else {
-            nvs_erase_key(h, desc->nvs_reg_key);
-            nvs_erase_key(h, desc->nvs_ip_key);
-        }
-        nvs_commit(h);
-        nvs_close(h);
+    // A deferred removal must not overwrite a newer verified registration.
+    // Hold the same mutex used by register_verified through the NVS commit.
+    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) != pdTRUE) return;
+    if (s_entries[type].registration_version != version) {
+        xSemaphoreGive(s_reg_mutex);
+        return;
     }
 
-    // 2. Đồng bộ legacy namespaces để đảm bảo tương thích ngược tuyệt đối
-    if (nvs_open(NVS_NS_LEGACY_1, NVS_READWRITE, &h) == ESP_OK) {
-        if (registered) nvs_set_u8(h, desc->nvs_reg_key, 1);
-        else nvs_erase_key(h, desc->nvs_reg_key);
-        nvs_commit(h);
+    // The unified namespace is authoritative. Keep a zero tombstone on
+    // removal so migration never revives a stale legacy registration.
+    esp_err_t err = nvs_open(NVS_NS_UNIFIED, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, desc->nvs_reg_key, registered ? 1 : 0);
+        if (err == ESP_OK && !registered) {
+            esp_err_t ip_err = nvs_erase_key(h, desc->nvs_ip_key);
+            esp_err_t id_err = nvs_erase_key(h, desc->name);
+            if (ip_err != ESP_OK && ip_err != ESP_ERR_NVS_NOT_FOUND) err = ip_err;
+            if (id_err != ESP_OK && id_err != ESP_ERR_NVS_NOT_FOUND) err = id_err;
+        }
+        if (err == ESP_OK) err = nvs_commit(h);
         nvs_close(h);
     }
-    if (nvs_open(NVS_NS_LEGACY_2, NVS_READWRITE, &h) == ESP_OK) {
-        if (registered) nvs_set_u8(h, desc->nvs_reg_key, 1);
-        else nvs_erase_key(h, desc->nvs_reg_key);
-        nvs_commit(h);
-        nvs_close(h);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Device [%s] registration NVS persisted: %d", desc->name, registered);
+    } else {
+        ESP_LOGE(TAG, "Device [%s] registration NVS write failed: %s", desc->name, esp_err_to_name(err));
     }
-    if (!registered && nvs_open(NVS_NS_LEGACY_3, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_key(h, desc->nvs_ip_key);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    ESP_LOGI(TAG, "Device [%s] registration NVS persisted: %d", desc->name, registered);
+    xSemaphoreGive(s_reg_mutex);
 }
 
 static void deferred_nvs_save_reg(void *pvParameter1, uint32_t ulParameter2) {
     (void)ulParameter2;
+    // Two bits for the device type, one for registration, 29 for the version.
     uint32_t packed = (uint32_t)(uintptr_t)pvParameter1;
-    thread_dev_type_t type = (thread_dev_type_t)(packed & 0xFFFF);
-    bool registered = (bool)((packed >> 16) & 0x01);
-    nvs_persist_reg(type, registered);
+    thread_dev_type_t type = (thread_dev_type_t)(packed & 0x03);
+    bool registered = (packed & 0x04) != 0;
+    uint32_t version = packed >> 3;
+    nvs_persist_reg(type, registered, version);
+}
+
+// Caller holds s_reg_mutex. All registration changes use one version counter
+// so a deferred write or leave notice cannot affect a later pairing.
+static uint32_t update_registration_ram_locked(thread_dev_type_t type, bool registered,
+                                               bool *need_ip_persist, otIp6Address *ip_copy)
+{
+    thread_dev_entry_t *entry = &s_entries[type];
+    entry->registered = registered;
+    entry->registration_version = (entry->registration_version + 1) & REG_VERSION_MASK;
+    entry->deleted_runtime = !registered;
+    entry->pairing_probing = false;
+    if (registered) {
+        if (need_ip_persist != NULL && ip_copy != NULL && entry->has_cached_ip) {
+            *need_ip_persist = true;
+            *ip_copy = entry->cached_ip;
+        }
+    } else {
+        entry->last_seen_ms = 0;
+        entry->has_cached_ip = false;
+        entry->has_candidate_ip = false;
+        memset(&entry->cached_ip, 0, sizeof(otIp6Address));
+        entry->joiner_id[0] = '\0';
+    }
+    return entry->registration_version;
 }
 
 void device_registry_set_type_registered(thread_dev_type_t type, bool registered)
@@ -308,25 +344,140 @@ void device_registry_set_type_registered(thread_dev_type_t type, bool registered
     device_registry_init();
 
     // Cập nhật RAM ngay lập tức dưới mutex để UI / module khác đọc được trạng thái tức thì
+    bool need_ip_persist = false;
+    otIp6Address ip_copy = {0};
+    uint32_t version = 0;
+    const thread_dev_desc_t *desc = &s_device_descs[type];
     if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
-        s_entries[type].registered = registered;
-        s_entries[type].deleted_runtime = !registered;
-        if (!registered) {
-            s_entries[type].last_seen_ms = 0;
-            s_entries[type].has_cached_ip = false;
-        }
+        version = update_registration_ram_locked(type, registered, &need_ip_persist, &ip_copy);
         xSemaphoreGive(s_reg_mutex);
     }
 
     // Chỉ hoãn phần ghi/xóa NVS sang Timer Service task nếu stack caller nằm trong PSRAM
     if (esp_ptr_external_ram(&type)) {
-        uint32_t packed = ((uint32_t)type & 0xFFFF) | ((registered ? 1 : 0) << 16);
+        uint32_t packed = (version << 3) | (registered ? 0x04U : 0) | (uint32_t)type;
         if (xTimerPendFunctionCall(deferred_nvs_save_reg, (void *)(uintptr_t)packed, 0, pdMS_TO_TICKS(100)) != pdPASS) {
             ESP_LOGW(TAG, "xTimerPendFunctionCall failed to defer NVS reg save");
         }
     } else {
-        nvs_persist_reg(type, registered);
+        nvs_persist_reg(type, registered, version);
     }
+
+    if (need_ip_persist) {
+        schedule_or_run_nvs_ip_save(desc->nvs_ip_key, &ip_copy, esp_ptr_external_ram(&type));
+    }
+}
+
+bool device_registry_match_registered_joiner(thread_dev_type_t type, const char *joiner_id,
+                                             uint32_t *out_version)
+{
+    if (type < 0 || type >= THREAD_DEV_COUNT || joiner_id == NULL || out_version == NULL ||
+        strlen(joiner_id) != 16) return false;
+    device_registry_init();
+    bool matches = false;
+    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
+        matches = s_entries[type].registered &&
+                  strcmp(s_entries[type].joiner_id, joiner_id) == 0;
+        if (matches) *out_version = s_entries[type].registration_version;
+        xSemaphoreGive(s_reg_mutex);
+    }
+    return matches;
+}
+
+bool device_registry_clear_if_version(thread_dev_type_t type, uint32_t expected_version)
+{
+    if (type < 0 || type >= THREAD_DEV_COUNT) return false;
+    device_registry_init();
+    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) != pdTRUE) return false;
+    if (!s_entries[type].registered ||
+        s_entries[type].registration_version != expected_version) {
+        xSemaphoreGive(s_reg_mutex);
+        return false;
+    }
+    uint32_t version = update_registration_ram_locked(type, false, NULL, NULL);
+    xSemaphoreGive(s_reg_mutex);
+    nvs_persist_reg(type, false, version);
+    return true;
+}
+
+bool device_registry_get_joiner_id(thread_dev_type_t type, char out_id[17])
+{
+    if (type < 0 || type >= THREAD_DEV_COUNT || out_id == NULL) return false;
+    device_registry_init();
+    bool found = false;
+    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
+        memcpy(out_id, s_entries[type].joiner_id, 17);
+        found = out_id[0] != '\0';
+        xSemaphoreGive(s_reg_mutex);
+    }
+    return found;
+}
+
+esp_err_t device_registry_set_joiner_id(thread_dev_type_t type, const char *id)
+{
+    if (type < 0 || type >= THREAD_DEV_COUNT || id == NULL ||
+        strlen(id) != 16 || strspn(id, "0123456789abcdefABCDEF") != 16) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    device_registry_init();
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS_UNIFIED, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, s_device_descs[type].name, id);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err == ESP_OK) {
+        if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) != pdTRUE) return ESP_ERR_TIMEOUT;
+        if (s_entries[type].registered) memcpy(s_entries[type].joiner_id, id, 17);
+        xSemaphoreGive(s_reg_mutex);
+    }
+    return err;
+}
+
+esp_err_t device_registry_register_verified(thread_dev_type_t type, const char *joiner_id)
+{
+    if (type < 0 || type >= THREAD_DEV_COUNT || joiner_id == NULL ||
+        strlen(joiner_id) != 16 || strspn(joiner_id, "0123456789abcdefABCDEF") != 16) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    device_registry_init();
+    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) != pdTRUE) return ESP_ERR_TIMEOUT;
+    if (!s_entries[type].has_candidate_ip) {
+        xSemaphoreGive(s_reg_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    const thread_dev_desc_t *desc = &s_device_descs[type];
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS_UNIFIED, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, desc->name, joiner_id);
+        if (err == ESP_OK) {
+            err = nvs_set_blob(h, desc->nvs_ip_key, &s_entries[type].candidate_ip,
+                               sizeof(otIp6Address));
+        }
+        if (err == ESP_OK) err = nvs_set_u8(h, desc->nvs_reg_key, 1);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err == ESP_OK) {
+        s_entries[type].registration_version =
+            (s_entries[type].registration_version + 1) & REG_VERSION_MASK;
+        s_entries[type].registered = true;
+        s_entries[type].deleted_runtime = false;
+        s_entries[type].cached_ip = s_entries[type].candidate_ip;
+        s_entries[type].has_cached_ip = true;
+        s_entries[type].has_candidate_ip = false;
+        s_entries[type].last_seen_ms = esp_timer_get_time() / 1000;
+        memcpy(s_entries[type].joiner_id, joiner_id, 17);
+        ESP_LOGI(TAG, "Device [%s] verified registration persisted", desc->name);
+    } else {
+        ESP_LOGE(TAG, "Device [%s] verified registration failed: %s",
+                 desc->name, esp_err_to_name(err));
+    }
+    xSemaphoreGive(s_reg_mutex);
+    return err;
 }
 
 void device_registry_set_registered(const char *dev_name, bool registered)
@@ -351,8 +502,10 @@ void device_registry_record_type_activity(thread_dev_type_t type)
 
     int64_t now_ms = esp_timer_get_time() / 1000;
     if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
-        s_entries[type].last_seen_ms = now_ms;
-        s_entries[type].deleted_runtime = false;
+        // Chỉ ghi nhận last_seen cho thiết bị đã đăng ký hợp lệ và chưa bị xóa ở runtime
+        if (s_entries[type].registered && !s_entries[type].deleted_runtime) {
+            s_entries[type].last_seen_ms = now_ms;
+        }
         xSemaphoreGive(s_reg_mutex);
     }
 }
@@ -402,12 +555,16 @@ void device_registry_update_ip(thread_dev_type_t type, const otIp6Address *addr)
     device_registry_init();
 
     if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
+        // Chỉ cập nhật NVS IP cache cho thiết bị ĐÃ ĐĂNG KÝ; tránh lưu rác NVS khi ghép nối thất bại
+        if (!s_entries[type].registered || s_entries[type].deleted_runtime) {
+            xSemaphoreGive(s_reg_mutex);
+            return;
+        }
         bool ip_changed = (!s_entries[type].has_cached_ip ||
                            memcmp(&s_entries[type].cached_ip, addr, sizeof(otIp6Address)) != 0);
         s_entries[type].cached_ip = *addr;
         s_entries[type].has_cached_ip = true;
         s_entries[type].last_seen_ms = esp_timer_get_time() / 1000;
-        s_entries[type].deleted_runtime = false;
 
         const thread_dev_desc_t *desc = &s_device_descs[type];
         xSemaphoreGive(s_reg_mutex);
@@ -416,6 +573,44 @@ void device_registry_update_ip(thread_dev_type_t type, const otIp6Address *addr)
             schedule_or_run_nvs_ip_save(desc->nvs_ip_key, addr, esp_ptr_external_ram(&type));
             ESP_LOGI(TAG, "Device [%s] IP cache updated from live packet", desc->name);
         }
+    }
+}
+
+void device_registry_update_candidate_ip_ram(thread_dev_type_t type, const otIp6Address *addr)
+{
+    if (type < 0 || type >= THREAD_DEV_COUNT || addr == NULL) return;
+    device_registry_init();
+    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
+        s_entries[type].candidate_ip = *addr;
+        s_entries[type].has_candidate_ip = true;
+        xSemaphoreGive(s_reg_mutex);
+    }
+}
+
+void device_registry_clear_candidate_ram(void)
+{
+    device_registry_init();
+    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
+        for (int i = 0; i < THREAD_DEV_COUNT; i++) {
+            s_entries[i].pairing_probing = false;
+            s_entries[i].has_candidate_ip = false;
+            if (!s_entries[i].registered) {
+                s_entries[i].has_cached_ip = false;
+                s_entries[i].last_seen_ms = 0;
+                memset(&s_entries[i].cached_ip, 0, sizeof(otIp6Address));
+            }
+        }
+        xSemaphoreGive(s_reg_mutex);
+    }
+}
+
+void device_registry_set_pairing_probe(thread_dev_type_t type, bool active)
+{
+    if (type < 0 || type >= THREAD_DEV_COUNT) return;
+    device_registry_init();
+    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
+        s_entries[type].pairing_probing = active;
+        xSemaphoreGive(s_reg_mutex);
     }
 }
 
@@ -465,10 +660,9 @@ bool device_registry_find_fresh_locked(
             }
 
             const char *label = otSrpServerServiceGetInstanceLabel(service);
-            if (instance_label != NULL && label != NULL) {
-                if (strcasecmp(label, instance_label) != 0 && strstr(label, instance_label) == NULL) {
-                    continue;
-                }
+            if (instance_label != NULL &&
+                (label == NULL || strcasecmp(label, instance_label) != 0)) {
+                continue;
             }
 
             uint16_t port = otSrpServerServiceGetPort(service);
@@ -512,20 +706,31 @@ esp_err_t device_registry_resolve_address_locked(
     device_registry_init();
 
     bool is_deleted = false;
+    bool is_probing = false;
+    bool is_reg = false;
     if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
         is_deleted = s_entries[type].deleted_runtime;
+        is_probing = s_entries[type].pairing_probing;
+        is_reg = s_entries[type].registered;
         xSemaphoreGive(s_reg_mutex);
     }
-    if (is_deleted) {
+    if (is_deleted && !is_probing) {
         return ESP_ERR_NOT_FOUND;
     }
 
     const thread_dev_desc_t *desc = &s_device_descs[type];
     int64_t now_ms = esp_timer_get_time() / 1000;
 
-    // 1. UU TIEN SO 1: Kiem tra cached_ip vua nhan tu ban tin /report trong 45s qua
+    // 1. UU TIEN SO 1: Kiem tra cached_ip vua nhan tu ban tin /report trong 45s qua (hoặc RAM candidate khi đang probe)
     if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
-        if (s_entries[type].has_cached_ip && (now_ms - s_entries[type].last_seen_ms < 45000)) {
+        if (is_probing && s_entries[type].has_candidate_ip) {
+            *out_addr = s_entries[type].candidate_ip;
+            *out_port = desc->default_port;
+            xSemaphoreGive(s_reg_mutex);
+            return ESP_OK;
+        }
+        if (s_entries[type].has_cached_ip &&
+            (is_probing || (now_ms - s_entries[type].last_seen_ms < 45000))) {
             *out_addr = s_entries[type].cached_ip;
             *out_port = desc->default_port;
             xSemaphoreGive(s_reg_mutex);
@@ -536,19 +741,15 @@ esp_err_t device_registry_resolve_address_locked(
 
     // 2. UU TIEN SO 2: Tim kiem trong bang SRP Server hien tai
     if (instance != NULL &&
-        (device_registry_find_locked(instance, desc->srp_label, desc->srp_service, out_addr, out_port) ||
-         device_registry_find_locked(instance, desc->name, desc->srp_service, out_addr, out_port) ||
-         device_registry_find_locked(instance, NULL, desc->srp_service, out_addr, out_port))) {
+        device_registry_find_locked(instance, desc->srp_label, desc->srp_service, out_addr, out_port)) {
 
-        // Cập nhật RAM IP cache
+        // Cập nhật RAM IP cache (KHÔNG làm mới last_seen_ms chỉ từ tra cứu SRP cũ, tránh bật Online ảo sau timeout)
         if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
             bool ip_changed = (!s_entries[type].has_cached_ip ||
                                memcmp(&s_entries[type].cached_ip, out_addr, sizeof(otIp6Address)) != 0);
             s_entries[type].cached_ip = *out_addr;
             s_entries[type].has_cached_ip = true;
-            s_entries[type].last_seen_ms = now_ms;
-
-            if (ip_changed) {
+            if (is_reg && ip_changed) {
                 schedule_or_run_nvs_ip_save(desc->nvs_ip_key, out_addr, esp_ptr_external_ram(&type));
             }
             xSemaphoreGive(s_reg_mutex);
@@ -632,84 +833,13 @@ uint8_t device_registry_count_active_locked(otInstance *instance)
     return count;
 }
 
-bool device_registry_has_cached_device(const char *dev_name)
-{
-    thread_dev_type_t type = device_registry_str_to_type(dev_name);
-    if (type == THREAD_DEV_UNKNOWN) return false;
-    device_registry_init();
-
-    bool has_ip = false;
-    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
-        has_ip = !s_entries[type].deleted_runtime && s_entries[type].has_cached_ip;
-        xSemaphoreGive(s_reg_mutex);
-    }
-    return has_ip;
-}
-
 void device_registry_clear_cache(const char *dev_name)
 {
     device_registry_init();
-    if (dev_name == NULL || strcasecmp(dev_name, "all") == 0) {
-        device_registry_clear_all();
-        return;
-    }
+    if (dev_name == NULL) return;
 
     thread_dev_type_t type = device_registry_str_to_type(dev_name);
     if (type != THREAD_DEV_UNKNOWN) {
         device_registry_set_type_registered(type, false);
-    }
-}
-
-static void nvs_clear_all_namespaces(void) {
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS_UNIFIED, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_all(h);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    if (nvs_open(NVS_NS_LEGACY_1, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_all(h);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    if (nvs_open(NVS_NS_LEGACY_2, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_all(h);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    if (nvs_open(NVS_NS_LEGACY_3, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_all(h);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    ESP_LOGI(TAG, "Cleared ALL device registries & caches from NVS");
-}
-
-static void deferred_nvs_clear_all(void *pvParameter1, uint32_t ulParameter2) {
-    (void)pvParameter1;
-    (void)ulParameter2;
-    nvs_clear_all_namespaces();
-}
-
-void device_registry_clear_all(void)
-{
-    device_registry_init();
-    if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
-        for (int i = 0; i < THREAD_DEV_COUNT; i++) {
-            s_entries[i].registered = false;
-            s_entries[i].deleted_runtime = true;
-            s_entries[i].last_seen_ms = 0;
-            s_entries[i].has_cached_ip = false;
-        }
-        xSemaphoreGive(s_reg_mutex);
-    }
-
-    int stack_marker = 0;
-    if (esp_ptr_external_ram(&stack_marker)) {
-        if (xTimerPendFunctionCall(deferred_nvs_clear_all, NULL, 0, pdMS_TO_TICKS(100)) != pdPASS) {
-            ESP_LOGW(TAG, "xTimerPendFunctionCall failed to defer NVS clear_all");
-        }
-    } else {
-        nvs_clear_all_namespaces();
     }
 }

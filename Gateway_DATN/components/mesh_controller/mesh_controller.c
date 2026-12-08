@@ -36,7 +36,6 @@ static void on_thread_sensor_snapshot(const sensor_client_data_t *data) {
 
     if (data->has_valid_sample && (data->state == SENSOR_STATE_GOOD)) {
         device_registry_record_activity("sensor");
-        thread_commissioner_notify_report_received(COMMISSIONER_DEV_SENSOR);
         if (gateway_state_is_sensor_registered()) {
             gateway_state_set_sensor(data->temperature_c, data->humidity_pct);
             gateway_state_set_single_node_online("sensor", true);
@@ -129,11 +128,19 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
 // Callback nhận bản tin báo cáo trạng thái tự động từ các Node (Heartbeat và State Report)
 static void on_thread_report(const char *payload) {
     if (!payload) return;
+    if (strcmp(payload, "relay:leave") == 0 || strcmp(payload, "dimmer:leave") == 0 ||
+        strcmp(payload, "sensor:leave") == 0) {
+        const char *type = (payload[0] == 'r') ? "relay" :
+                           (payload[0] == 'd') ? "dimmer" : "sensor";
+        gateway_state_set_device_registered(type, false);
+        gateway_state_set_single_node_online(type, false);
+        gateway_state_set_mesh_count(gateway_state_get_active_node_count());
+        return;
+    }
     int64_t now_ms = esp_timer_get_time() / 1000;
 
     if (strncmp(payload, "relay:", 6) == 0) {
         bool on = (payload[6] == '1' || strcasecmp(payload + 6, "ON") == 0);
-        thread_commissioner_notify_report_received(COMMISSIONER_DEV_RELAY);
 
         if (gateway_state_is_relay_registered()) {
             device_registry_record_activity("relay");
@@ -153,7 +160,6 @@ static void on_thread_report(const char *payload) {
         int bri = atoi(payload + 7);
         if (bri < 0) bri = 0;
         if (bri > 100) bri = 100;
-        thread_commissioner_notify_report_received(COMMISSIONER_DEV_DIMMER);
 
         if (gateway_state_is_dimmer_registered()) {
             device_registry_record_activity("dimmer");
@@ -171,7 +177,6 @@ static void on_thread_report(const char *payload) {
         }
     } else if (strcmp(payload, "sensor:hb") == 0 || strcmp(payload, "sensor") == 0) {
         ESP_LOGD(TAG, "Node Sensor heartbeat received");
-        thread_commissioner_notify_report_received(COMMISSIONER_DEV_SENSOR);
         if (gateway_state_is_sensor_registered()) {
             device_registry_record_activity("sensor");
             sensor_client_notify_report_rx(0.0f, 0.0f, false);
@@ -183,7 +188,6 @@ static void on_thread_report(const char *payload) {
         if (sscanf(data_str, "%f,%f", &temp, &hum) == 2 ||
             sscanf(data_str, "temp:%f,hum:%f", &temp, &hum) == 2) {
             ESP_LOGI(TAG, "Node Sensor DHT11 Report received: Temp=%.1f°C, Hum=%.1f%% -> Syncing State & Telemetry", temp, hum);
-            thread_commissioner_notify_report_received(COMMISSIONER_DEV_SENSOR);
             if (gateway_state_is_sensor_registered()) {
                 device_registry_record_activity("sensor");
                 sensor_client_notify_report_rx(temp, hum, true);

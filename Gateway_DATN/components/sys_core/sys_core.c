@@ -32,8 +32,6 @@ static const char *TAG = "sys_core";
 #define PROV_POP "12345678" // Mật khẩu cấu hình (Proof of Possession)
 #endif
 
-#define MAXIMUM_RETRY 5
-
 #ifndef DEFAULT_WIFI_SSID
 #define DEFAULT_WIFI_SSID "YOUR_WIFI_SSID"
 #endif
@@ -48,7 +46,6 @@ static EventGroupHandle_t s_wifi_event_group;
 static int s_retry_num = 0;
 static bool s_is_connected = false;
 static volatile bool s_wifi_connecting = false;
-static bool s_is_provisioned = false;
 static volatile bool s_is_provisioning_mode = false;
 static char s_prov_status_text[64] = "Quét mã QR bằng app ESP SoftAP";
 static TimerHandle_t s_reconnect_timer = NULL;
@@ -155,7 +152,6 @@ static void event_handler(void* arg, esp_event_base_t event_base,
             case WIFI_PROV_CRED_SUCCESS:
                 ESP_LOGI(TAG, "Provisioning successful");
                 set_force_prov_nvs(0);
-                s_is_provisioned = true;
                 snprintf(s_prov_status_text, sizeof(s_prov_status_text), "Kết nối Wi-Fi thành công!");
                 break;
             case WIFI_PROV_END:
@@ -383,7 +379,6 @@ void sys_core_init(void) {
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
         provisioned = true;
     }
-    s_is_provisioned = provisioned;
 
     // Khởi tạo Software Timer kết nối lại Wi-Fi trong nền trước nhánh provisioning
     if (!s_reconnect_timer) {

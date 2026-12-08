@@ -49,6 +49,8 @@ typedef struct {
     otCoapCode          code;
     otError             error;
     int64_t             rx_time_ms;
+    bool                has_peer_addr;
+    otIp6Address        peer_addr;
     uint16_t            payload_len;
     char                payload[SENSOR_PAYLOAD_MAX];
 } sensor_event_t;
@@ -75,7 +77,6 @@ void sensor_client_set_callback(sensor_callback_t cb)
 {
     s_sensor_callback = cb;
 }
-
 static void sensor_publish_event(const sensor_event_t *event)
 {
     if (s_sensor_queue != NULL) {
@@ -89,7 +90,6 @@ static void sensor_response_handler(void *context,
                                     otError result)
 {
     (void)context;
-    (void)message_info;
 
     sensor_event_t event;
     memset(&event, 0, sizeof(event));
@@ -111,6 +111,10 @@ static void sensor_response_handler(void *context,
 
     event.type = SENSOR_EVENT_RESPONSE;
     event.code = otCoapMessageGetCode(message);
+    if (message_info != NULL) {
+        event.peer_addr = message_info->mPeerAddr;
+        event.has_peer_addr = true;
+    }
 
     uint16_t offset = otMessageGetOffset(message);
     uint16_t total = otMessageGetLength(message);
@@ -206,13 +210,21 @@ static void sensor_process_response(const sensor_event_t *event)
         return;
     }
 
-    cJSON *j_temp = cJSON_GetObjectItem(root, "temperature_c");
-    cJSON *j_hum  = cJSON_GetObjectItem(root, "humidity_pct");
-    cJSON *j_seq  = cJSON_GetObjectItem(root, "sample_seq");
-    cJSON *j_ok   = cJSON_GetObjectItem(root, "last_read_ok");
+    cJSON *j_node  = cJSON_GetObjectItem(root, "node_id");
+    cJSON *j_sens  = cJSON_GetObjectItem(root, "sensor");
+    cJSON *j_ready = cJSON_GetObjectItem(root, "ready");
+    cJSON *j_temp  = cJSON_GetObjectItem(root, "temperature_c");
+    cJSON *j_hum   = cJSON_GetObjectItem(root, "humidity_pct");
+    cJSON *j_seq   = cJSON_GetObjectItem(root, "sample_seq");
+    cJSON *j_ok    = cJSON_GetObjectItem(root, "last_read_ok");
     cJSON *j_stale = cJSON_GetObjectItem(root, "stale");
 
-    if (j_temp && cJSON_IsNumber(j_temp) && j_hum && cJSON_IsNumber(j_hum)) {
+    bool valid_identity = (j_node && cJSON_IsString(j_node) && strcmp(j_node->valuestring, SENSOR_NODE_ID) == 0) ||
+                          (j_sens && cJSON_IsString(j_sens) && strcmp(j_sens->valuestring, "DHT11") == 0);
+    bool has_sample = (j_temp && cJSON_IsNumber(j_temp) && j_hum && cJSON_IsNumber(j_hum)) &&
+                      (!j_ready || !cJSON_IsBool(j_ready) || cJSON_IsTrue(j_ready));
+
+    if (has_sample) {
         sensor_client_data_t snap = {0};
         if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
             s_sensor_data.has_valid_sample = true;
@@ -220,6 +232,11 @@ static void sensor_process_response(const sensor_event_t *event)
             s_sensor_data.humidity_pct = (float)j_hum->valuedouble;
             s_sensor_data.sample_seq = (j_seq && cJSON_IsNumber(j_seq)) ? (uint32_t)j_seq->valuedouble : 0;
             s_sensor_data.last_rx_time_ms = event->rx_time_ms;
+            if (event->has_peer_addr) {
+                s_sensor_data.last_coap_response_ms = event->rx_time_ms;
+                s_sensor_data.last_coap_peer = event->peer_addr;
+                s_sensor_data.has_last_coap_peer = true;
+            }
             s_sensor_data.last_read_ok = (j_ok && cJSON_IsBool(j_ok)) ? cJSON_IsTrue(j_ok) : true;
             s_sensor_data.stale = (j_stale && cJSON_IsBool(j_stale)) ? cJSON_IsTrue(j_stale) : false;
             s_sensor_data.state = s_sensor_data.stale ? SENSOR_STATE_STALE : SENSOR_STATE_GOOD;
@@ -228,7 +245,9 @@ static void sensor_process_response(const sensor_event_t *event)
             snap = s_sensor_data;
             xSemaphoreGive(s_sensor_mutex);
         }
-        device_registry_record_activity("sensor");
+        if (device_registry_is_registered("sensor")) {
+            device_registry_record_activity("sensor");
+        }
 
         ESP_LOGI(TAG, "SENSOR_RX: temp=%.1f C, hum=%.1f %%, seq=%" PRIu32,
                  snap.temperature_c, snap.humidity_pct, snap.sample_seq);
@@ -236,6 +255,26 @@ static void sensor_process_response(const sensor_event_t *event)
         if (s_sensor_callback != NULL) {
             s_sensor_callback(&snap);
         }
+    } else if (valid_identity) {
+        // Node Sensor đã phản hồi CoAP 2.05 hợp lệ nhưng cảm biến DHT11 chưa kịp có mẫu đo đầu tiên
+        if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+            s_sensor_data.last_rx_time_ms = event->rx_time_ms;
+            if (event->has_peer_addr) {
+                s_sensor_data.last_coap_response_ms = event->rx_time_ms;
+                s_sensor_data.last_coap_peer = event->peer_addr;
+                s_sensor_data.has_last_coap_peer = true;
+            }
+            if (!s_sensor_data.has_valid_sample) {
+                s_sensor_data.state = SENSOR_STATE_NO_DATA;
+            }
+            snprintf(s_sensor_data.node_id, sizeof(s_sensor_data.node_id), "%s", SENSOR_NODE_ID);
+            s_next_retry_after_ms = 0;
+            xSemaphoreGive(s_sensor_mutex);
+        }
+        if (device_registry_is_registered("sensor")) {
+            device_registry_record_activity("sensor");
+        }
+        ESP_LOGI(TAG, "SENSOR_RX: node '%s' alive (DHT11 warming up, ready=false)", SENSOR_NODE_ID);
     }
 
     cJSON_Delete(root);
@@ -269,7 +308,28 @@ static void sensor_poll_task(void *pvParameters)
     }
 
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(3000)); // Kiểm tra chu kỳ 3 giây để phát hiện nhanh
+        // Chờ sự kiện CoAP trả về tối đa 3 giây: phản hồi tới sẽ xử lý tức thì (0ms trễ)
+        sensor_event_t event;
+        if (xQueueReceive(s_sensor_queue, &event, pdMS_TO_TICKS(3000)) == pdTRUE) {
+            request_pending = false;
+            if (event.type == SENSOR_EVENT_TIMEOUT || event.type == SENSOR_EVENT_ERROR) {
+                if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+                    s_next_retry_after_ms = (esp_timer_get_time() / 1000) + 45000;
+                    xSemaphoreGive(s_sensor_mutex);
+                }
+            }
+            sensor_process_response(&event);
+
+            if (s_snapshot_queue != NULL) {
+                sensor_client_data_t snap = {0};
+                if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
+                    snap = s_sensor_data;
+                    xSemaphoreGive(s_sensor_mutex);
+                }
+                xQueueOverwrite(s_snapshot_queue, &snap);
+            }
+            continue;
+        }
 
         int64_t now_ms = esp_timer_get_time() / 1000;
         if (request_pending && (now_ms - request_sent_ms > 105000)) {
@@ -285,7 +345,7 @@ static void sensor_poll_task(void *pvParameters)
             xSemaphoreGive(s_sensor_mutex);
         }
 
-        // Gửi CoAP GET nếu Node Sensor đã đăng ký VÀ chưa có dữ liệu hoặc quá 20s không có bản tin push
+        // Gửi CoAP GET nếu Node Sensor đã đăng ký VÀ chưa có dữ liệu hoặc quá ngưỡng watchdog không có bản tin push
         if (!request_pending &&
             now_ms >= retry_after_ms &&
             device_registry_is_registered("sensor") &&
@@ -304,27 +364,6 @@ static void sensor_poll_task(void *pvParameters)
                     }
                 }
                 esp_openthread_lock_release();
-            }
-        }
-
-        sensor_event_t event;
-        if (xQueueReceive(s_sensor_queue, &event, pdMS_TO_TICKS(500)) == pdTRUE) {
-            request_pending = false;
-            if (event.type == SENSOR_EVENT_TIMEOUT || event.type == SENSOR_EVENT_ERROR) {
-                if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
-                    s_next_retry_after_ms = (esp_timer_get_time() / 1000) + 45000;
-                    xSemaphoreGive(s_sensor_mutex);
-                }
-            }
-            sensor_process_response(&event);
-
-            if (s_snapshot_queue != NULL) {
-                sensor_client_data_t snap = {0};
-                if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, portMAX_DELAY) == pdTRUE) {
-                    snap = s_sensor_data;
-                    xSemaphoreGive(s_sensor_mutex);
-                }
-                xQueueOverwrite(s_snapshot_queue, &snap);
             }
         }
     }
@@ -390,6 +429,23 @@ esp_err_t sensor_client_get_snapshot(sensor_client_data_t *out)
     return (xQueuePeek(s_snapshot_queue, out, 0) == pdTRUE) ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
+void sensor_client_reset_snapshot(void)
+{
+    sensor_client_data_t empty = {0};
+    empty.state = SENSOR_STATE_NO_DATA;
+    if (s_sensor_mutex && xSemaphoreTake(s_sensor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        s_sensor_data = empty;
+        s_next_retry_after_ms = 0;
+        xSemaphoreGive(s_sensor_mutex);
+    }
+    if (s_snapshot_queue != NULL) {
+        xQueueOverwrite(s_snapshot_queue, &empty);
+    }
+    if (s_sensor_queue != NULL) {
+        xQueueReset(s_sensor_queue);
+    }
+}
+
 void sensor_client_notify_report_rx(float temp, float hum, bool is_data)
 {
     int64_t now_ms = esp_timer_get_time() / 1000;
@@ -416,39 +472,4 @@ void sensor_client_notify_report_rx(float temp, float hum, bool is_data)
     if (s_snapshot_queue != NULL) {
         xQueueOverwrite(s_snapshot_queue, &snap);
     }
-}
-
-esp_err_t sensor_send_unpair(void)
-{
-    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(1000))) {
-        return ESP_ERR_TIMEOUT;
-    }
-    otInstance *instance = esp_openthread_get_instance();
-    if (instance == NULL) {
-        esp_openthread_lock_release();
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    otMessageInfo message_info = {0};
-    if (device_registry_find_sensor_locked(instance, &message_info.mPeerAddr, &message_info.mPeerPort) != ESP_OK) {
-        esp_openthread_lock_release();
-        return ESP_ERR_NOT_FOUND;
-    }
-
-    otMessage *msg = otCoapNewMessage(instance, NULL);
-    if (msg == NULL) {
-        esp_openthread_lock_release();
-        return ESP_ERR_NO_MEM;
-    }
-
-    otCoapMessageInit(msg, OT_COAP_TYPE_CONFIRMABLE, OT_COAP_CODE_POST);
-    otCoapMessageGenerateToken(msg, OT_COAP_DEFAULT_TOKEN_LENGTH);
-    otCoapMessageAppendUriPathOptions(msg, "unpair");
-    otError err = otCoapSendRequest(instance, msg, &message_info, NULL, NULL);
-    if (err != OT_ERROR_NONE) {
-        otMessageFree(msg);
-    }
-    esp_openthread_lock_release();
-    ESP_LOGI(TAG, "Sent CoAP POST /unpair (Confirmable) to Sensor node (err=%d)", (int)err);
-    return (err == OT_ERROR_NONE) ? ESP_OK : ESP_FAIL;
 }

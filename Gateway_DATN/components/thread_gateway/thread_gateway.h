@@ -63,9 +63,11 @@ void thread_gateway_set_report_callback(thread_report_callback_t cb);
 esp_err_t thread_gateway_remove_device(const char *dev_id_str);
 
 /**
- * @brief Xoa sach bang SRP Server (tat/bat lai SRP va dat Key-Lease 120s) de tranh loi Name Conflict (Error 6).
+ * @brief Truc xuat thiet bi ung vien chua duoc phe duyet (khi nguoi dung bam Huy hoac het han cua so ghep noi).
  */
-void thread_gateway_purge_srp_server(void);
+esp_err_t thread_gateway_eject_candidate(commissioner_dev_type_t type,
+                                         const otIp6Address *peer_addr,
+                                         const char *joiner_id);
 
 #ifdef __cplusplus
 }

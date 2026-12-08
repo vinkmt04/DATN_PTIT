@@ -46,6 +46,7 @@ static lv_obj_t *s_lbl_dimmer_val = NULL;
 
 // Tab 1: Empty State & Add Device Card
 static lv_obj_t *s_cont_empty_state = NULL;
+static lv_obj_t *s_lbl_empty_msg = NULL;
 static lv_obj_t *s_card_add_dev = NULL;
 
 // Tab 2 (Môi trường) Widgets - DHT11 Đối xứng (Font 32px Lớn Căn Giữa)
@@ -74,6 +75,7 @@ static lv_obj_t *s_lbl_modal_sub = NULL;
 static lv_obj_t *s_spinner_scan = NULL;
 static lv_obj_t *s_cont_discovered = NULL;
 static lv_obj_t *s_icon_discovered = NULL;
+static lv_obj_t *s_disc_bulb = NULL;
 static lv_obj_t *s_lbl_disc_name = NULL;
 static lv_obj_t *s_lbl_disc_info = NULL;
 static lv_obj_t *s_btn_approve = NULL;
@@ -83,6 +85,7 @@ static lv_obj_t *s_badge_result = NULL;
 static lv_obj_t *s_lbl_badge_icon = NULL;
 static lv_timer_t *s_commissioning_timer = NULL;
 static int s_countdown_val = 60;
+static int64_t s_scan_ui_started_us = 0;
 static bool s_waiting_pairing = false;
 static char s_discovered_id_str[32] = {0};
 
@@ -109,6 +112,7 @@ static bool s_sensor_valid_local = false;
 // Cờ chống vòng lặp phản hồi sự kiện (loopback suppression)
 static bool s_suppress_events = false;
 static bool s_is_dragging_slider = false;
+static int32_t s_dimmer_value_on_press = 0;
 // =============================================================================
 // CẬP NHẬT GIAO DIỆN TRỰC QUAN THIẾT BỊ
 // =============================================================================
@@ -263,11 +267,32 @@ static void update_dimmer_ui(bool is_online, bool is_on, uint8_t brightness) {
 
 static void commissioning_timer_cb(lv_timer_t *tmr) {
     (void)tmr;
+    if (s_waiting_pairing) return;
+    if (!thread_commissioner_is_ready()) {
+        if (s_lbl_modal_countdown) {
+            lv_label_set_text(s_lbl_modal_countdown, "Đang chuẩn bị mạng Thread...");
+        }
+        if (s_lbl_modal_sub) {
+            lv_label_set_text(s_lbl_modal_sub, "Chờ mạng Thread sẵn sàng");
+        }
+        return;
+    }
+    if (s_lbl_modal_sub) {
+        lv_label_set_text(s_lbl_modal_sub, "Nhấn giữ nút cấu hình...");
+    }
     s_countdown_val--;
     if (s_countdown_val <= 0) {
         thread_commissioner_stop();
+        s_discovered_id_str[0] = '\0';
+        if (s_cont_discovered) {
+            lv_obj_add_flag(s_cont_discovered, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (s_lbl_modal_title) {
+            lv_label_set_text(s_lbl_modal_title, "Thêm thiết bị Thread");
+        }
         if (s_lbl_modal_countdown) {
             lv_label_set_text(s_lbl_modal_countdown, "Hết thời gian quét");
+            lv_obj_clear_flag(s_lbl_modal_countdown, LV_OBJ_FLAG_HIDDEN);
         }
         if (s_spinner_scan) {
             lv_obj_add_flag(s_spinner_scan, LV_OBJ_FLAG_HIDDEN);
@@ -330,11 +355,12 @@ static void open_commissioning_modal(void) {
 
     s_waiting_pairing = false;
     s_countdown_val = 60;
+    s_scan_ui_started_us = esp_timer_get_time();
     lv_label_set_text(s_lbl_modal_title, "Thêm thiết bị Thread");
     lv_obj_set_style_text_color(s_lbl_modal_title, UI_COLOR_TEXT_MAIN, 0);
 
-    lv_label_set_text(s_lbl_modal_countdown, "Đang tìm thiết bị... 60s");
-    lv_label_set_text(s_lbl_modal_sub, "Nhấn giữ nút cấu hình...");
+    lv_label_set_text(s_lbl_modal_countdown, "Đang chuẩn bị mạng Thread...");
+    lv_label_set_text(s_lbl_modal_sub, "Chờ mạng Thread sẵn sàng");
     lv_obj_set_style_text_color(s_lbl_modal_sub, UI_COLOR_TEXT_MUTED, 0);
 
     if (s_badge_result) lv_obj_add_flag(s_badge_result, LV_OBJ_FLAG_HIDDEN);
@@ -360,19 +386,53 @@ static void open_commissioning_modal(void) {
     }
     s_commissioning_timer = lv_timer_create(commissioning_timer_cb, 1000, NULL);
 
-    thread_commissioner_start_scan(60);
-    ESP_LOGI(TAG, "UI: Bật Commissioner tìm kiếm thiết bị Thread trong 60s");
+    esp_err_t scan_err = thread_commissioner_start_scan(60);
+    if (scan_err != ESP_OK) {
+        ui_screen_dashboard_on_pairing_result(false, NULL);
+        ESP_LOGE(TAG, "Cannot start Thread pairing scan: %s", esp_err_to_name(scan_err));
+        return;
+    }
+    ESP_LOGI(TAG, "UI: Đã yêu cầu bật Commissioner; chờ quyền Joiner xuất hiện trong Thread Network Data trước khi đếm 60s");
 }
 
 static void btn_modal_cancel_event_cb(lv_event_t *e) {
     (void)e;
     static int64_t s_last_modal_cancel_us = 0;
     if (!ui_btn_debounce_ready(&s_last_modal_cancel_us, 350000LL)) return;
+    ESP_LOGI(TAG, "[PAIR_UI_CANCEL] elapsed_ms=%lld waiting_pairing=%d",
+             (long long)((esp_timer_get_time() - s_scan_ui_started_us) / 1000),
+             (int)s_waiting_pairing);
     ui_display_swallow_touch_until_release();
     close_commissioning_modal();
 }
 
 void ui_screen_dashboard_on_pairing_result(bool success, const char *dev_type_str) {
+    // Luôn đồng bộ trạng thái Gateway State Manager và Dashboard TRƯỚC khi kiểm tra modal ẩn/hiện
+    if (success && dev_type_str != NULL) {
+        gateway_state_set_device_registered(dev_type_str, true);
+        gateway_state_set_single_node_online(dev_type_str, true);
+        if (strstr(dev_type_str, "relay") != NULL) {
+            actuator_snapshot_t snap = {0};
+            if (actuator_get_snapshot(ACTUATOR_RELAY, &snap) == ESP_OK && snap.has_confirmed_value) {
+                gateway_state_set_relay(snap.confirmed_value != 0);
+            }
+        } else if (strstr(dev_type_str, "dimmer") != NULL) {
+            actuator_snapshot_t snap = {0};
+            if (actuator_get_snapshot(ACTUATOR_DIMMER, &snap) == ESP_OK && snap.has_confirmed_value) {
+                gateway_state_set_dimmer(snap.confirmed_value > 0, (uint8_t)snap.confirmed_value);
+            }
+        } else if (strstr(dev_type_str, "sensor") != NULL) {
+            sensor_client_data_t s_snap = {0};
+            if (sensor_client_get_snapshot(&s_snap) == ESP_OK && s_snap.has_valid_sample) {
+                gateway_state_set_sensor(s_snap.temperature_c, s_snap.humidity_pct);
+            }
+        }
+        gateway_state_set_mesh_count(gateway_state_get_active_node_count());
+        gateway_device_state_t cur_st;
+        gateway_state_get(&cur_st);
+        ui_screen_dashboard_update_state(&cur_st);
+    }
+
     if (!s_modal_backdrop || lv_obj_has_flag(s_modal_backdrop, LV_OBJ_FLAG_HIDDEN)) {
         return;
     }
@@ -389,16 +449,6 @@ void ui_screen_dashboard_on_pairing_result(bool success, const char *dev_type_st
     if (s_lbl_modal_sub) lv_obj_clear_flag(s_lbl_modal_sub, LV_OBJ_FLAG_HIDDEN);
 
     if (success) {
-        if (dev_type_str != NULL) {
-            gateway_state_set_device_registered(dev_type_str, true);
-            gateway_state_set_single_node_online(dev_type_str, true);
-        }
-
-        // Đồng bộ trạng thái và hiển thị ngay thẻ thiết bị ngầm dưới modal
-        gateway_device_state_t cur_st;
-        gateway_state_get(&cur_st);
-        ui_screen_dashboard_update_state(&cur_st);
-
         if (s_badge_result) {
             lv_obj_set_style_bg_color(s_badge_result, UI_COLOR_ACCENT_GREEN, 0);
             lv_obj_clear_flag(s_badge_result, LV_OBJ_FLAG_HIDDEN);
@@ -411,7 +461,13 @@ void ui_screen_dashboard_on_pairing_result(bool success, const char *dev_type_st
             lv_obj_set_style_text_color(s_lbl_modal_title, UI_COLOR_ACCENT_GREEN, 0);
         }
         if (s_lbl_modal_sub) {
-            lv_label_set_text(s_lbl_modal_sub, "Thiết bị đã kết nối an toàn");
+            const char *friendly = "Thiết bị đã kết nối thành công";
+            if (dev_type_str != NULL) {
+                if (strstr(dev_type_str, "relay") != NULL) friendly = "Đã thêm công tắc thành công";
+                else if (strstr(dev_type_str, "dimmer") != NULL) friendly = "Đã thêm dimmer thành công";
+                else if (strstr(dev_type_str, "sensor") != NULL) friendly = "Đã thêm cảm biến thành công";
+            }
+            lv_label_set_text(s_lbl_modal_sub, friendly);
             lv_obj_set_style_text_color(s_lbl_modal_sub, UI_COLOR_TEXT_MAIN, 0);
         }
         if (s_btn_modal_cancel) {
@@ -461,7 +517,10 @@ static void btn_approve_event_cb(lv_event_t *e) {
     ui_display_swallow_touch_until_release();
 
     ESP_LOGI(TAG, "UI: Người dùng chấp nhận thiết bị: '%s'", s_discovered_id_str);
-    thread_commissioner_approve_device(s_discovered_id_str);
+    if (thread_commissioner_approve_device(s_discovered_id_str) != ESP_OK) {
+        ui_screen_dashboard_on_pairing_result(false, NULL);
+        return;
+    }
 
     s_waiting_pairing = true;
 
@@ -522,7 +581,7 @@ void ui_screen_dashboard_on_device_discovered(commissioner_dev_type_t type, cons
         snprintf(title_buf, sizeof(title_buf), "Công tắc Relay");
         snprintf(info_buf, sizeof(info_buf), "ID: ...%s • %ddBm", short_id, rssi);
     } else if (type == COMMISSIONER_DEV_DIMMER) {
-        icon_symbol = LV_SYMBOL_EYE_OPEN;
+        icon_symbol = LV_SYMBOL_CHARGE;
         snprintf(title_buf, sizeof(title_buf), "Đèn Dimmer");
         snprintf(info_buf, sizeof(info_buf), "ID: ...%s • %ddBm", short_id, rssi);
     } else if (type == COMMISSIONER_DEV_SENSOR) {
@@ -534,7 +593,14 @@ void ui_screen_dashboard_on_device_discovered(commissioner_dev_type_t type, cons
         snprintf(info_buf, sizeof(info_buf), "MAC: ...%s • %ddBm", short_id, rssi);
     }
 
-    lv_label_set_text(s_icon_discovered, icon_symbol);
+    if (type == COMMISSIONER_DEV_DIMMER && s_disc_bulb != NULL) {
+        lv_obj_add_flag(s_icon_discovered, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_disc_bulb, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        if (s_disc_bulb != NULL) lv_obj_add_flag(s_disc_bulb, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_icon_discovered, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(s_icon_discovered, icon_symbol);
+    }
     lv_label_set_text(s_lbl_disc_name, title_buf);
     lv_label_set_text(s_lbl_disc_info, info_buf);
 
@@ -641,7 +707,8 @@ static void btn_del_confirm_cb(lv_event_t *e) {
             gateway_state_set_device_registered("sensor", false);
             gateway_state_set_single_node_online("sensor", false);
         }
-        // Cập nhật lại giao diện ngay lập tức
+        // Cập nhật lại giao diện và bộ đếm nút ngay lập tức
+        gateway_state_set_mesh_count(gateway_state_get_active_node_count());
         gateway_device_state_t cur_st;
         gateway_state_get(&cur_st);
         ui_screen_dashboard_update_state(&cur_st);
@@ -764,8 +831,21 @@ static void dimmer_slider_event_cb(lv_event_t *e) {
         return;
     }
     if (s_suppress_events) return;
+    if (code == LV_EVENT_PRESS_LOST) {
+        // A scroll or another object took the touch. Do not send a partial value.
+        if (s_is_dragging_slider) {
+            s_is_dragging_slider = false;
+            s_dimmer_optimistic_until_us = 0;
+            gateway_device_state_t state;
+            gateway_state_get(&state);
+            s_dimmer_state_local = state.dimmer_on;
+            s_dimmer_bri_local = state.dimmer_brightness;
+            update_dimmer_ui(state.dimmer_node_online, state.dimmer_on, state.dimmer_brightness);
+        }
+        return;
+    }
     if (!s_dimmer_online_local) {
-        // Khóa slider khi Dimmer offline
+        s_is_dragging_slider = false;
         return;
     }
     int32_t val = lv_slider_get_value(slider);
@@ -774,6 +854,7 @@ static void dimmer_slider_event_cb(lv_event_t *e) {
 
     if (code == LV_EVENT_PRESSED) {
         s_is_dragging_slider = true;
+        s_dimmer_value_on_press = val;
         s_dimmer_optimistic_until_us = now_us + 2500000LL;
     } else if (code == LV_EVENT_VALUE_CHANGED) {
         s_is_dragging_slider = true;
@@ -783,11 +864,15 @@ static void dimmer_slider_event_cb(lv_event_t *e) {
             s_dimmer_bri_local = (uint8_t)val;
         }
         update_dimmer_ui(s_dimmer_online_local, is_on, (uint8_t)val);
-    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+    } else if (code == LV_EVENT_RELEASED && s_is_dragging_slider) {
         s_is_dragging_slider = false;
-        s_dimmer_optimistic_until_us = now_us + 2500000LL;
-        ESP_LOGI(TAG, "Touch UI: Thả thanh trượt Đèn -> %u%%", (unsigned)val);
-        mesh_controller_set_dimmer(is_on, (uint8_t)val);
+        if (val != s_dimmer_value_on_press) {
+            s_dimmer_optimistic_until_us = now_us + 2500000LL;
+            ESP_LOGI(TAG, "Touch UI: Thả thanh trượt Đèn -> %u%%", (unsigned)val);
+            mesh_controller_set_dimmer(is_on, (uint8_t)val);
+        } else {
+            s_dimmer_optimistic_until_us = 0;
+        }
     }
 }
 
@@ -895,6 +980,8 @@ lv_obj_t* ui_screen_dashboard_init(void) {
 
     s_screen_dash = lv_obj_create(NULL);
     lv_obj_set_style_bg_color(s_screen_dash, UI_COLOR_BG, 0);
+    lv_obj_set_style_pad_all(s_screen_dash, 0, 0);
+    lv_obj_set_style_radius(s_screen_dash, 0, 0);
     lv_obj_clear_flag(s_screen_dash, LV_OBJ_FLAG_SCROLLABLE);
 
     // =========================================================================
@@ -1031,12 +1118,12 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_text_color(icon_home, UI_COLOR_ACCENT_BLUE, 0);
     lv_label_set_text(icon_home, LV_SYMBOL_HOME);
 
-    lv_obj_t *lbl_empty_msg = lv_label_create(s_cont_empty_state);
-    lv_obj_align(lbl_empty_msg, LV_ALIGN_CENTER, 0, 5);
-    lv_obj_set_style_text_font(lbl_empty_msg, &ui_font_vn_14, 0);
-    lv_obj_set_style_text_color(lbl_empty_msg, UI_COLOR_TEXT_MUTED, 0);
-    lv_obj_set_style_text_align(lbl_empty_msg, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(lbl_empty_msg, "Chưa có thiết bị trong mạng Thread");
+    s_lbl_empty_msg = lv_label_create(s_cont_empty_state);
+    lv_obj_align(s_lbl_empty_msg, LV_ALIGN_CENTER, 0, 5);
+    lv_obj_set_style_text_font(s_lbl_empty_msg, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(s_lbl_empty_msg, UI_COLOR_TEXT_MUTED, 0);
+    lv_obj_set_style_text_align(s_lbl_empty_msg, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(s_lbl_empty_msg, "Chưa có thiết bị trong mạng Thread");
 
     lv_obj_t *btn_empty_add = lv_btn_create(s_cont_empty_state);
     lv_obj_set_size(btn_empty_add, 160, 36);
@@ -1051,10 +1138,10 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_text_font(lbl_btn_empty, &ui_font_vn_14, 0);
     lv_label_set_text(lbl_btn_empty, "+ Thêm thiết bị");
 
-    // ==================== Card 1: Công tắc (Trái) ====================
+    // Card công tắc ở vị trí thứ hai khi cả hai thiết bị có mặt.
     s_card_relay = lv_obj_create(s_tab_devices);
-    lv_obj_set_size(s_card_relay, 144, 120);
-    lv_obj_align(s_card_relay, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_size(s_card_relay, 144, 136);
+    lv_obj_align(s_card_relay, LV_ALIGN_TOP_RIGHT, 0, 0);
     lv_obj_set_style_bg_color(s_card_relay, UI_COLOR_CARD_BG, 0);
     lv_obj_set_style_border_color(s_card_relay, UI_COLOR_CARD_BORDER, 0);
     lv_obj_set_style_border_width(s_card_relay, 1, 0);
@@ -1096,10 +1183,10 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_text_color(s_lbl_relay_title, UI_COLOR_TEXT_MAIN, 0);
     lv_label_set_text(s_lbl_relay_title, "Công tắc");
 
-    // ==================== Card 2: Đèn chiếu sáng (Phải) ====================
+    // Card đèn ở vị trí đầu; thanh dimming tránh vùng nút AI bên phải.
     s_card_dimmer = lv_obj_create(s_tab_devices);
-    lv_obj_set_size(s_card_dimmer, 144, 120);
-    lv_obj_align(s_card_dimmer, LV_ALIGN_TOP_RIGHT, 0, 0);
+    lv_obj_set_size(s_card_dimmer, 144, 136);
+    lv_obj_align(s_card_dimmer, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_set_style_bg_color(s_card_dimmer, UI_COLOR_CARD_BG, 0);
     lv_obj_set_style_border_color(s_card_dimmer, UI_COLOR_CARD_BORDER, 0);
     lv_obj_set_style_border_width(s_card_dimmer, 1, 0);
@@ -1166,6 +1253,8 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_border_width(s_slider_dimmer, 1, LV_PART_KNOB);
     lv_obj_set_style_pad_all(s_slider_dimmer, 5, LV_PART_KNOB);
     lv_obj_set_ext_click_area(s_slider_dimmer, 10);
+    // A small vertical finger drift must not scroll the parent tab mid-drag.
+    lv_obj_clear_flag(s_slider_dimmer, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
     lv_obj_add_event_cb(s_slider_dimmer, dimmer_slider_event_cb, LV_EVENT_ALL, NULL);
 
     // ==================== Card 3: Nút '+' đã được chuyển lên thanh Header ====================
@@ -1400,6 +1489,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     s_modal_backdrop = lv_obj_create(s_screen_dash);
     lv_obj_set_size(s_modal_backdrop, UI_LCD_H_RES, UI_LCD_V_RES);
     lv_obj_center(s_modal_backdrop);
+    lv_obj_set_style_radius(s_modal_backdrop, 0, 0);
     lv_obj_set_style_bg_color(s_modal_backdrop, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_modal_backdrop, LV_OPA_70, 0);
     lv_obj_set_style_border_width(s_modal_backdrop, 0, 0);
@@ -1451,7 +1541,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_align(s_lbl_modal_countdown, LV_ALIGN_CENTER, 0, 10);
     lv_obj_set_style_text_font(s_lbl_modal_countdown, &ui_font_vn_14, 0);
     lv_obj_set_style_text_color(s_lbl_modal_countdown, UI_COLOR_TEXT_MAIN, 0);
-    lv_label_set_text(s_lbl_modal_countdown, "Đang tìm thiết bị... 60s");
+    lv_label_set_text(s_lbl_modal_countdown, "Đang chuẩn bị mạng Thread...");
 
     s_lbl_modal_sub = lv_label_create(s_modal_box);
     lv_obj_align(s_lbl_modal_sub, LV_ALIGN_CENTER, 0, 28);
@@ -1460,7 +1550,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_text_align(s_lbl_modal_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_lbl_modal_sub, &ui_font_vn_14, 0);
     lv_obj_set_style_text_color(s_lbl_modal_sub, UI_COLOR_TEXT_MUTED, 0);
-    lv_label_set_text(s_lbl_modal_sub, "Nhấn giữ nút cấu hình...");
+    lv_label_set_text(s_lbl_modal_sub, "Chờ mạng Thread sẵn sàng");
 
     // Vùng Discovered Device Card (Hiện khi phát hiện thiết bị chờ duyệt)
     s_cont_discovered = lv_obj_create(s_modal_box);
@@ -1479,6 +1569,35 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_set_style_text_font(s_icon_discovered, &lv_font_montserrat_24, 0);
     lv_obj_set_style_text_color(s_icon_discovered, UI_COLOR_ACCENT_BLUE, 0);
     lv_label_set_text(s_icon_discovered, LV_SYMBOL_SETTINGS);
+
+    // Biểu tượng bóng đèn cho thẻ phát hiện Đèn Dimmer (thay cho icon con mắt)
+    s_disc_bulb = lv_obj_create(s_cont_discovered);
+    lv_obj_set_size(s_disc_bulb, 26, 26);
+    lv_obj_align(s_disc_bulb, LV_ALIGN_LEFT_MID, 2, 0);
+    lv_obj_set_style_bg_opa(s_disc_bulb, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_disc_bulb, 0, 0);
+    lv_obj_set_style_pad_all(s_disc_bulb, 0, 0);
+    lv_obj_clear_flag(s_disc_bulb, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(s_disc_bulb, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_disc_bulb, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *disc_bulb_head = lv_obj_create(s_disc_bulb);
+    lv_obj_set_size(disc_bulb_head, 16, 16);
+    lv_obj_align(disc_bulb_head, LV_ALIGN_CENTER, 0, -3);
+    lv_obj_set_style_radius(disc_bulb_head, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(disc_bulb_head, lv_color_hex(0xF59E0B), 0);
+    lv_obj_set_style_border_width(disc_bulb_head, 0, 0);
+    lv_obj_clear_flag(disc_bulb_head, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(disc_bulb_head, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *disc_bulb_base = lv_obj_create(s_disc_bulb);
+    lv_obj_set_size(disc_bulb_base, 8, 5);
+    lv_obj_align(disc_bulb_base, LV_ALIGN_CENTER, 0, 7);
+    lv_obj_set_style_radius(disc_bulb_base, 2, 0);
+    lv_obj_set_style_bg_color(disc_bulb_base, lv_color_hex(0x6B7280), 0);
+    lv_obj_set_style_border_width(disc_bulb_base, 0, 0);
+    lv_obj_clear_flag(disc_bulb_base, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(disc_bulb_base, LV_OBJ_FLAG_CLICKABLE);
 
     s_lbl_disc_name = lv_label_create(s_cont_discovered);
     lv_obj_align(s_lbl_disc_name, LV_ALIGN_TOP_LEFT, 36, 4);
@@ -1532,6 +1651,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     s_modal_del_backdrop = lv_obj_create(s_screen_dash);
     lv_obj_set_size(s_modal_del_backdrop, UI_LCD_H_RES, UI_LCD_V_RES);
     lv_obj_center(s_modal_del_backdrop);
+    lv_obj_set_style_radius(s_modal_del_backdrop, 0, 0);
     lv_obj_set_style_bg_color(s_modal_del_backdrop, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_modal_del_backdrop, LV_OPA_70, 0);
     lv_obj_set_style_border_width(s_modal_del_backdrop, 0, 0);
@@ -1595,6 +1715,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     s_modal_wifi_backdrop = lv_obj_create(s_screen_dash);
     lv_obj_set_size(s_modal_wifi_backdrop, UI_LCD_H_RES, UI_LCD_V_RES);
     lv_obj_center(s_modal_wifi_backdrop);
+    lv_obj_set_style_radius(s_modal_wifi_backdrop, 0, 0);
     lv_obj_set_style_bg_color(s_modal_wifi_backdrop, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_modal_wifi_backdrop, LV_OPA_70, 0);
     lv_obj_set_style_border_width(s_modal_wifi_backdrop, 0, 0);
@@ -1696,7 +1817,7 @@ void ui_screen_dashboard_update_state(const gateway_device_state_t *state) {
     if (now_us >= s_relay_optimistic_until_us) {
         s_relay_state_local = state->relay_on;
     }
-    if (now_us >= s_dimmer_optimistic_until_us) {
+    if (!s_is_dragging_slider && now_us >= s_dimmer_optimistic_until_us) {
         s_dimmer_state_local = state->dimmer_on;
         s_dimmer_bri_local = state->dimmer_brightness;
     }
@@ -1707,7 +1828,13 @@ void ui_screen_dashboard_update_state(const gateway_device_state_t *state) {
     bool has_dimmer = state->dimmer_registered;
 
     if (!has_relay && !has_dimmer) {
-        // Chưa có thiết bị nào -> Hiển thị Empty State
+        // Chưa có thiết bị điều khiển -> Hiển thị Empty State (nói rõ nếu chỉ có Sensor đã ghép nối để khớp bộ đếm Mạng: X/Y)
+        if (s_lbl_empty_msg) {
+            lv_label_set_text(s_lbl_empty_msg,
+                              state->sensor_registered
+                                  ? "Đã kết nối: Cảm biến DHT11\n(Xem ở tab Môi trường)"
+                                  : "Chưa có thiết bị trong mạng Thread");
+        }
         lv_obj_clear_flag(s_cont_empty_state, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_card_relay, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_card_dimmer, LV_OBJ_FLAG_HIDDEN);
@@ -1716,8 +1843,8 @@ void ui_screen_dashboard_update_state(const gateway_device_state_t *state) {
         lv_obj_add_flag(s_cont_empty_state, LV_OBJ_FLAG_HIDDEN);
 
         if (has_relay && has_dimmer) {
-            place_card_in_grid_slot(s_card_relay, 0);
-            place_card_in_grid_slot(s_card_dimmer, 1);
+            place_card_in_grid_slot(s_card_dimmer, 0);
+            place_card_in_grid_slot(s_card_relay, 1);
         } else if (has_relay) {
             place_card_in_grid_slot(s_card_relay, 0);
             lv_obj_add_flag(s_card_dimmer, LV_OBJ_FLAG_HIDDEN);
@@ -1738,15 +1865,27 @@ void ui_screen_dashboard_update_state(const gateway_device_state_t *state) {
     if (state->sensor_registered && s_sensor_valid_local) {
         lv_obj_set_style_opa(s_card_temp, LV_OPA_COVER, 0);
         lv_obj_set_style_opa(s_card_hum, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(s_card_temp, UI_COLOR_ACCENT_ORANGE, 0);
+        lv_obj_set_style_border_color(s_card_hum, UI_COLOR_ACCENT_BLUE, 0);
 
         char t_buf[24], h_buf[24];
         snprintf(t_buf, sizeof(t_buf), "%.1f °C", state->temperature);
         snprintf(h_buf, sizeof(h_buf), "%.0f %%", state->humidity);
         lv_label_set_text(s_lbl_temp_val, t_buf);
         lv_label_set_text(s_lbl_hum_val, h_buf);
+    } else if (state->sensor_registered) {
+        // Cảm biến ĐÃ ĐĂNG KÝ nhưng chưa có mẫu mới hoặc vừa ngoại tuyến: phân biệt rõ viền thẻ với trạng thái chưa đăng ký
+        lv_obj_set_style_opa(s_card_temp, state->sensor_node_online ? LV_OPA_COVER : LV_OPA_70, 0);
+        lv_obj_set_style_opa(s_card_hum, state->sensor_node_online ? LV_OPA_COVER : LV_OPA_70, 0);
+        lv_obj_set_style_border_color(s_card_temp, state->sensor_node_online ? UI_COLOR_ACCENT_ORANGE : UI_COLOR_TEXT_MUTED, 0);
+        lv_obj_set_style_border_color(s_card_hum, state->sensor_node_online ? UI_COLOR_ACCENT_BLUE : UI_COLOR_TEXT_MUTED, 0);
+        lv_label_set_text(s_lbl_temp_val, "--.- °C");
+        lv_label_set_text(s_lbl_hum_val, "-- %");
     } else {
         lv_obj_set_style_opa(s_card_temp, LV_OPA_60, 0);
         lv_obj_set_style_opa(s_card_hum, LV_OPA_60, 0);
+        lv_obj_set_style_border_color(s_card_temp, UI_COLOR_CARD_BORDER, 0);
+        lv_obj_set_style_border_color(s_card_hum, UI_COLOR_CARD_BORDER, 0);
         lv_label_set_text(s_lbl_temp_val, "--.- °C");
         lv_label_set_text(s_lbl_hum_val, "-- %");
     }
