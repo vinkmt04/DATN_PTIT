@@ -61,6 +61,7 @@ static lv_obj_t *s_toast_env = NULL;
 static lv_timer_t *s_toast_timer = NULL;
 
 // Tab 3 (Hệ thống) Widgets
+static lv_obj_t *s_lbl_sys_wifi = NULL;
 static lv_obj_t *s_lbl_sys_ip = NULL;
 static lv_obj_t *s_lbl_sys_cloud = NULL;
 static lv_obj_t *s_lbl_sys_mesh = NULL;
@@ -1371,37 +1372,45 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     // TAB 3: HỆ THỐNG
     // -------------------------------------------------------------------------
     lv_obj_t *card_sys = lv_obj_create(tab_system);
-    lv_obj_set_size(card_sys, 300, 144);
+    lv_obj_set_size(card_sys, 302, 154);
     lv_obj_align(card_sys, LV_ALIGN_CENTER, 0, 0);
     lv_obj_set_style_bg_color(card_sys, UI_COLOR_CARD_BG, 0);
     lv_obj_set_style_border_color(card_sys, UI_COLOR_CARD_BORDER, 0);
     lv_obj_set_style_border_width(card_sys, 1, 0);
     lv_obj_set_style_radius(card_sys, UI_RADIUS_CARD, 0);
-    lv_obj_set_style_pad_all(card_sys, 8, 0);
+    lv_obj_set_style_pad_all(card_sys, 7, 0);
     lv_obj_clear_flag(card_sys, LV_OBJ_FLAG_SCROLLABLE);
 
+    s_lbl_sys_wifi = lv_label_create(card_sys);
+    lv_obj_set_width(s_lbl_sys_wifi, 280);
+    lv_label_set_long_mode(s_lbl_sys_wifi, LV_LABEL_LONG_DOT);
+    lv_obj_align(s_lbl_sys_wifi, LV_ALIGN_TOP_LEFT, 4, 0);
+    lv_obj_set_style_text_font(s_lbl_sys_wifi, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(s_lbl_sys_wifi, UI_COLOR_ACCENT_RED, 0);
+    lv_label_set_text(s_lbl_sys_wifi, "Wi-Fi: Ngoại tuyến");
+
     s_lbl_sys_ip = lv_label_create(card_sys);
-    lv_obj_align(s_lbl_sys_ip, LV_ALIGN_TOP_LEFT, 4, 0);
+    lv_obj_align(s_lbl_sys_ip, LV_ALIGN_TOP_LEFT, 4, 19);
     lv_obj_set_style_text_font(s_lbl_sys_ip, &ui_font_vn_14, 0);
     lv_label_set_text(s_lbl_sys_ip, "IP: 192.168.?.?");
 
     s_lbl_sys_cloud = lv_label_create(card_sys);
-    lv_obj_align(s_lbl_sys_cloud, LV_ALIGN_TOP_LEFT, 4, 20);
+    lv_obj_align(s_lbl_sys_cloud, LV_ALIGN_TOP_LEFT, 4, 38);
     lv_obj_set_style_text_font(s_lbl_sys_cloud, &ui_font_vn_14, 0);
-    lv_label_set_text(s_lbl_sys_cloud, "ThingsBoard: Đã kết nối");
+    lv_label_set_text(s_lbl_sys_cloud, "ThingsBoard: Ngoại tuyến");
 
     s_lbl_sys_mesh = lv_label_create(card_sys);
-    lv_obj_align(s_lbl_sys_mesh, LV_ALIGN_TOP_LEFT, 4, 40);
+    lv_obj_align(s_lbl_sys_mesh, LV_ALIGN_TOP_LEFT, 4, 57);
     lv_obj_set_style_text_font(s_lbl_sys_mesh, &ui_font_vn_14, 0);
     lv_label_set_text(s_lbl_sys_mesh, "Mạng Thread: 0 nút");
 
     lv_obj_t *lbl_vfb = lv_label_create(card_sys);
-    lv_obj_align(lbl_vfb, LV_ALIGN_TOP_LEFT, 4, 62);
+    lv_obj_align(lbl_vfb, LV_ALIGN_TOP_LEFT, 4, 78);
     lv_obj_set_style_text_font(lbl_vfb, &ui_font_vn_14, 0);
     lv_label_set_text(lbl_vfb, "Phản hồi lệnh:");
 
     s_sw_tool_vfb = lv_switch_create(card_sys);
-    lv_obj_set_size(s_sw_tool_vfb, 46, 26);
+    lv_obj_set_size(s_sw_tool_vfb, 44, 24);
     lv_obj_align_to(s_sw_tool_vfb, lbl_vfb, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
     lv_obj_set_style_bg_color(s_sw_tool_vfb, UI_COLOR_ACCENT_BLUE, LV_PART_INDICATOR | LV_STATE_CHECKED);
     lv_obj_set_ext_click_area(s_sw_tool_vfb, 10);
@@ -1411,7 +1420,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     lv_obj_add_event_cb(s_sw_tool_vfb, sw_tool_vfb_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
     lv_obj_t *btn_softap = lv_btn_create(card_sys);
-    lv_obj_set_size(btn_softap, 120, 34);
+    lv_obj_set_size(btn_softap, 120, 32);
     lv_obj_align(btn_softap, LV_ALIGN_BOTTOM_LEFT, 4, 0);
     lv_obj_set_style_bg_color(btn_softap, UI_COLOR_ACCENT_BLUE, 0);
     lv_obj_set_style_radius(btn_softap, UI_RADIUS_BUTTON, 0);
@@ -1925,7 +1934,7 @@ void ui_screen_dashboard_update_time(const struct tm *timeinfo) {
     lv_label_set_text(s_lbl_header_time, time_str);
 }
 
-void ui_screen_dashboard_update_network(bool wifi_ok, const char *ip_str, int8_t rssi, bool cloud_ok) {
+void ui_screen_dashboard_update_network(bool wifi_ok, const char *ssid_str, const char *ip_str, int8_t rssi, bool cloud_ok) {
     if (s_icon_header_wifi && s_slash_header_wifi) {
         if (wifi_ok) {
             lv_obj_set_style_text_color(s_icon_header_wifi, UI_COLOR_ACCENT_BLUE, 0);
@@ -1944,9 +1953,20 @@ void ui_screen_dashboard_update_network(bool wifi_ok, const char *ip_str, int8_t
             }
         }
     }
+    if (s_lbl_sys_wifi) {
+        if (wifi_ok && ssid_str && ssid_str[0] != '\0') {
+            char wifi_buf[64];
+            snprintf(wifi_buf, sizeof(wifi_buf), "Wi-Fi: %s", ssid_str);
+            lv_label_set_text(s_lbl_sys_wifi, wifi_buf);
+            lv_obj_set_style_text_color(s_lbl_sys_wifi, UI_COLOR_ACCENT_BLUE, 0);
+        } else {
+            lv_label_set_text(s_lbl_sys_wifi, "Wi-Fi: Ngoại tuyến");
+            lv_obj_set_style_text_color(s_lbl_sys_wifi, UI_COLOR_ACCENT_RED, 0);
+        }
+    }
     if (s_lbl_sys_ip && ip_str) {
         char ip_buf[36];
-        snprintf(ip_buf, sizeof(ip_buf), "IP: %s", ip_str);
+        snprintf(ip_buf, sizeof(ip_buf), "IP: %s", wifi_ok ? ip_str : "---");
         lv_label_set_text(s_lbl_sys_ip, ip_buf);
     }
     if (s_lbl_sys_cloud) {

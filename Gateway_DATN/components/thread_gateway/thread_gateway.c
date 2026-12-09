@@ -397,10 +397,10 @@ static void ot_task_worker(void *aContext)
             .mMinLease    = 30,
             .mMaxLease    = 7200,
             .mMinKeyLease = 30,
-            .mMaxKeyLease = 120, // 2 phut max key lease phong ngua Name Conflict Error 6
+            .mMaxKeyLease = 45, // Giu Key-Lease ngan (30-45s) de du phong khi node reset mat nguon ngoai vung song
         };
         otSrpServerSetLeaseConfig(instance, &lease_cfg);
-        ESP_LOGI(TAG, "OpenThread SRP Server enabled on port %u (Key-Lease: 30-120s)", (unsigned)otSrpServerGetPort(instance));
+        ESP_LOGI(TAG, "OpenThread SRP Server enabled on port %u (Key-Lease: 30-45s)", (unsigned)otSrpServerGetPort(instance));
 
         otBorderAgentSetEnabled(instance, true);
         ESP_LOGI(TAG, "OpenThread Border Agent enabled (UDP port %u)", (unsigned)otBorderAgentGetUdpPort(instance));
@@ -549,6 +549,23 @@ esp_err_t thread_gateway_set_dimmer(uint8_t brightness)
         return ESP_ERR_INVALID_STATE;
     }
     return actuator_set_brightness((int)brightness);
+}
+
+bool thread_gateway_is_attached(void)
+{
+    if (!s_rcp_connected) {
+        return false;
+    }
+    bool attached = false;
+    if (esp_openthread_lock_acquire(pdMS_TO_TICKS(100))) {
+        otInstance *instance = esp_openthread_get_instance();
+        if (instance != NULL) {
+            otDeviceRole role = otThreadGetDeviceRole(instance);
+            attached = (role >= OT_DEVICE_ROLE_CHILD);
+        }
+        esp_openthread_lock_release();
+    }
+    return attached;
 }
 
 uint8_t thread_gateway_get_node_count(void)

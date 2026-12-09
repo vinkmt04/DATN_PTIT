@@ -61,6 +61,9 @@ void audio_hal_reset_dc_filter(void);
 // Kiểm tra raw WebRTC VAD Mode 3 cho một chunk âm thanh 16kHz (chia khung 30ms = 480 mẫu)
 bool audio_vad_raw_webrtc_chunk(const int16_t *buffer, size_t num_samples);
 
+// Kiểm tra WebRTC VAD tức thời không giữ trễ trigger (dùng cho từng khung phụ 62.5ms của Wake Word, chống kẹt VAD:1)
+bool audio_vad_instant_webrtc_chunk(const int16_t *buffer, size_t num_samples);
+
 // Tính toán cường độ âm thanh (RMS) của một chunk
 int audio_vad_get_rms(const int16_t *buffer, size_t num_samples);
 

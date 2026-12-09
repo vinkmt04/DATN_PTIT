@@ -211,6 +211,56 @@ static void cancel_toast_hide_timer(void) {
     }
 }
 
+// Dọn sạch trạng thái chuyển màn hình dở dang của LVGL v8 trước khi nạp màn hình mới.
+// Khắc phục lỗi gốc của LVGL v8 (lv_disp.c:233-271): khi lv_scr_load_anim(..., auto_del=false) đang chạy
+// mà bị ngắt giữa chừng bởi lv_scr_load() tức thời, LVGL xóa animation nhưng không reset d->prev_scr = NULL,
+// khiến lv_indev_read_timer_cb() (lv_indev.c:79) tưởng vẫn đang chuyển cảnh và khóa vĩnh viễn cảm ứng!
+static void ui_clear_pending_scr_anim(lv_obj_t *ref_scr) {
+    lv_disp_t *d = ref_scr ? lv_obj_get_disp(ref_scr) : lv_disp_get_default();
+    if (d == NULL) return;
+
+    if (d->scr_to_load != NULL) {
+        lv_anim_del(d->scr_to_load, NULL);
+        lv_obj_set_pos(d->scr_to_load, 0, 0);
+        lv_obj_remove_local_style_prop(d->scr_to_load, LV_STYLE_OPA, 0);
+        d->scr_to_load = NULL;
+    }
+    if (d->act_scr != NULL) {
+        lv_anim_del(d->act_scr, NULL);
+        lv_obj_set_pos(d->act_scr, 0, 0);
+        lv_obj_remove_local_style_prop(d->act_scr, LV_STYLE_OPA, 0);
+    }
+    if (d->prev_scr != NULL) {
+        lv_anim_del(d->prev_scr, NULL);
+        lv_obj_set_pos(d->prev_scr, 0, 0);
+        lv_obj_remove_local_style_prop(d->prev_scr, LV_STYLE_OPA, 0);
+        if (d->del_prev) {
+            lv_obj_del(d->prev_scr);
+        }
+        d->prev_scr = NULL;
+    }
+    d->draw_prev_over_act = 0;
+    d->del_prev = 0;
+}
+
+static void ui_safe_scr_load(lv_obj_t *new_scr) {
+    if (new_scr == NULL) return;
+    ui_clear_pending_scr_anim(new_scr);
+    if (lv_scr_act() != new_scr) {
+        lv_scr_load(new_scr);
+    } else {
+        lv_obj_invalidate(new_scr);
+    }
+}
+
+static void ui_safe_scr_load_anim(lv_obj_t *new_scr, lv_scr_load_anim_t anim_type, uint32_t time_ms) {
+    if (new_scr == NULL) return;
+    ui_clear_pending_scr_anim(new_scr);
+    if (lv_scr_act() != new_scr) {
+        lv_scr_load_anim(new_scr, anim_type, time_ms, 0, false);
+    }
+}
+
 static void auto_hide_toast_cb(lv_timer_t *tmr) {
     s_toast_hide_timer = NULL;
     ui_voice_overlay_hide();
@@ -257,7 +307,7 @@ static void ui_display_task(void *pvParameters) {
                 st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                 if (s_is_idle) {
                     s_is_idle = false;
-                    lv_scr_load(s_scr_dash);
+                    ui_safe_scr_load(s_scr_dash);
                 }
                 ui_screen_dashboard_on_device_discovered(
                     (commissioner_dev_type_t)discovery.data.discovery.type,
@@ -312,7 +362,7 @@ static void ui_display_task(void *pvParameters) {
                         st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                         if (s_is_idle) {
                             s_is_idle = false;
-                            lv_scr_load(s_scr_dash);
+                            ui_safe_scr_load(s_scr_dash);
                         }
                         const char *action_text = "Đã thực hiện";
                         if (strcmp(msg.data.cmd.cmd_name, "bat_den") == 0) {
@@ -344,17 +394,20 @@ static void ui_display_task(void *pvParameters) {
                     case UI_EVT_BOOT_FINISH:
                         s_in_splash = false;
                         s_last_interaction_us = esp_timer_get_time();
+                        if (xpt2046_is_irq_active()) {
+                            ui_display_swallow_touch_until_release();
+                        }
                         if (sys_core_is_provisioning()) {
                             s_is_idle = false;
                             if (!s_scr_prov) {
                                 s_scr_prov = ui_screen_prov_init();
                             }
                             st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
-                            lv_scr_load_anim(s_scr_prov, LV_SCR_LOAD_ANIM_FADE_ON, 350, 0, false);
+                            ui_safe_scr_load_anim(s_scr_prov, LV_SCR_LOAD_ANIM_FADE_ON, 350);
                             ESP_LOGI(TAG, "Boot complete: Entering SoftAP QR Provisioning Screen");
                         } else {
                             s_is_idle = true;
-                            lv_scr_load_anim(s_scr_idle, LV_SCR_LOAD_ANIM_FADE_ON, 350, 0, false);
+                            ui_safe_scr_load_anim(s_scr_idle, LV_SCR_LOAD_ANIM_FADE_ON, 350);
                             st7789v_set_backlight(UI_BACKLIGHT_IDLE);
                             ESP_LOGI(TAG, "Boot complete: Transitioned to Idle Screen (Ambient Clock)");
                         }
@@ -370,7 +423,7 @@ static void ui_display_task(void *pvParameters) {
                 s_pending_wake_to_dash = false;
                 st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                 ui_screen_dashboard_select_tab(0);
-                lv_scr_load(s_scr_dash);
+                ui_safe_scr_load(s_scr_dash);
                 ESP_LOGI(TAG, "Touch UI: Đánh thức từ Màn hình chờ -> Mở Tab Thiết bị");
             }
             if (s_voice_rms_dirty) {
@@ -391,7 +444,9 @@ static void ui_display_task(void *pvParameters) {
             time(&now);
             localtime_r(&now, &timeinfo);
 
+            char ssid_str[36];
             char ip_str[24];
+            sys_core_get_wifi_ssid(ssid_str, sizeof(ssid_str));
             sys_core_get_ip_str(ip_str, sizeof(ip_str));
             int8_t rssi = sys_core_get_wifi_rssi();
             bool wifi_ok = sys_core_is_wifi_connected();
@@ -404,7 +459,7 @@ static void ui_display_task(void *pvParameters) {
                 ui_screen_idle_update_time(&timeinfo);
                 ui_screen_idle_update_status(wifi_ok, cloud_ok, online_nodes, total_nodes);
                 ui_screen_dashboard_update_time(&timeinfo);
-                ui_screen_dashboard_update_network(wifi_ok, ip_str, rssi, cloud_ok);
+                ui_screen_dashboard_update_network(wifi_ok, ssid_str, ip_str, rssi, cloud_ok);
                 ui_voice_overlay_update_wifi(wifi_ok);
 
                 static bool s_was_provisioning = false;
@@ -415,7 +470,7 @@ static void ui_display_task(void *pvParameters) {
                     }
                     if (!s_was_provisioning && !s_in_splash && lv_scr_act() != s_scr_prov) {
                         s_is_idle = false;
-                        lv_scr_load(s_scr_prov);
+                        ui_safe_scr_load(s_scr_prov);
                     }
                     ui_screen_prov_update_status(sys_core_get_prov_status_text());
                     st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
@@ -424,18 +479,26 @@ static void ui_display_task(void *pvParameters) {
                     s_is_idle = false;
                     s_last_interaction_us = esp_timer_get_time();
                     st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
-                    lv_scr_load_anim(s_scr_dash, LV_SCR_LOAD_ANIM_FADE_ON, 300, 0, false);
+                    ui_safe_scr_load_anim(s_scr_dash, LV_SCR_LOAD_ANIM_FADE_ON, 300);
                     ui_screen_dashboard_select_tab(0);
                     ESP_LOGI(TAG, "Provisioning complete -> Transitioned to Dashboard");
                 }
                 s_was_provisioning = is_prov;
+
+                // Bảo vệ bất biến cho LVGL input: nếu không còn scr_to_load nhưng prev_scr bị treo khác NULL, gỡ ngay lập tức
+                lv_disp_t *def_disp = lv_disp_get_default();
+                if (def_disp != NULL && def_disp->prev_scr != NULL && def_disp->scr_to_load == NULL) {
+                    ESP_LOGW(TAG, "Recovered orphaned LVGL prev_scr pointer to keep touch input active");
+                    def_disp->prev_scr = NULL;
+                    def_disp->draw_prev_over_act = 0;
+                }
 
                 // Kiểm tra Idle Timeout: 90 giây không chạm và không có voice (bỏ qua khi đang provisioning)
                 int64_t now_us = esp_timer_get_time();
                 if (!s_in_splash && !s_is_idle && !is_prov && !ui_voice_overlay_is_visible()) {
                     if ((now_us - s_last_interaction_us) > ((int64_t)UI_IDLE_TIMEOUT_SECONDS * 1000000LL)) {
                         s_is_idle = true;
-                        lv_scr_load(s_scr_idle);
+                        ui_safe_scr_load(s_scr_idle);
                         st7789v_set_backlight(UI_BACKLIGHT_IDLE);
                         ESP_LOGI(TAG, "UI: 90s Timeout -> Chuyen sang man hinh Cho (Idle Screen) & Dimming 20%%");
                     }

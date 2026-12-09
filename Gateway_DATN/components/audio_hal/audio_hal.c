@@ -1,6 +1,7 @@
 #include "audio_hal.h"
 #include "esp_log.h"
 #include "driver/i2s_std.h"
+#include "driver/gpio.h"
 #include "esp_err.h"
 #include <math.h>
 #include <string.h>
@@ -38,7 +39,9 @@ void audio_hal_set_turn_active(bool active) {
 
 static volatile bool s_speaker_active = false;
 static volatile bool s_is_wake_sound_playing = false;
-static TickType_t s_wake_sound_start_tick = 0;
+static volatile TickType_t s_wake_sound_start_tick = 0;
+static volatile TickType_t s_wake_sound_dma_done_tick = 0;
+static volatile size_t s_wake_sound_bytes_pending = 0;
 
 static uint32_t get_tx_buffered_bytes(void) {
     if (!tx_ringbuf || s_tx_rb_size == 0) return 0;
@@ -132,7 +135,27 @@ static void audio_playback_task(void *arg) {
             size_t written = 0;
             memcpy(bounce_buf, item, item_size);
             vRingbufferReturnItem(tx_ringbuf, (void *)item);
+            // Khuếch đại số x1.8 kèm kẹp bão hòa 16-bit chống vỡ tiếng
+            int16_t *pcm_samples = (int16_t *)bounce_buf;
+            size_t sample_count = item_size / sizeof(int16_t);
+            for (size_t i = 0; i < sample_count; i++) {
+                int32_t boosted = ((int32_t)pcm_samples[i] * 9) / 5;
+                if (boosted > 32767) boosted = 32767;
+                else if (boosted < -32768) boosted = -32768;
+                pcm_samples[i] = (int16_t)boosted;
+            }
             i2s_channel_write(tx_handle, bounce_buf, item_size, &written, portMAX_DELAY);
+            if (s_wake_sound_bytes_pending > 0) {
+                size_t consumed = (written > 0) ? written : item_size;
+                if (consumed >= s_wake_sound_bytes_pending) {
+                    s_wake_sound_bytes_pending = 0;
+                    // Khi byte cuối cùng của chuông Ding vừa nạp xong vào I2S TX DMA (10 * 480 = 4800 mẫu = 200ms @ 24kHz),
+                    // loa còn phát nốt đúng 200ms phần còn lại trong DMA + 20ms tiêu âm phòng trước khi mở mic.
+                    s_wake_sound_dma_done_tick = xTaskGetTickCount() + pdMS_TO_TICKS(220);
+                } else {
+                    s_wake_sound_bytes_pending -= consumed;
+                }
+            }
         } else {
             s_speaker_active = false;
             idle_time_ms += 20;
@@ -149,15 +172,12 @@ static void audio_playback_task(void *arg) {
                     underrun_empty_ms = 0;
                 }
             } else {
-                // Sau khi phát xong chuông Ding: chỉ reset cờ khi đã trôi qua đủ thời gian vật lý (>= 500ms = 450ms Ding + 50ms tiêu âm)
-                if (s_is_wake_sound_playing && idle_time_ms >= 50) {
-                    TickType_t elapsed_ticks = xTaskGetTickCount() - s_wake_sound_start_tick;
-                    if ((elapsed_ticks * portTICK_PERIOD_MS) >= 500) {
+                // Sau khi phát xong chuông Ding: reset cờ đúng theo mốc xả hết I2S TX DMA thực tế
+                if (s_is_wake_sound_playing && s_wake_sound_bytes_pending == 0 && s_wake_sound_dma_done_tick != 0) {
+                    if ((int32_t)(xTaskGetTickCount() - s_wake_sound_dma_done_tick) >= 0) {
                         s_is_wake_sound_playing = false;
                     }
-                }
-
-                if (idle_time_ms >= 400) {
+                } else if (s_is_wake_sound_playing && idle_time_ms >= 260) {
                     s_is_wake_sound_playing = false;
                 }
             }
@@ -207,6 +227,19 @@ void audio_hal_init(void) {
     }
 
     // --- FROM init_speaker() ---
+    // Cấu hình chân GAIN của MAX98357A qua GPIO 7:
+    // LOW (GND) = 12 dB | HIGH (VIN 3.3V) = 15 dB | Hi-Z = 9 dB
+    gpio_config_t amp_gain_cfg = {
+        .pin_bit_mask = (1ULL << GPIO_NUM_7),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&amp_gain_cfg);
+    gpio_set_level(GPIO_NUM_7, 0); // Tạm giữ mức LOW (12 dB)
+    ESP_LOGI(TAG, "MAX98357A GAIN pin (GPIO 7) configured LOW -> 12 dB.");
+
     i2s_chan_config_t tx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
     tx_chan_cfg.dma_desc_num = 10;
     tx_chan_cfg.dma_frame_num = 480; // 10 * 480 = 4800 samples (~200ms hardware DMA cushion, đệm chính nằm ở 1MB PSRAM RingBuffer)
@@ -418,6 +451,25 @@ bool audio_vad_raw_webrtc_chunk(const int16_t *buffer, size_t num_samples) {
     return webrtc_vad_eval_gain_x4(buffer, num_samples);
 }
 
+bool audio_vad_instant_webrtc_chunk(const int16_t *buffer, size_t num_samples) {
+    if (!s_vad_inst || !buffer || num_samples == 0) return false;
+    const size_t frame_len = 480; // 30ms @ 16kHz
+    int16_t vad_frame[480];
+
+    for (size_t offset = 0; offset + frame_len <= num_samples; offset += frame_len) {
+        for (size_t i = 0; i < frame_len; i++) {
+            int32_t scaled = (int32_t)buffer[offset + i] * 3;
+            if (scaled > 32767) scaled = 32767;
+            else if (scaled < -32767) scaled = -32767;
+            vad_frame[i] = (int16_t)scaled;
+        }
+        if (vad_process(s_vad_inst, vad_frame, 16000, 30) == VAD_SPEECH) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void audio_vad_reset_trigger(void) {
     if (s_vad_inst) {
         vad_reset_trigger(s_vad_inst);
@@ -433,23 +485,44 @@ void audio_hal_play_wake_sound(void) {
     s_buffering_wait_ms = 0;
     audio_hal_flush_tx();
     s_flush_requested = false;
+    s_wake_sound_dma_done_tick = 0;
+    s_wake_sound_bytes_pending = wake_sound_len;
     s_is_wake_sound_playing = true;
     s_wake_sound_start_tick = xTaskGetTickCount();
     
     // Phát trọn vẹn toàn bộ chuông Ding-ding gốc (21.600 bytes ~ 450ms ở 24kHz)
-    audio_hal_play_chunk(wake_sound_pcm, wake_sound_len);
+    size_t queued = audio_hal_play_chunk(wake_sound_pcm, wake_sound_len);
+    if (queued == 0) {
+        s_wake_sound_bytes_pending = 0;
+        s_wake_sound_dma_done_tick = xTaskGetTickCount();
+        s_is_wake_sound_playing = false;
+    }
 }
 
 bool audio_hal_is_wake_recording_ready(void) {
     if (!s_is_wake_sound_playing && (s_wake_sound_start_tick == 0)) return true;
-    TickType_t elapsed_ticks = xTaskGetTickCount() - s_wake_sound_start_tick;
-    uint32_t elapsed_ms = (uint32_t)(elapsed_ticks * portTICK_PERIOD_MS);
-    const uint32_t total_wait_ms = 680; // 450ms chuông Ding + 200ms I2S TX DMA + 30ms tiêu âm phòng (dứt hẳn tiếng chuông)
-    if (elapsed_ms < total_wait_ms) {
+
+    TickType_t now = xTaskGetTickCount();
+    // 1. Mốc chính xác từ phần cứng: audio_playback_task đã nạp hết byte cuối vào I2S TX DMA + 220ms (200ms DMA + 20ms tiêu âm)
+    if (s_wake_sound_bytes_pending == 0 && s_wake_sound_dma_done_tick != 0) {
+        if ((int32_t)(now - s_wake_sound_dma_done_tick) < 0) {
+            return false;
+        }
+        s_is_wake_sound_playing = false;
+        s_wake_sound_start_tick = 0;
+        s_wake_sound_dma_done_tick = 0;
+        return true;
+    }
+
+    // 2. Fallback an toàn chống kẹt (450ms chuông + 70ms biên độ trễ lập lịch/tiêu âm = 520ms, tuyệt đối không cộng đúp 200ms DMA)
+    uint32_t elapsed_ms = (uint32_t)((now - s_wake_sound_start_tick) * portTICK_PERIOD_MS);
+    if (elapsed_ms < 520) {
         return false;
     }
+    s_wake_sound_bytes_pending = 0;
     s_is_wake_sound_playing = false;
     s_wake_sound_start_tick = 0;
+    s_wake_sound_dma_done_tick = 0;
     return true;
 }
 

@@ -36,7 +36,8 @@
 #define RELAY_URI               "relay"
 #define DIMMER_URI              "light"
 #define ACTUATOR_PAYLOAD_MAX    64
-#define ACTUATOR_CMD_QUEUE_LEN  8
+#define ACTUATOR_EVT_QUEUE_LEN  12
+#define ACTUATOR_DEVICE_COUNT   2
 #define ACTUATOR_TIMEOUT_WAIT_MS 3500
 
 typedef struct {
@@ -46,6 +47,7 @@ typedef struct {
 } actuator_command_t;
 
 typedef enum {
+    ACTUATOR_EVT_WAKE,
     ACTUATOR_EVT_RESPONSE,
     ACTUATOR_EVT_TIMEOUT,
     ACTUATOR_EVT_ERROR,
@@ -64,11 +66,21 @@ typedef struct {
     char                  payload[ACTUATOR_PAYLOAD_MAX];
 } actuator_event_t;
 
-static QueueHandle_t       s_cmd_queue = NULL;
+typedef struct {
+    bool               has_pending_set;
+    int                pending_set_value;
+    bool               has_pending_get;
+    bool               in_flight;
+    actuator_command_t active_cmd;
+    uint32_t           active_seq_id;
+    int64_t            sent_at_ms;
+} actuator_slot_t;
+
 static QueueHandle_t       s_evt_queue = NULL;
 static SemaphoreHandle_t   s_snapshot_mutex = NULL;
 static actuator_callback_t s_callback = NULL;
 static uint32_t            s_req_seq = 0;
+static actuator_slot_t     s_slots[ACTUATOR_DEVICE_COUNT] = {0};
 
 static actuator_snapshot_t s_relay_snapshot = {
     .has_confirmed_value = false,
@@ -86,15 +98,39 @@ static actuator_snapshot_t s_dimmer_snapshot = {
     .last_confirmed_ms   = 0,
 };
 
+static inline int actuator_dev_index(actuator_device_t dev)
+{
+    return (dev == ACTUATOR_DIMMER) ? 1 : 0;
+}
+
 void actuator_client_set_callback(actuator_callback_t cb)
 {
     s_callback = cb;
 }
+
 static void actuator_publish_event(const actuator_event_t *event)
 {
-    if (s_evt_queue != NULL) {
-        xQueueOverwrite(s_evt_queue, event);
+    if (s_evt_queue == NULL || event == NULL) {
+        return;
     }
+    if (xQueueSend(s_evt_queue, event, 0) != pdTRUE) {
+        // Nếu hàng đợi đầy do burst bất thường, chỉ bỏ sự kiện WAKE cũ nhất ở đầu để không mất phản hồi CoAP thực
+        actuator_event_t dropped;
+        if (xQueueReceive(s_evt_queue, &dropped, 0) == pdTRUE) {
+            xQueueSend(s_evt_queue, event, 0);
+        }
+    }
+}
+
+static void actuator_wake_worker(void)
+{
+    if (s_evt_queue == NULL) {
+        return;
+    }
+    actuator_event_t wake_evt = {
+        .type = ACTUATOR_EVT_WAKE,
+    };
+    (void)xQueueSend(s_evt_queue, &wake_evt, 0);
 }
 
 static void actuator_response_handler(void *context,
@@ -193,7 +229,16 @@ static otError actuator_send_request_locked(otInstance *instance, const actuator
     }
 
     uintptr_t ctx = ((uintptr_t)(cur_seq_id & 0xFFFFFFU) << 8) | ((uintptr_t)cmd->device & 0xFFU);
-    otError err = otCoapSendRequest(instance, msg, &message_info, actuator_response_handler, (void *)ctx);
+    // Giới hạn vòng đời truyền lại CoAP ~3.2s khớp với ACTUATOR_TIMEOUT_WAIT_MS (3.5s),
+    // ngăn OpenThread ngầm phát lại gói tin mồ côi suốt 62s khi một node đang mất nguồn.
+    otCoapTxParameters tx_params = {
+        .mAckTimeout                 = 1000,
+        .mAckRandomFactorNumerator   = 5,
+        .mAckRandomFactorDenominator = 4,
+        .mMaxRetransmit              = 1,
+    };
+    otError err = otCoapSendRequestWithParameters(instance, msg, &message_info,
+                                                  actuator_response_handler, (void *)ctx, &tx_params);
     if (err != OT_ERROR_NONE) {
         otMessageFree(msg);
         ESP_LOGE(TAG, "Failed to send CoAP request: %d", (int)err);
@@ -201,7 +246,9 @@ static otError actuator_send_request_locked(otInstance *instance, const actuator
     return err;
 }
 
-static void actuator_verify_and_update(const actuator_command_t *cmd, const actuator_event_t *evt)
+static void actuator_verify_and_update(const actuator_command_t *cmd,
+                                       const actuator_event_t *evt,
+                                       bool suppress_callback_for_newer_set)
 {
     if (xSemaphoreTake(s_snapshot_mutex, portMAX_DELAY) != pdTRUE) {
         return;
@@ -260,8 +307,10 @@ static void actuator_verify_and_update(const actuator_command_t *cmd, const actu
                 snap->has_last_get_peer = true;
             }
             device_registry_record_activity((cmd->device == ACTUATOR_RELAY) ? "relay" : "dimmer");
-            ESP_LOGI(TAG, "Actuator %s CONFIRMED: value=%d",
-                     (cmd->device == ACTUATOR_RELAY) ? "relay" : "dimmer", confirmed_val);
+            ESP_LOGI(TAG, "Actuator %s CONFIRMED: value=%d%s",
+                     (cmd->device == ACTUATOR_RELAY) ? "relay" : "dimmer",
+                     confirmed_val,
+                     suppress_callback_for_newer_set ? " (superseded by newer SET)" : "");
         } else {
             snap->status = ACTUATOR_ERROR;
         }
@@ -270,8 +319,130 @@ static void actuator_verify_and_update(const actuator_command_t *cmd, const actu
     actuator_status_t final_status = snap->status;
     xSemaphoreGive(s_snapshot_mutex);
 
-    if (s_callback != NULL) {
+    // Nếu người dùng đã bấm lệnh SET mới hơn đang chờ phát ngay sau gói này, không bắn callback trạng thái cũ
+    // lên UI/ThingsBoard để tránh công tắc/slider giật ngược về trạng thái trung gian đã lỗi thời.
+    if (s_callback != NULL && !suppress_callback_for_newer_set) {
         s_callback(cmd->device, final_status, confirmed_val);
+    }
+}
+
+static void actuator_dispatch_pending_for_device(otInstance *instance, actuator_device_t dev)
+{
+    int idx = actuator_dev_index(dev);
+    actuator_command_t cmd = {0};
+    uint32_t cur_seq_id = 0;
+    bool have_cmd = false;
+
+    if (xSemaphoreTake(s_snapshot_mutex, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+
+    actuator_slot_t *slot = &s_slots[idx];
+
+    // Nếu đang có lệnh GET thăm dò nền chưa xong nhưng người dùng bấm điều khiển SET trực tiếp:
+    // Ưu tiên hủy chờ GET nền để bắn lệnh PUT của người dùng ngay lập tức (0ms độ trễ)!
+    if (slot->in_flight && slot->active_cmd.is_get && slot->has_pending_set) {
+        slot->in_flight = false;
+    }
+
+    if (!slot->in_flight) {
+        if (slot->has_pending_set) {
+            cmd.device = dev;
+            cmd.is_get = false;
+            cmd.value  = slot->pending_set_value;
+            slot->has_pending_set = false;
+            slot->has_pending_get = false;
+            have_cmd = true;
+        } else if (slot->has_pending_get) {
+            cmd.device = dev;
+            cmd.is_get = true;
+            cmd.value  = 0;
+            slot->has_pending_get = false;
+            have_cmd = true;
+        }
+
+        if (have_cmd) {
+            cur_seq_id = ++s_req_seq;
+            if (cur_seq_id == 0) {
+                cur_seq_id = ++s_req_seq;
+            }
+            actuator_snapshot_t *snap = (dev == ACTUATOR_RELAY) ? &s_relay_snapshot : &s_dimmer_snapshot;
+            snap->status = ACTUATOR_PENDING;
+            if (!cmd.is_get) {
+                snap->requested_value = cmd.value;
+            }
+            slot->in_flight = true;
+            slot->active_cmd = cmd;
+            slot->active_seq_id = (cur_seq_id & 0xFFFFFFU);
+            slot->sent_at_ms = esp_timer_get_time() / 1000;
+        }
+    }
+
+    xSemaphoreGive(s_snapshot_mutex);
+
+    if (!have_cmd) {
+        return;
+    }
+
+    bool sent = false;
+    if (esp_openthread_lock_acquire(portMAX_DELAY)) {
+        otDeviceRole role = otThreadGetDeviceRole(instance);
+        bool in_network = (role == OT_DEVICE_ROLE_CHILD ||
+                           role == OT_DEVICE_ROLE_ROUTER ||
+                           role == OT_DEVICE_ROLE_LEADER);
+        if (in_network) {
+            if (actuator_send_request_locked(instance, &cmd, cur_seq_id) == OT_ERROR_NONE) {
+                sent = true;
+            }
+        } else {
+            ESP_LOGW(TAG, "Host not attached to Thread network (role=%d)", role);
+        }
+        esp_openthread_lock_release();
+    }
+
+    if (!sent) {
+        bool has_newer_set = false;
+        if (xSemaphoreTake(s_snapshot_mutex, portMAX_DELAY) == pdTRUE) {
+            actuator_slot_t *s = &s_slots[idx];
+            if (s->in_flight && s->active_seq_id == (cur_seq_id & 0xFFFFFFU)) {
+                s->in_flight = false;
+            }
+            has_newer_set = s->has_pending_set;
+            actuator_snapshot_t *snap = (dev == ACTUATOR_RELAY) ? &s_relay_snapshot : &s_dimmer_snapshot;
+            snap->status = ACTUATOR_ERROR;
+            xSemaphoreGive(s_snapshot_mutex);
+        }
+        if (s_callback != NULL && !has_newer_set) {
+            s_callback(cmd.device, ACTUATOR_ERROR, cmd.value);
+        }
+    }
+}
+
+static void actuator_process_event(const actuator_event_t *evt)
+{
+    if (evt == NULL || evt->type == ACTUATOR_EVT_WAKE) {
+        return;
+    }
+
+    int idx = actuator_dev_index(evt->device);
+    actuator_command_t matched_cmd = {0};
+    bool matched = false;
+    bool has_newer_set = false;
+
+    if (xSemaphoreTake(s_snapshot_mutex, portMAX_DELAY) == pdTRUE) {
+        actuator_slot_t *slot = &s_slots[idx];
+        if (slot->in_flight && slot->active_cmd.device == evt->device &&
+            slot->active_seq_id == (evt->seq_id & 0xFFFFFFU)) {
+            matched = true;
+            matched_cmd = slot->active_cmd;
+            slot->in_flight = false;
+            has_newer_set = slot->has_pending_set;
+        }
+        xSemaphoreGive(s_snapshot_mutex);
+    }
+
+    if (matched) {
+        actuator_verify_and_update(&matched_cmd, evt, has_newer_set);
     }
 }
 
@@ -285,111 +456,98 @@ static void actuator_task(void *pvParameters)
     }
 
     while (1) {
-        actuator_command_t cmd;
-        if (xQueueReceive(s_cmd_queue, &cmd, portMAX_DELAY) != pdTRUE) {
-            continue;
-        }
+        // 1. Phát song song các lệnh mới nhất của từng thiết bị (Relay và Dimmer độc lập 100%, không chặn chéo nhau)
+        actuator_dispatch_pending_for_device(instance, ACTUATOR_RELAY);
+        actuator_dispatch_pending_for_device(instance, ACTUATOR_DIMMER);
 
-        // 1. Reset s_evt_queue de xoa hoan toan bat ky event ton dong nao tu truoc
-        xQueueReset(s_evt_queue);
-        uint32_t cur_seq_id = ++s_req_seq;
+        // 2. Tính thời gian ngủ tối ưu tới hạn timeout gần nhất của thiết bị đang bay (0% CPU khi nhàn rỗi)
+        TickType_t wait_ticks = portMAX_DELAY;
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        int64_t min_remain_ms = INT64_MAX;
 
         if (xSemaphoreTake(s_snapshot_mutex, portMAX_DELAY) == pdTRUE) {
-            actuator_snapshot_t *snap = (cmd.device == ACTUATOR_RELAY) ? &s_relay_snapshot : &s_dimmer_snapshot;
-            snap->status = ACTUATOR_PENDING;
-            if (!cmd.is_get) {
-                snap->requested_value = cmd.value;
+            for (int i = 0; i < ACTUATOR_DEVICE_COUNT; i++) {
+                if (s_slots[i].in_flight) {
+                    int64_t elapsed = now_ms - s_slots[i].sent_at_ms;
+                    int64_t remain = (int64_t)ACTUATOR_TIMEOUT_WAIT_MS - elapsed;
+                    if (remain < min_remain_ms) {
+                        min_remain_ms = remain;
+                    }
+                }
             }
             xSemaphoreGive(s_snapshot_mutex);
         }
 
-        bool sent = false;
-        if (esp_openthread_lock_acquire(portMAX_DELAY)) {
-            otDeviceRole role = otThreadGetDeviceRole(instance);
-            bool in_network = (role == OT_DEVICE_ROLE_CHILD ||
-                               role == OT_DEVICE_ROLE_ROUTER ||
-                               role == OT_DEVICE_ROLE_LEADER);
-            if (in_network) {
-                if (actuator_send_request_locked(instance, &cmd, cur_seq_id) == OT_ERROR_NONE) {
-                    sent = true;
-                }
+        if (min_remain_ms != INT64_MAX) {
+            if (min_remain_ms <= 0) {
+                wait_ticks = 0;
             } else {
-                ESP_LOGW(TAG, "Host not attached to Thread network (role=%d)", role);
+                wait_ticks = pdMS_TO_TICKS((uint32_t)min_remain_ms);
+                if (wait_ticks == 0) {
+                    wait_ticks = 1;
+                }
             }
-            esp_openthread_lock_release();
         }
 
-        if (!sent) {
+        // 3. Chờ sự kiện phản hồi CoAP hoặc lệnh mới từ người dùng
+        actuator_event_t evt;
+        if (xQueueReceive(s_evt_queue, &evt, wait_ticks) == pdTRUE) {
+            actuator_process_event(&evt);
+            while (xQueueReceive(s_evt_queue, &evt, 0) == pdTRUE) {
+                actuator_process_event(&evt);
+            }
+        }
+
+        // 4. Kiểm tra timeout độc lập cho từng thiết bị
+        now_ms = esp_timer_get_time() / 1000;
+        for (int i = 0; i < ACTUATOR_DEVICE_COUNT; i++) {
+            actuator_command_t timed_out_cmd = {0};
+            uint32_t timed_out_seq = 0;
+            bool is_timed_out = false;
+            bool has_newer_set = false;
+
             if (xSemaphoreTake(s_snapshot_mutex, portMAX_DELAY) == pdTRUE) {
-                actuator_snapshot_t *snap = (cmd.device == ACTUATOR_RELAY) ? &s_relay_snapshot : &s_dimmer_snapshot;
-                snap->status = ACTUATOR_ERROR;
+                actuator_slot_t *slot = &s_slots[i];
+                if (slot->in_flight && (now_ms - slot->sent_at_ms >= ACTUATOR_TIMEOUT_WAIT_MS)) {
+                    is_timed_out = true;
+                    timed_out_cmd = slot->active_cmd;
+                    timed_out_seq = slot->active_seq_id;
+                    slot->in_flight = false;
+                    has_newer_set = slot->has_pending_set;
+                }
                 xSemaphoreGive(s_snapshot_mutex);
             }
-            if (s_callback != NULL) {
-                s_callback(cmd.device, ACTUATOR_ERROR, cmd.value);
+
+            if (is_timed_out) {
+                actuator_event_t timeout_evt = {
+                    .device = timed_out_cmd.device,
+                    .type   = ACTUATOR_EVT_TIMEOUT,
+                    .error  = OT_ERROR_RESPONSE_TIMEOUT,
+                    .seq_id = timed_out_seq,
+                };
+                actuator_verify_and_update(&timed_out_cmd, &timeout_evt, has_newer_set);
             }
-            continue;
-        }
-
-        actuator_event_t evt;
-        int64_t wait_start = esp_timer_get_time() / 1000;
-        bool got_evt = false;
-
-        while ((esp_timer_get_time() / 1000) - wait_start < ACTUATOR_TIMEOUT_WAIT_MS) {
-            int64_t elapsed = (esp_timer_get_time() / 1000) - wait_start;
-            int64_t remain_ms = (int64_t)ACTUATOR_TIMEOUT_WAIT_MS - elapsed;
-            if (remain_ms <= 0) break;
-
-            if (xQueueReceive(s_evt_queue, &evt, pdMS_TO_TICKS(remain_ms)) == pdTRUE) {
-                if (evt.device == cmd.device && evt.seq_id == (cur_seq_id & 0xFFFFFFU)) {
-                    got_evt = true;
-                    actuator_verify_and_update(&cmd, &evt);
-                    break;
-                } else {
-                    ESP_LOGW(TAG, "Actuator event discarded due to seq/device mismatch (expected dev=%d seq=%lu, got dev=%d seq=%lu)",
-                             (int)cmd.device, (unsigned long)(cur_seq_id & 0xFFFFFFU), (int)evt.device, (unsigned long)evt.seq_id);
-                }
-            } else {
-                break;
-            }
-        }
-
-        if (!got_evt) {
-            actuator_event_t timeout_evt = {
-                .device = cmd.device,
-                .type   = ACTUATOR_EVT_TIMEOUT,
-                .error  = OT_ERROR_RESPONSE_TIMEOUT,
-                .seq_id = (cur_seq_id & 0xFFFFFFU),
-            };
-            actuator_verify_and_update(&cmd, &timeout_evt);
         }
     }
 }
 
 esp_err_t actuator_client_start(void)
 {
-    if (s_cmd_queue != NULL) {
+    if (s_evt_queue != NULL) {
         return ESP_ERR_INVALID_STATE;
     }
 
     s_snapshot_mutex = xSemaphoreCreateMutex();
     if (s_snapshot_mutex == NULL) return ESP_ERR_NO_MEM;
 
-    s_cmd_queue = xQueueCreate(ACTUATOR_CMD_QUEUE_LEN, sizeof(actuator_command_t));
-    if (s_cmd_queue == NULL) {
+    s_evt_queue = xQueueCreate(ACTUATOR_EVT_QUEUE_LEN, sizeof(actuator_event_t));
+    if (s_evt_queue == NULL) {
         vSemaphoreDelete(s_snapshot_mutex);
         s_snapshot_mutex = NULL;
         return ESP_ERR_NO_MEM;
     }
 
-    s_evt_queue = xQueueCreate(1, sizeof(actuator_event_t));
-    if (s_evt_queue == NULL) {
-        vQueueDelete(s_cmd_queue);
-        s_cmd_queue = NULL;
-        vSemaphoreDelete(s_snapshot_mutex);
-        s_snapshot_mutex = NULL;
-        return ESP_ERR_NO_MEM;
-    }
+    memset(s_slots, 0, sizeof(s_slots));
 
     BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(actuator_task, "actuator_task", 4096, NULL, 5, NULL, 0, MALLOC_CAP_SPIRAM);
     return (ret == pdPASS) ? ESP_OK : ESP_FAIL;
@@ -397,64 +555,56 @@ esp_err_t actuator_client_start(void)
 
 esp_err_t actuator_set_relay(bool on)
 {
-    if (s_cmd_queue == NULL) return ESP_ERR_INVALID_STATE;
-    actuator_command_t cmd = {
-        .device = ACTUATOR_RELAY,
-        .is_get = false,
-        .value  = on ? 1 : 0,
-    };
-    if (uxQueueSpacesAvailable(s_cmd_queue) == 0) {
-        actuator_command_t dummy;
-        xQueueReceive(s_cmd_queue, &dummy, 0);
-    }
-    return (xQueueSend(s_cmd_queue, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
+    if (s_evt_queue == NULL || s_snapshot_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_snapshot_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    actuator_slot_t *slot = &s_slots[actuator_dev_index(ACTUATOR_RELAY)];
+    slot->has_pending_set   = true;
+    slot->pending_set_value = on ? 1 : 0;
+    slot->has_pending_get   = false;
+    xSemaphoreGive(s_snapshot_mutex);
+    actuator_wake_worker();
+    return ESP_OK;
 }
 
 esp_err_t actuator_set_brightness(int percent)
 {
-    if (s_cmd_queue == NULL) return ESP_ERR_INVALID_STATE;
+    if (s_evt_queue == NULL || s_snapshot_mutex == NULL) return ESP_ERR_INVALID_STATE;
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    actuator_command_t cmd = {
-        .device = ACTUATOR_DIMMER,
-        .is_get = false,
-        .value  = percent,
-    };
-    if (uxQueueSpacesAvailable(s_cmd_queue) == 0) {
-        actuator_command_t dummy;
-        xQueueReceive(s_cmd_queue, &dummy, 0);
-    }
-    return (xQueueSend(s_cmd_queue, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
+    if (xSemaphoreTake(s_snapshot_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    actuator_slot_t *slot = &s_slots[actuator_dev_index(ACTUATOR_DIMMER)];
+    slot->has_pending_set   = true;
+    slot->pending_set_value = percent;
+    slot->has_pending_get   = false;
+    xSemaphoreGive(s_snapshot_mutex);
+    actuator_wake_worker();
+    return ESP_OK;
 }
 
 esp_err_t actuator_read_relay(void)
 {
-    if (s_cmd_queue == NULL) return ESP_ERR_INVALID_STATE;
-    actuator_command_t cmd = {
-        .device = ACTUATOR_RELAY,
-        .is_get = true,
-        .value  = 0,
-    };
-    if (uxQueueSpacesAvailable(s_cmd_queue) == 0) {
-        actuator_command_t dummy;
-        xQueueReceive(s_cmd_queue, &dummy, 0);
+    if (s_evt_queue == NULL || s_snapshot_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_snapshot_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    actuator_slot_t *slot = &s_slots[actuator_dev_index(ACTUATOR_RELAY)];
+    if (!slot->has_pending_set) {
+        slot->has_pending_get = true;
     }
-    return (xQueueSend(s_cmd_queue, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
+    xSemaphoreGive(s_snapshot_mutex);
+    actuator_wake_worker();
+    return ESP_OK;
 }
 
 esp_err_t actuator_read_brightness(void)
 {
-    if (s_cmd_queue == NULL) return ESP_ERR_INVALID_STATE;
-    actuator_command_t cmd = {
-        .device = ACTUATOR_DIMMER,
-        .is_get = true,
-        .value  = 0,
-    };
-    if (uxQueueSpacesAvailable(s_cmd_queue) == 0) {
-        actuator_command_t dummy;
-        xQueueReceive(s_cmd_queue, &dummy, 0);
+    if (s_evt_queue == NULL || s_snapshot_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_snapshot_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    actuator_slot_t *slot = &s_slots[actuator_dev_index(ACTUATOR_DIMMER)];
+    if (!slot->has_pending_set) {
+        slot->has_pending_get = true;
     }
-    return (xQueueSend(s_cmd_queue, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
+    xSemaphoreGive(s_snapshot_mutex);
+    actuator_wake_worker();
+    return ESP_OK;
 }
 
 esp_err_t actuator_get_snapshot(actuator_device_t device, actuator_snapshot_t *out)
@@ -479,6 +629,7 @@ void actuator_reset_snapshot(actuator_device_t device)
         snap->last_get_response_ms = 0;
         snap->has_last_get_peer = false;
         memset(&snap->last_get_peer, 0, sizeof(snap->last_get_peer));
+        memset(&s_slots[actuator_dev_index(device)], 0, sizeof(actuator_slot_t));
         ++s_req_seq;
         xSemaphoreGive(s_snapshot_mutex);
     }

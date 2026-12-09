@@ -62,8 +62,9 @@ static inline bool voice_endpointer_feed(voice_endpointer_t *ep, const int16_t *
 
     bool is_speech = false;
     if (!is_speaking_turn) {
-        // Trước [VOICE START]: bắt buộc thỏa WebRTC VAD + ngưỡng năng lượng, không dùng nhánh rescue bỏ qua WebRTC
-        float start_thresh = fmaxf(ep->noise_floor_ema * 2.0f + 35.0f, 75.0f);
+        // Trước [VOICE START]: bắt buộc thỏa WebRTC VAD + ngưỡng năng lượng thích ứng sàn ồn (1.75x + 28, sàn 65)
+        float start_thresh = fmaxf(ep->noise_floor_ema * 1.75f + 28.0f, 65.0f);
+        if (out_thresh) *out_thresh = start_thresh;
         is_speech = raw_webrtc && ((float)rms >= start_thresh);
     } else {
         float rescue_thresh = ep->noise_floor_ema * 2.4f + 55.0f;
@@ -450,8 +451,53 @@ static void cmd_infer_task(void *arg) {
             continue;
         }
 
-        // Nếu câu nói ngắn hơn khung 1.2s (19200 mẫu), dùng phần đã zero-pad sẵn trong s_cmd_infer_snapshot để Model 2 luôn chạy được
-        size_t samples_available = (raw_samples < EI_COMMAND_WINDOW_SAMPLES) ? EI_COMMAND_WINDOW_SAMPLES : raw_samples;
+        // Thu thập danh sách các chunk nền yên tĩnh thực tế để phục vụ bù biên (Right-Pad & Left-Pad) không gây méo MFCC
+        int quiet_chunks[25];
+        int quiet_count = 0;
+        int quiet_limit = ambient_noise * 2 + 25;
+        if (quiet_limit < 70) quiet_limit = 70;
+        for (int k = 0; k < num_chunks && quiet_count < 25; k++) {
+            if (chunk_rms[k] <= quiet_limit) {
+                quiet_chunks[quiet_count++] = k;
+            }
+        }
+
+        // Khi early_cmd_ready chốt sớm ở 19200..23999 mẫu (< 24000 mẫu = 1.5s):
+        // Lấp phần đuôi còn thiếu tới đủ EI_COMMAND_BUFFER_SAMPLES bằng nhiễu nền phòng ghép xuôi-ngược
+        // để MAX_OFFSET luôn đạt đủ 4800 mẫu (300ms), khôi phục trọn vẹn căn tâm Centroid và đủ cả 3 lát cắt!
+        if (raw_samples < EI_COMMAND_BUFFER_SAMPLES) {
+            size_t pad_pos = raw_samples;
+            int q_step = 0;
+            if (quiet_count > 0) {
+                while (pad_pos < EI_COMMAND_BUFFER_SAMPLES) {
+                    int qk = quiet_chunks[q_step % quiet_count];
+                    const int16_t *bg_chunk = &s_cmd_infer_snapshot[qk * STREAM_CHUNK_SAMPLES];
+                    size_t to_copy = EI_COMMAND_BUFFER_SAMPLES - pad_pos;
+                    if (to_copy > STREAM_CHUNK_SAMPLES) to_copy = STREAM_CHUNK_SAMPLES;
+                    bool reverse = ((q_step & 1) == 1);
+                    for (size_t idx = 0; idx < to_copy; idx++) {
+                        size_t src_idx = reverse ? (STREAM_CHUNK_SAMPLES - 1 - idx) : idx;
+                        s_cmd_infer_snapshot[pad_pos + idx] = bg_chunk[src_idx];
+                    }
+                    pad_pos += to_copy;
+                    q_step++;
+                }
+            } else if (num_chunks > 0) {
+                const int16_t *bg_chunk = &s_cmd_infer_snapshot[(num_chunks - 1) * STREAM_CHUNK_SAMPLES];
+                while (pad_pos < EI_COMMAND_BUFFER_SAMPLES) {
+                    size_t to_copy = EI_COMMAND_BUFFER_SAMPLES - pad_pos;
+                    if (to_copy > STREAM_CHUNK_SAMPLES) to_copy = STREAM_CHUNK_SAMPLES;
+                    bool reverse = ((q_step & 1) == 1);
+                    for (size_t idx = 0; idx < to_copy; idx++) {
+                        size_t src_idx = reverse ? (STREAM_CHUNK_SAMPLES - 1 - idx) : idx;
+                        s_cmd_infer_snapshot[pad_pos + idx] = bg_chunk[src_idx];
+                    }
+                    pad_pos += to_copy;
+                    q_step++;
+                }
+            }
+        }
+        size_t samples_available = EI_COMMAND_BUFFER_SAMPLES;
 
         // Căn tâm câu nói bằng Trọng tâm năng lượng (Energy-Weighted Centroid) trên biên âm tiết mềm
         int c_first = (b_first_chunk != -1 && b_last_chunk >= b_first_chunk) ? b_first_chunk : first_speech_chunk;
@@ -492,17 +538,6 @@ static void cmd_infer_task(void *arg) {
             if (left_pad > 3200) left_pad = 3200; // Giới hạn tối đa 200ms (3200 mẫu)
             size_t copy_samples = EI_COMMAND_WINDOW_SAMPLES - (size_t)left_pad;
             if (copy_samples > samples_available) copy_samples = samples_available;
-
-            // Lấp vùng left_pad từ các chunk nền im lặng bằng ghép nối xuôi-ngược (tránh lặp chu kỳ 60ms đơn lẻ gây méo MFCC)
-            int quiet_chunks[25];
-            int quiet_count = 0;
-            int quiet_limit = ambient_noise * 2 + 25;
-            if (quiet_limit < 70) quiet_limit = 70;
-            for (int k = 0; k < num_chunks && quiet_count < 25; k++) {
-                if (chunk_rms[k] <= quiet_limit) {
-                    quiet_chunks[quiet_count++] = k;
-                }
-            }
             if (quiet_count > 0) {
                 int filled = 0;
                 int q_step = 0;
@@ -568,8 +603,18 @@ static void cmd_infer_task(void *arg) {
         const char *best_valid_lbl = NULL;
         float best_valid_conf = 0.0f;
         const char *best_valid_slice_name = NULL;
+        int best_valid_slice_offset = 0;
+        int valid_match_count = 0;
+        bool has_cross_slice_conflict = false;
+        const char *conflict_lbl_a = NULL;
+        const char *conflict_lbl_b = NULL;
+
         const char *best_unavail_lbl = NULL;
         float best_unavail_conf = 0.0f;
+        int unavail_match_count = 0;
+
+        float natural_unknown_conf = 0.0f;
+        float natural_noise_conf = 0.0f;
         float last_conf = 0.0f;
         const char *last_lbl = "unknown";
         int64_t infer_start_us = esp_timer_get_time();
@@ -583,6 +628,7 @@ static void cmd_infer_task(void *arg) {
                          (unsigned long)local_turn_id, (unsigned long)s_edge_turn_id);
                 best_valid_lbl = NULL;
                 best_unavail_lbl = NULL;
+                has_cross_slice_conflict = false;
                 break;
             }
             if (!slice_ptrs[s]) {
@@ -602,32 +648,59 @@ static void cmd_infer_task(void *arg) {
             last_conf = conf;
             if (lbl) last_lbl = lbl;
 
-            if (match) {
-                bool is_two_syllable_cmd = (lbl && (strcmp(lbl, "bat_den") == 0 || strcmp(lbl, "tat_den") == 0));
+            if (!match && slice_offsets[s] >= 0 && lbl != NULL) {
+                if (strcmp(lbl, "unknown") == 0 && conf > natural_unknown_conf) {
+                    natural_unknown_conf = conf;
+                } else if (strcmp(lbl, "noise") == 0 && conf > natural_noise_conf) {
+                    natural_noise_conf = conf;
+                }
+            }
+
+            if (match && lbl != NULL) {
+                bool is_two_syllable_cmd = (strcmp(lbl, "bat_den") == 0 || strcmp(lbl, "tat_den") == 0);
                 if (is_two_syllable_cmd && speech_span_chunks >= 18 && total_user_chunks >= 15 && conf < 0.76f) {
                     ESP_LOGW(TAG, ">>> [SPAN MISMATCH] Câu nói rất dài (Span=%d, Active=%d) với điểm '%s' (%.1f%% < 76%%) -> Bỏ qua! <<<",
                              speech_span_chunks, total_user_chunks, lbl, conf * 100.0f);
                     continue;
                 }
 
+                // Kiểm tra đồng thuận nhãn giữa các lát cắt: nếu 2 lát cắt của cùng 1 câu nói
+                // ra 2 lệnh khác nhau (vd: Slice 1 'tat_cong_tac' nhưng Slice 2 'tat_den'),
+                // đánh dấu mâu thuẫn để chuyển mượt sang Gemini Live (đã buffer sẵn PCM), tuyệt đối không bật/tắt nhầm thiết bị!
+                const char *prior_cmd_lbl = best_valid_lbl ? best_valid_lbl : best_unavail_lbl;
+                if (prior_cmd_lbl != NULL && strcmp(prior_cmd_lbl, lbl) != 0) {
+                    has_cross_slice_conflict = true;
+                    conflict_lbl_a = prior_cmd_lbl;
+                    conflict_lbl_b = lbl;
+                    ESP_LOGW(TAG, ">>> [SLICE CONFLICT] Mâu thuẫn nhãn giữa các lát cắt ('%s' vs '%s') -> Chuyển Gemini Live xử lý chính xác! <<<",
+                             conflict_lbl_a, conflict_lbl_b);
+                    break;
+                }
+
                 if (is_command_device_enabled(lbl)) {
+                    valid_match_count++;
                     if (conf > best_valid_conf) {
                         best_valid_lbl = lbl;
                         best_valid_conf = conf;
                         best_valid_slice_name = slice_names[s];
+                        best_valid_slice_offset = slice_offsets[s];
                     }
-                    // Chỉ thoát sớm khi đạt độ tin cậy cao (>= 85%)
-                    if (conf >= 0.85f) {
+                    // Chỉ thoát sớm khi lát tự nhiên (không đệm âm nhân tạo) đạt độ tin cậy rất cao (>= 80%)
+                    // hoặc đã có >= 2 lát cắt đồng thuận cùng một nhãn lệnh với điểm >= 70%
+                    if ((slice_offsets[s] >= 0 && conf >= 0.80f) ||
+                        (valid_match_count >= 2 && best_valid_conf >= 0.70f)) {
                         break;
                     }
                 } else {
+                    unavail_match_count++;
                     ESP_LOGI(TAG, ">>> [LOCAL IGNORE]: Khớp nhãn '%s' (%.1f%%) nhưng thiết bị chưa ghép nối! <<<",
-                             lbl ? lbl : "none", conf * 100.0f);
+                             lbl, conf * 100.0f);
                     if (conf > best_unavail_conf) {
                         best_unavail_lbl = lbl;
                         best_unavail_conf = conf;
                     }
-                    if (conf >= 0.88f) {
+                    if ((slice_offsets[s] >= 0 && conf >= 0.90f) ||
+                        (unavail_match_count >= 2 && best_unavail_conf >= 0.85f)) {
                         break;
                     }
                 }
@@ -636,6 +709,28 @@ static void cmd_infer_task(void *arg) {
                     break;
                 }
             }
+        }
+
+        // Chốt kiểm tra Đồng thuận (Cross-Slice Consensus):
+        // 1. Nếu 2 lát cắt mâu thuẫn nhãn lệnh -> Không thực thi cục bộ, giao toàn bộ buffer cho Gemini Live.
+        // 2. Nếu chỉ duy nhất lát bù biên âm nhân tạo (Left-Pad, Offset < 0) khớp yếu (< 80%),
+        //    trong khi các lát tự nhiên (Offset >= 0) không xác nhận và báo unknown cao (>= 60%) -> Giao cho Gemini Live.
+        if (has_cross_slice_conflict) {
+            best_valid_lbl = NULL;
+            best_unavail_lbl = NULL;
+        } else if (best_valid_lbl != NULL &&
+                   valid_match_count == 1 &&
+                   best_valid_slice_offset < 0 &&
+                   best_valid_conf < 0.80f &&
+                   natural_unknown_conf >= 0.60f) {
+            ESP_LOGW(TAG, ">>> [CONSENSUS GUARD] Chỉ lát đệm nhân tạo (Offset=%d) khớp yếu '%s' (%.1f%% < 80%%) nhưng lát tự nhiên báo unknown %.1f%% -> Chuyển Gemini Live! <<<",
+                     best_valid_slice_offset, best_valid_lbl, best_valid_conf * 100.0f, natural_unknown_conf * 100.0f);
+            best_valid_lbl = NULL;
+        } else if (best_unavail_lbl != NULL &&
+                   unavail_match_count == 1 &&
+                   best_unavail_conf < 0.80f &&
+                   natural_unknown_conf >= 0.60f) {
+            best_unavail_lbl = NULL;
         }
 
         if (best_valid_lbl && is_command_device_online(best_valid_lbl)) {
@@ -681,14 +776,6 @@ static void cmd_infer_task(void *arg) {
         cmd_infer_finalize_cloud_turn(local_turn_id, true, last_lbl, last_conf);
     }
 }
-
-// A high score in one window can be a fragment of the phrase. Confirm a
-// single-window candidate with the next 250 ms window before playing the ding.
-typedef struct {
-    bool active;
-    float score;
-    int max_rms;
-} wake_pending_t;
 
 static void audio_recording_task(void *arg) {
     ESP_LOGI(TAG, "Audio Processing Task Started (Dual-Model Edge Impulse Engine).");
@@ -747,21 +834,23 @@ static void audio_recording_task(void *arg) {
     int streaming_counter = 0;
     int responding_log_counter = 0;
     int prev_wake_rms = 0;
-    wake_pending_t wake_pending = {0};
     bool was_waiting_infer = false;
     bool was_voice_suppressed = false;
 
     ESP_LOGI(TAG, "==================================================");
     ESP_LOGI(TAG, " HỆ THỐNG LẮNG NGHE ĐÃ SẴN SÀNG (HYBRID DUAL-MODEL)!");
-    ESP_LOGI(TAG, " - Wake Word: 'Hey Cherry' (Continuous 250ms)");
+    ESP_LOGI(TAG, " - Wake Word: 'Hey Cherry' (Uniform Continuous MFCC + 16-Subframe Verifier)");
     ESP_LOGI(TAG, " - Command Control: 6 Smart Home Labels (1.5s Buffer, Decoupled Core 1 Task)");
     ESP_LOGI(TAG, " - Cloud AI: Google Gemini Live API Streaming");
     ESP_LOGI(TAG, "==================================================");
 
+    // Xả sạch xung DC khởi động tích tụ trong I2S RX DMA suốt quá trình boot Wi-Fi/MQTT trước khi lắng nghe
+    audio_hal_flush_rx();
+    audio_hal_reset_dc_filter();
+    audio_vad_reset_trigger();
+    ei_wakeword_reset();
+
     while (1) {
-        if (s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD) {
-            wake_pending.active = false;
-        }
         switch (s_edge_state) {
             case AI_EDGE_STATE_IDLE_WAKEWORD: {
                 if (is_voice_suppressed()) {
@@ -784,7 +873,6 @@ static void audio_recording_task(void *arg) {
                     was_voice_suppressed = false;
                     audio_hal_flush_rx();
                     ei_wakeword_reset();
-                    wake_pending.active = false;
                 }
 
                 // Mutually Exclusive Guard: Không chạy Wake Word khi Model 2 đang suy luận
@@ -793,7 +881,6 @@ static void audio_recording_task(void *arg) {
                 taskEXIT_CRITICAL(&s_infer_mux);
                 if (infer_busy_idle) {
                     was_waiting_infer = true;
-                    wake_pending.active = false;
                     vTaskDelay(pdMS_TO_TICKS(10));
                     break;
                 }
@@ -801,7 +888,6 @@ static void audio_recording_task(void *arg) {
                     was_waiting_infer = false;
                     audio_hal_flush_rx();
                     ei_wakeword_reset();
-                    wake_pending.active = false;
                 }
 
                 // Single-Owner Wakeword Reset (chỉ thực thi trên audio_recording_task)
@@ -814,7 +900,6 @@ static void audio_recording_task(void *arg) {
                 taskEXIT_CRITICAL(&s_infer_mux);
                 if (do_ww_reset) {
                     ei_wakeword_reset();
-                    wake_pending.active = false;
                 }
 
                 // Kiểm tra yêu cầu kích hoạt thủ công từ nút nhấn BOOT / màn hình cảm ứng
@@ -834,7 +919,6 @@ static void audio_recording_task(void *arg) {
                 taskEXIT_CRITICAL(&s_infer_mux);
 
                 if (manual_wake) {
-                    wake_pending.active = false;
                     prev_wake_rms = 0;
                     ESP_LOGI(TAG, "**************************************************");
                     ESP_LOGI(TAG, ">>> KÍCH HOẠT THỦ CÔNG (NÚT BOOT / MÀN HÌNH CẢM ỨNG)! <<<");
@@ -893,58 +977,29 @@ static void audio_recording_task(void *arg) {
                     int ambient = audio_dsp_get_ambient_noise();
                     int max_rms_2slices = (rms > prev_wake_rms) ? rms : prev_wake_rms;
 
-                    // Every captured 250 ms slice must reach the continuous classifier.
-                    // Skipping quiet slices leaves its internal 1 s window out of sync.
-                    bool model_match = ei_wakeword_process_slice(wake_slice_buffer, wake_slice_size,
-                                                                  &confidence, &label);
-                    if (confidence < 0.30f && rms < ambient * 2) {
-                        audio_dsp_update_ambient_noise(rms);
-                    }
-
-                    int min_snr_rms = (int)(ambient * 1.6f + 10.0f);
-                    if (min_snr_rms < 30) min_snr_rms = 30;
-                    bool detected = false;
-                    bool was_pending = wake_pending.active;
-
-                    if (was_pending) {
-                        // A second window can confirm a peak without imposing a fixed
-                        // word duration or rejecting speech after a conversation.
-                        bool followup = model_match ||
-                            (label && strcmp(label, "hey_cherry") == 0 && confidence >= 0.30f);
-                        if (followup) {
-                            float followup_score = confidence;
-                            detected = true;
-                            confidence = fmaxf(confidence, wake_pending.score);
-                            max_rms_2slices = wake_pending.max_rms;
-                            ESP_LOGI(TAG, "[WAKE_ACCEPT] peak confirmed by next slice: score=%.1f%% followup=%.1f%%",
-                                     wake_pending.score * 100.0f, followup_score * 100.0f);
-                        } else {
-                            ESP_LOGI(TAG, "[WAKE_REJECT] isolated peak: score=%.1f%% next=%.1f%% top=%s",
-                                     wake_pending.score * 100.0f, confidence * 100.0f,
-                                     label ? label : "none");
-                        }
-                        wake_pending.active = false;
-                    }
-
-                    if (!detected && model_match && !was_pending) {
-                        if (max_rms_2slices < min_snr_rms) {
-                            ESP_LOGI(TAG, "[WAKE_REJECT] low energy: score=%.1f%% rms=%d min=%d",
-                                     confidence * 100.0f, max_rms_2slices, min_snr_rms);
-                        } else if (ei_wakeword_last_match_was_dual()) {
-                            // The model already saw two overlapping windows agree.
-                            detected = true;
-                            ESP_LOGI(TAG, "[WAKE_ACCEPT] dual slice: score=%.1f%%", confidence * 100.0f);
-                        } else {
-                            wake_pending.active = true;
-                            wake_pending.score = confidence;
-                            wake_pending.max_rms = max_rms_2slices;
-                            ESP_LOGI(TAG, "[WAKE_PENDING] peak=%.1f%%; checking next 250ms slice",
-                                     confidence * 100.0f);
+                    uint8_t sub_webrtc_mask = 0;
+                    for (int sub = 0; sub < 4; sub++) {
+                        if (audio_vad_instant_webrtc_chunk(&wake_slice_buffer[sub * EI_WAKEWORD_SUBFRAME_SAMPLES],
+                                                           EI_WAKEWORD_SUBFRAME_SAMPLES)) {
+                            sub_webrtc_mask |= (uint8_t)(1U << sub);
                         }
                     }
+
+                    bool detected = ei_wakeword_process_slice(wake_slice_buffer, wake_slice_size,
+                                                              ambient, sub_webrtc_mask,
+                                                              &confidence, &label);
+                    if (!detected && confidence < 0.25f) {
+                        // Bộ theo dõi sàn ồn trong audio_hal đã tự kháng giọng nói ngắn (< 3.1s),
+                        // gọi đều đặn mỗi khung phụ 62.5ms để không bị kẹt sàn ồn thấp khi môi trường có quạt/điều hòa.
+                        for (int sub = 0; sub < 4; sub++) {
+                            int sub_rms = audio_vad_get_rms(&wake_slice_buffer[sub * EI_WAKEWORD_SUBFRAME_SAMPLES],
+                                                            EI_WAKEWORD_SUBFRAME_SAMPLES);
+                            audio_dsp_update_ambient_noise(sub_rms);
+                        }
+                    }
+
                     if (detected) {
                         ei_wakeword_reset();
-                        wake_pending.active = false;
                         prev_wake_rms = 0;
                         ESP_LOGI(TAG, "**************************************************");
                         ESP_LOGI(TAG, ">>> PHÁT HIỆN TỪ KHÓA 'HEY CHERRY'! (Score: %.1f%%, RMS: %d, Max2Slices: %d) <<<", confidence * 100.0f, rms, max_rms_2slices);
@@ -993,7 +1048,6 @@ static void audio_recording_task(void *arg) {
                         prev_wake_rms = rms;
                     }
                 } else {
-                    wake_pending.active = false;
                     prev_wake_rms = 0;
                     ei_wakeword_reset();
                     ESP_LOGW(TAG, "Mic read mismatch: %u != %u", (unsigned int)bytes_read, (unsigned int)bytes_to_read);
@@ -1047,6 +1101,30 @@ static void audio_recording_task(void *arg) {
                     break;
                 }
                 prev_wake_rms = 0;
+
+                // 1. Trong lúc chờ chuông Ding dứt: kiểm tra theo bước 10ms và mở cổng thu NGAY LẬP TỨC (0ms trễ),
+                // tuyệt đối không block đọc chunk 60ms rồi vứt bỏ làm mất âm tiết đầu ngay sau tiếng Ding.
+                if (!wake_dma_flushed) {
+                    if (!audio_hal_is_wake_recording_ready()) {
+                        audio_hal_flush_rx();
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        break;
+                    }
+                    wake_dma_flushed = true;
+                    audio_hal_flush_rx();
+                    audio_hal_reset_dc_filter();
+                    audio_vad_reset_trigger();
+                    voice_endpointer_init(&s_endpointer);
+                    preroll_count = 0;
+                    preroll_idx = 0;
+                    if (s_preroll_buffer) {
+                        memset(s_preroll_buffer, 0, PREROLL_BUFFER_SIZE);
+                    }
+                    memset(s_preroll_webrtc, 0, sizeof(s_preroll_webrtc));
+                    memset(cmd_webrtc_flags, 0, sizeof(cmd_webrtc_flags));
+                    ESP_LOGI(TAG, ">>> [RECORDING OPEN] Chuông Ding đã dứt -> Bắt đầu thu âm câu lệnh! <<<");
+                }
+
                 size_t bytes_to_read = STREAM_CHUNK_SAMPLES * sizeof(int16_t);
                 size_t bytes_read = audio_hal_record_chunk(stream_chunk_buffer, bytes_to_read);
 
@@ -1060,29 +1138,6 @@ static void audio_recording_task(void *arg) {
 
                 if (bytes_read == bytes_to_read) {
                     audio_hal_apply_dc_filter(stream_chunk_buffer, STREAM_CHUNK_SAMPLES);
-
-                    // 1. Quản lý thời điểm bắt đầu thu âm: Mở sau khi chuông Ding kết thúc
-                    if (!audio_hal_is_wake_recording_ready()) {
-                        break;
-                    }
-
-                    // Ngay khi chuông Ding vừa dứt: xả sạch DMA RX và reset bộ lọc DC
-                    if (!wake_dma_flushed) {
-                        wake_dma_flushed = true;
-                        audio_hal_flush_rx();
-                        audio_hal_reset_dc_filter();
-                        audio_vad_reset_trigger();
-                        voice_endpointer_init(&s_endpointer);
-                        preroll_count = 0;
-                        preroll_idx = 0;
-                        if (s_preroll_buffer) {
-                            memset(s_preroll_buffer, 0, PREROLL_BUFFER_SIZE);
-                        }
-                        memset(s_preroll_webrtc, 0, sizeof(s_preroll_webrtc));
-                        memset(cmd_webrtc_flags, 0, sizeof(cmd_webrtc_flags));
-                        ESP_LOGI(TAG, ">>> [RECORDING OPEN] Chuông Ding đã dứt -> Bắt đầu thu âm câu lệnh! <<<");
-                        break;
-                    }
 
                     int rms = 0;
                     float voice_thresh = 0.0f;
@@ -1125,7 +1180,10 @@ static void audio_recording_task(void *arg) {
                             break;
                         }
 
-                        if (cmd_start_voice_streak >= VOICE_START_MIN_CHUNKS) {
+                        // Kích hoạt ngay ở 2 chunks (120ms) nếu giọng nói rõ ràng ngay sau tiếng Ding (>= 1.30x start_thresh),
+                        // hoặc 3 chunks (180ms) ở mức nói nhỏ bình thường để vẫn miễn nhiễm gai nhiễu 1-2 chunk.
+                        bool fast_strong_onset = (cmd_start_voice_streak >= 2) && ((float)rms >= voice_thresh * 1.30f);
+                        if (cmd_start_voice_streak >= VOICE_START_MIN_CHUNKS || fast_strong_onset) {
                             command_speech_started = true;
                             s_endpointer.silence_counter = 0;
                             s_endpointer.speech_streak = cmd_start_voice_streak;
@@ -1273,6 +1331,18 @@ static void audio_recording_task(void *arg) {
                 bool still_streaming = (s_edge_state == AI_EDGE_STATE_STREAMING_SPEECH);
                 taskEXIT_CRITICAL(&s_infer_mux);
                 if (!still_streaming) {
+                    break;
+                }
+
+                if (s_turn_cloud_attached && !s_cmd_infer_busy && !ai_cloud_is_accepting_audio()) {
+                    ESP_LOGI(TAG, ">>> [CLOUD SYNC] Cloud da ngung nhan mic (Server VAD/Speaking) -> Dung thu am & chuyen sang AI_RESPONDING! <<<");
+                    taskENTER_CRITICAL(&s_infer_mux);
+                    s_manual_finish_requested = false;
+                    s_edge_state = AI_EDGE_STATE_AI_RESPONDING;
+                    taskEXIT_CRITICAL(&s_infer_mux);
+                    ei_wakeword_reset();
+                    s_responding_silent_cycles = 0;
+                    responding_log_counter = 0;
                     break;
                 }
 

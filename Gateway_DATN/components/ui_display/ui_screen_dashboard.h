@@ -20,7 +20,7 @@ void ui_screen_dashboard_update_state(const gateway_device_state_t *state);
 void ui_screen_dashboard_update_time(const struct tm *timeinfo);
 
 // Cập nhật thông tin hệ thống mạng trên Header Bar và Tab Hệ thống
-void ui_screen_dashboard_update_network(bool wifi_ok, const char *ip_str, int8_t rssi, bool cloud_ok);
+void ui_screen_dashboard_update_network(bool wifi_ok, const char *ssid_str, const char *ip_str, int8_t rssi, bool cloud_ok);
 
 // Chọn Tab hiển thị (0: Thiết bị, 1: Môi trường, 2: Hệ thống)
 void ui_screen_dashboard_select_tab(uint16_t tab_idx);

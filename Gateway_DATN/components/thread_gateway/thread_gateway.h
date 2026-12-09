@@ -33,6 +33,11 @@ esp_err_t thread_gateway_set_dimmer(uint8_t brightness);
 bool thread_gateway_is_rcp_connected(void);
 
 /**
+ * @brief Kiem tra OpenThread Host tren Gateway da attach vao mang Thread (Child/Router/Leader) hay chua.
+ */
+bool thread_gateway_is_attached(void);
+
+/**
  * @brief Dem so luong thiet bi Thread dang online trong bang SRP Server.
  */
 uint8_t thread_gateway_get_node_count(void);

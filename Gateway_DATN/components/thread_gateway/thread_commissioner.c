@@ -41,7 +41,7 @@
 #define COMMISSIONER_LEADER_HEAL_DELAY_MS  6000LL
 #define COMMISSIONER_RETRY_INTERVAL_MS     2000LL
 #define COMMISSIONER_NETDATA_RETRY_MS      5000LL
-#define COMMISSIONER_CARD_FALLBACK_MS      4000LL
+#define COMMISSIONER_CARD_FALLBACK_MS      5000LL
 #define COMMISSIONER_STALE_CANDIDATE_MS    10000LL
 #define COMMISSIONER_VERIFY_TIMEOUT_MS     25000LL
 #define COMMISSIONER_PAIRING_VERIFY_SEC    60U
@@ -367,8 +367,8 @@ static void comm_worker_step(void)
         }
     }
 
-    // 4. Nếu Joiner đã Finalize > 1.8s mà gói /report định danh chưa kịp tới, hiện thẻ fallback trước
-    //    (ngay khi /report tới sau đó, thẻ sẽ tự động cập nhật sang tên thiết bị thật).
+    // 4. Nếu Joiner đã Finalize > 5.0s mà gói /report định danh chưa kịp tới, mới hiện thẻ fallback
+    //    (bình thường node đã sửa race s_pairing_in_progress sẽ gửi /report trong <1s nên thẻ hiện thẳng tên chuẩn ngay từ đầu).
     if (s_scanning && !s_pairing_active && s_joiner_finalized && !s_card_shown &&
         s_finalized_at_ms > 0 && (now_ms - s_finalized_at_ms >= COMMISSIONER_CARD_FALLBACK_MS)) {
         s_card_shown = true;

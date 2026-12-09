@@ -1,3 +1,4 @@
 # Ignore redundant mirror/symlink directory
 thread_mesh_repos/
 report_assets/
+i2s_example/i2s_recorder_test/

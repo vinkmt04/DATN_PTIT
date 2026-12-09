@@ -202,23 +202,30 @@ static void on_thread_report(const char *payload) {
 static void mesh_monitor_task(void *pvParameters) {
     ESP_LOGI(TAG, "Thread Mesh Presence Monitor Task started.");
 
-    // Chờ 1.5s cho OpenThread stack và RCP khởi tạo ổn định, chủ động Probe ngay các Node đã lưu trong NVS
-    vTaskDelay(pdMS_TO_TICKS(1500));
-    if (gateway_state_is_relay_registered()) {
-        ESP_LOGI(TAG, ">>> Proactive Boot Probe: Relay registered -> Sending CoAP GET /relay <<<");
-        actuator_read_relay();
-    }
-    if (gateway_state_is_dimmer_registered()) {
-        ESP_LOGI(TAG, ">>> Proactive Boot Probe: Dimmer registered -> Sending CoAP GET /light <<<");
-        actuator_read_brightness();
-    }
-    if (gateway_state_is_sensor_registered()) {
-        ESP_LOGI(TAG, ">>> Proactive Boot Probe: Sensor registered -> Polling DHT11 telemetry <<<");
-        sensor_client_poll_now();
-    }
+    bool was_attached = false;
+    int64_t last_relay_probe_ms = 0;
+    int64_t last_dimmer_probe_ms = 0;
+    int64_t last_sensor_probe_ms = 0;
+    uint8_t relay_boot_probes = 0;
+    uint8_t dimmer_boot_probes = 0;
+    uint8_t sensor_boot_probes = 0;
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
 
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        bool attached = thread_gateway_is_attached();
+        int64_t now_ms = esp_timer_get_time() / 1000;
+
+        if (attached && !was_attached) {
+            ESP_LOGI(TAG, ">>> Thread Host ATTACHED -> Scheduling immediate Proactive Probe for registered nodes <<<");
+            relay_boot_probes = 0;
+            dimmer_boot_probes = 0;
+            sensor_boot_probes = 0;
+            last_relay_probe_ms = 0;
+            last_dimmer_probe_ms = 0;
+            last_sensor_probe_ms = 0;
+        }
+        was_attached = attached;
 
         bool relay_on  = thread_gateway_is_relay_online();
         bool dimmer_on = thread_gateway_is_dimmer_online();
@@ -228,11 +235,42 @@ static void mesh_monitor_task(void *pvParameters) {
         gateway_state_set_node_presence(relay_on, dimmer_on, sensor_on);
         gateway_state_set_mesh_count(count);
 
+        // Chủ động đồng bộ trạng thái ngay khi Gateway đã attach vào mạng Thread (tối đa 2 lần cách nhau 8s nếu node chưa kịp phản hồi),
+        // tránh bắn trượt ở mốc 1.5s khi Host còn detached khiến Relay phải đợi hết chu kỳ heartbeat 30s!
+        if (attached && !thread_commissioner_is_scanning() && !thread_commissioner_is_pairing_active()) {
+            if (gateway_state_is_relay_registered() && !relay_on &&
+                relay_boot_probes < 2 && (now_ms - last_relay_probe_ms >= 8000)) {
+                relay_boot_probes++;
+                last_relay_probe_ms = now_ms;
+                ESP_LOGI(TAG, ">>> Proactive Probe (%u/2): Relay registered & not synced -> Sending CoAP GET /relay <<<",
+                         (unsigned)relay_boot_probes);
+                actuator_read_relay();
+            }
+            if (gateway_state_is_dimmer_registered() && !dimmer_on &&
+                dimmer_boot_probes < 2 && (now_ms - last_dimmer_probe_ms >= 8000)) {
+                dimmer_boot_probes++;
+                last_dimmer_probe_ms = now_ms;
+                ESP_LOGI(TAG, ">>> Proactive Probe (%u/2): Dimmer registered & not synced -> Sending CoAP GET /light <<<",
+                         (unsigned)dimmer_boot_probes);
+                actuator_read_brightness();
+            }
+            if (gateway_state_is_sensor_registered() && !sensor_on &&
+                sensor_boot_probes < 2 && (now_ms - last_sensor_probe_ms >= 8000)) {
+                sensor_boot_probes++;
+                last_sensor_probe_ms = now_ms;
+                ESP_LOGI(TAG, ">>> Proactive Probe (%u/2): Sensor registered & not synced -> Polling DHT11 telemetry <<<",
+                         (unsigned)sensor_boot_probes);
+                sensor_client_poll_now();
+            }
+        }
+
         static uint32_t s_mem_log_cycle = 0;
         if (++s_mem_log_cycle >= 30) { // Mỗi 60 giây in audit bộ nhớ
             s_mem_log_cycle = 0;
             sys_core_print_memory_stats("RUNTIME_HEALTH");
         }
+
+        vTaskDelay(pdMS_TO_TICKS(2000));
     }
 }
 

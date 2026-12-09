@@ -45,7 +45,7 @@ static size_t s_ws_rx_len = 0;
 static unsigned char *s_rx_pcm_buf = NULL;
 
 // Timeouts
-#define RESPONSE_TIMEOUT_MS  6000   // Chờ phản hồi đầu tiên từ Gemini: 6s
+#define RESPONSE_TIMEOUT_MS  8000   // Chờ phản hồi/toolCall đầu tiên từ Gemini sau khi chốt câu: 8s
 #define CHUNK_TIMEOUT_MS     5000   // Chờ chunk tiếp theo giữa chừng: 5s (phản ứng nhanh khi cloud ngừng cấp audio)
 #define WS_KEEP_ALIVE_TIMEOUT_MS 15000 // Giữ kết nối ngầm 15 giây (Keep-Alive Idle Pool)
 #define WS_RECONNECT_COOLDOWN_MS 300   // Cooldown kết nối lại 300ms (đủ cho lwIP TCP socket teardown, không chặn câu lệnh liên tiếp)
@@ -91,6 +91,7 @@ static uint32_t s_last_disconnect_time_ms = 0;
 // Cờ theo dõi trạng thái đã truyền audio trong lượt (phục vụ keep-alive / clean session khi hủy)
 static volatile bool s_audio_sent_in_turn = false;
 static volatile bool s_turn_ending = false;
+static volatile bool s_server_activity_ended = false;
 #define TOOL_BIT_DIMMER (1 << 0)
 #define TOOL_BIT_RELAY  (1 << 1)
 
@@ -127,6 +128,7 @@ static volatile bool s_ws_reprewarm_needed = false;
 static void reset_turn_flags(bool reset_mute) {
     s_turn_ending = false;
     s_audio_sent_in_turn = false;
+    s_server_activity_ended = false;
     s_tx_pcm_len = 0;
     s_tx_pcm_first_ms = 0;
     s_tool_call_count = 0;
@@ -294,9 +296,16 @@ static void parse_server_message(const char *json_string) {
         return;
     }
 
-    // Chốt chặn 1 (State Guard): Nếu Gateway đang ở AI_STATE_IDLE hoặc đang abort/flush,
-    // hủy bỏ ngay lập tức mọi gói tin trễ từ server để chống rò rỉ hoặc vòng lặp ngoài ý muốn.
-    if (s_current_state == AI_STATE_IDLE || s_abort_handling || s_abort_pending || s_rx_flush_requested) {
+    // Chốt chặn 1 (State Guard): Nếu Gateway đang ở AI_STATE_IDLE, đang AI_STATE_BUFFERING (chưa gửi dữ liệu lượt mới),
+    // hoặc đang abort/flush -> hủy bỏ ngay lập tức mọi gói tin trễ từ lượt cũ trên kênh Keep-Alive!
+    if (s_current_state == AI_STATE_IDLE ||
+        s_current_state == AI_STATE_BUFFERING ||
+        s_abort_handling || s_abort_pending || s_rx_flush_requested) {
+        return;
+    }
+    // Bảo vệ thêm ở AI_STATE_RECORDING: nếu chưa gửi bất kỳ âm thanh hay direct text nào của lượt hiện tại
+    // thì không thể có phản hồi hợp lệ từ server cho lượt này (chặn gói turnComplete/generationComplete rơi trễ).
+    if (s_current_state == AI_STATE_RECORDING && !s_audio_sent_in_turn && !s_pending_direct_text_turn) {
         return;
     }
 
@@ -756,11 +765,37 @@ static void parse_server_message(const char *json_string) {
         }
     }
 
-    // 4.2 Gateway quyết định lúc dừng mic; Server VAD có thể báo ACTIVITY_END
-    // khi audio còn nằm trong hàng đợi TX hoặc người dùng vẫn đang nói.
-    if (strstr(json_string, "\"voiceActivity\"") && strstr(json_string, "ACTIVITY_END")) {
-        if (s_current_state == AI_STATE_WAITING_AI && s_session_timer) {
-            xTimerReset(s_session_timer, 0);
+    // 4.2 Đồng bộ trạng thái Server VAD (ACTIVITY_START / ACTIVITY_END) để không gửi đè audioStreamEnd sau khi Server đã chốt lượt
+    if (strstr(json_string, "\"voiceActivity\"")) {
+        if (strstr(json_string, "ACTIVITY_START")) {
+            s_server_activity_ended = false;
+        } else if (strstr(json_string, "ACTIVITY_END")) {
+            if (s_audio_sent_in_turn) {
+                s_server_activity_ended = true;
+                if (s_current_state == AI_STATE_RECORDING) {
+                    ESP_LOGI(TAG, ">>> [SERVER VAD] Gemini chốt ACTIVITY_END -> Đóng mic ngay & chờ AI phản hồi/gọi Tool! <<<");
+                    s_turn_ending = false;
+                    s_current_state = AI_STATE_WAITING_AI;
+                    expecting_first_chunk = true;
+                    if (s_tx_rb_mutex && xSemaphoreTake(s_tx_rb_mutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+                        if (s_tx_audio_ringbuf) {
+                            size_t dummy_sz;
+                            uint8_t *dummy_it;
+                            while ((dummy_it = (uint8_t *)xRingbufferReceive(s_tx_audio_ringbuf, &dummy_sz, 0)) != NULL) {
+                                vRingbufferReturnItem(s_tx_audio_ringbuf, (void *)dummy_it);
+                            }
+                        }
+                        xSemaphoreGive(s_tx_rb_mutex);
+                    }
+                    if (s_session_timer) {
+                        xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(RESPONSE_TIMEOUT_MS), 0);
+                        xTimerStart(s_session_timer, 0);
+                    }
+                }
+            }
+            if (s_current_state == AI_STATE_WAITING_AI && s_session_timer) {
+                xTimerReset(s_session_timer, 0);
+            }
         }
     }
 
@@ -1037,7 +1072,7 @@ static void send_setup_frame(void) {
             "3. ĐIỀU KHIỂN THIẾT BỊ LINH HOẠT: Hiểu các cách nói tự nhiên và âm gần giống tiếng Việt (như 'bật/mở/tắt đèn', 'cho đèn sáng 50%%', 'bật/tắt công tắc', 'tắt hết các thiết bị'). Chỉ gọi 'control_dimmer' cho đèn/ánh sáng và 'control_relay' cho công tắc. Khi điều khiển nhiều thiết bị cùng lúc, hãy gọi ĐỒNG THỜI các hàm tương ứng trong cùng một 'toolCall'. "
             "4. THIẾT BỊ KHÔNG CÓ & LỖI NGOẠI TUYẾN: Nếu người dùng yêu cầu thiết bị không có trong nhà (quạt, tivi, điều hòa, máy bơm...), trả lời ngắn gọn 'Nhà hiện không có thiết bị này.' (nếu nằm trong câu ghép với thiết bị có sẵn, vẫn điều khiển thiết bị có sẵn rồi nói rõ thiết bị kia không có). Khi 'toolResponse' trả về 'error_permanent' hoặc 'do_not_retry: true', dừng gọi hàm và thông báo ngay tình trạng ngoại tuyến/lỗi bằng tiếng Việt. "
             "5. SAU KHI GỌI HÀM ĐIỀU KHIỂN THÀNH CÔNG: Phản hồi cực ngắn bằng tiếng Việt (dưới 5 từ, ví dụ: 'Đã bật đèn.', 'Đã tắt hết thiết bị.') và kết thúc lượt ngay. "
-            "6. HIỂU ÂM TIẾNG VIỆT KHI NHIỄU & ĐỊNH DẠNG: Người dùng nói tiếng Việt (chú ý các cụm lệnh ngắn như bật/tắt đèn, bật/tắt công tắc, hỏi nhiệt độ/độ ẩm dù nhận diện âm thanh gần giống từ nước ngoài). Chỉ nói 'Tôi chưa nghe rõ, bạn nói lại giúp tôi nhé.' khi thực sự chỉ có tiếng ồn hoặc hoàn toàn không có ý nghĩa. Tuyệt đối không xuất thẻ XML, HTML, SSML hay ký tự định dạng.",
+            "6. HIỂU ÂM TIẾNG VIỆT KHI NHIỄU & ĐỊNH DẠNG: Người dùng luôn nói tiếng Việt. Các cụm lệnh ngắn 2-3 âm tiết thường bị nhận diện âm gần giống tiếng Anh, hãy hiểu đúng nghĩa tiếng Việt tương ứng để xử lý theo Quy tắc 3 và 4: 'But then' / 'bat den' / 'bud then' là 'bật đèn'; 'tat den' / 'that then' / 'top then' là 'tắt đèn'; 'bat cong tac' / 'tat cong tac' là 'bật/tắt công tắc'. Chỉ nói 'Tôi chưa nghe rõ, bạn nói lại giúp tôi nhé.' khi thực sự chỉ có tiếng ồn hoặc hoàn toàn không có ý nghĩa. Tuyệt đối không xuất thẻ XML, HTML, SSML hay ký tự định dạng.",
             !st.dimmer_registered ? "Đèn chiếu sáng; " : "",
             !st.relay_registered ? "Công tắc điện; " : "",
             !st.sensor_registered ? "Cảm biến DHT11; " : ""
@@ -1592,6 +1627,8 @@ static void cloud_tx_task(void *arg) {
 
         // 3. Nếu KHÔNG phải AI_STATE_RECORDING (BUFFERING, WAITING_AI, EXECUTING_TOOL, WAITING_POST_TOOL_SPEECH, SPEAKING) -> continue ngay!
         if (s_current_state != AI_STATE_RECORDING) {
+            s_tx_pcm_len = 0;
+            s_tx_pcm_first_ms = 0;
             continue;
         }
 
@@ -1747,6 +1784,7 @@ static void cloud_tx_task(void *arg) {
             }
             float tx_gain = 2.0f;
             if (batch_peak >= 180) {
+                s_server_activity_ended = false;
                 tx_gain = 14000.0f / (float)batch_peak;
                 if (tx_gain > 6.0f) tx_gain = 6.0f;
                 if (tx_gain < 1.0f) tx_gain = 1.0f;
@@ -1806,9 +1844,9 @@ static void cloud_tx_task(void *arg) {
                     continue;
                 }
 
-                // Tái sử dụng buffer tĩnh PSRAM để bơm tối đa 1.44s im lặng sau phần im lặng đã thu tại Gateway.
+                // Tái sử dụng buffer tĩnh PSRAM để bơm tối đa 1.44s im lặng sau phần im lặng đã thu tại Gateway (ngắt ngay khi Server VAD đã báo ACTIVITY_END).
                 bool tx_aborted = false;
-                if (s_tx_pcm_buf && s_tx_base64_buf && s_tx_json_buf) {
+                if (!s_server_activity_ended && s_tx_pcm_buf && s_tx_base64_buf && s_tx_json_buf) {
                     memset(s_tx_pcm_buf, 0, TX_PCM_BATCH_BYTES);
                     size_t sil_b64_len = 0;
                     if (mbedtls_base64_encode(s_tx_base64_buf, TX_BASE64_BUF_SIZE - 1, &sil_b64_len, s_tx_pcm_buf, TX_PCM_BATCH_BYTES) == 0) {
@@ -1820,7 +1858,7 @@ static void cloud_tx_task(void *arg) {
                             ESP_LOGI(TAG, ">>> [TAIL SILENCE] Đang bơm tối đa 1.44s im lặng sạch để chốt Server VAD... <<<");
                             for (int s_idx = 0; s_idx < 8; s_idx++) {
                                 if (!s_is_ws_connected || s_abort_handling || s_abort_pending ||
-                                    s_current_state != AI_STATE_RECORDING || !s_turn_ending) {
+                                    s_current_state != AI_STATE_RECORDING || !s_turn_ending || s_server_activity_ended) {
                                     break;
                                 }
                                 if (ws_mutex && xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
@@ -1852,31 +1890,39 @@ static void cloud_tx_task(void *arg) {
                 s_current_state = AI_STATE_WAITING_AI;
                 expecting_first_chunk = true;
 
-                bool end_sent = false;
-                if (ws_mutex && xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                    if (ws_client != NULL && s_is_ws_connected) {
-                        const char *audio_stream_end_msg = "{\"realtimeInput\":{\"audioStreamEnd\":true}}";
-                        int sent = esp_websocket_client_send_text(ws_client, audio_stream_end_msg, strlen(audio_stream_end_msg), pdMS_TO_TICKS(4000));
-                        if (sent > 0) {
-                            end_sent = true;
-                            ESP_LOGI(TAG, "Sent audioStreamEnd:true (turn complete, all audio flushed). Waiting for AI response...");
-                            if (s_session_timer) {
-                                xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(RESPONSE_TIMEOUT_MS), 0);
-                                xTimerStart(s_session_timer, 0);
+                if (s_server_activity_ended) {
+                    ESP_LOGI(TAG, "Server VAD đã xác nhận ACTIVITY_END -> Bỏ qua audioStreamEnd dư thừa, chờ phản hồi AI...");
+                    if (s_session_timer) {
+                        xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(RESPONSE_TIMEOUT_MS), 0);
+                        xTimerStart(s_session_timer, 0);
+                    }
+                } else {
+                    bool end_sent = false;
+                    if (ws_mutex && xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+                        if (ws_client != NULL && s_is_ws_connected) {
+                            const char *audio_stream_end_msg = "{\"realtimeInput\":{\"audioStreamEnd\":true}}";
+                            int sent = esp_websocket_client_send_text(ws_client, audio_stream_end_msg, strlen(audio_stream_end_msg), pdMS_TO_TICKS(4000));
+                            if (sent > 0) {
+                                end_sent = true;
+                                ESP_LOGI(TAG, "Sent audioStreamEnd:true (turn complete, all audio flushed). Waiting for AI response...");
+                                if (s_session_timer) {
+                                    xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(RESPONSE_TIMEOUT_MS), 0);
+                                    xTimerStart(s_session_timer, 0);
+                                }
+                            } else {
+                                ESP_LOGE(TAG, "Failed to send audioStreamEnd! Aborting turn...");
                             }
                         } else {
-                            ESP_LOGE(TAG, "Failed to send audioStreamEnd! Aborting turn...");
+                            ESP_LOGE(TAG, "WebSocket disconnected before sending audioStreamEnd! Aborting turn...");
                         }
+                        xSemaphoreGive(ws_mutex);
                     } else {
-                        ESP_LOGE(TAG, "WebSocket disconnected before sending audioStreamEnd! Aborting turn...");
+                        ESP_LOGE(TAG, "Failed to take ws_mutex before sending audioStreamEnd! Aborting turn...");
                     }
-                    xSemaphoreGive(ws_mutex);
-                } else {
-                    ESP_LOGE(TAG, "Failed to take ws_mutex before sending audioStreamEnd! Aborting turn...");
-                }
 
-                if (!end_sent && !s_abort_pending && !s_abort_handling) {
-                    ai_cloud_abort();
+                    if (!end_sent && !s_abort_pending && !s_abort_handling) {
+                        ai_cloud_abort();
+                    }
                 }
             }
             // Nhường CPU khi TX RingBuffer đang tạm rỗng chờ mic để không làm đói cmd_infer_task và IDLE1
@@ -2253,7 +2299,8 @@ bool ai_cloud_is_busy(void) {
 }
 
 bool ai_cloud_is_accepting_audio(void) {
-    return (s_current_state == AI_STATE_BUFFERING || s_current_state == AI_STATE_RECORDING);
+    return (s_current_state == AI_STATE_BUFFERING || s_current_state == AI_STATE_RECORDING) &&
+           !s_turn_ending && !s_server_activity_ended;
 }
 
 bool ai_cloud_is_ready(void) {
