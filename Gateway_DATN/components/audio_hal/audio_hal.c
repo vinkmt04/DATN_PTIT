@@ -1,4 +1,5 @@
 #include "audio_hal.h"
+#include "playback_policy.h"
 #include "esp_log.h"
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
@@ -19,16 +20,12 @@ static size_t s_tx_rb_size = 0;
 static i2s_chan_handle_t rx_handle = NULL;
 static i2s_chan_handle_t tx_handle = NULL;
 static vad_handle_t s_vad_inst = NULL;
-static volatile bool s_flush_requested = false;
+static _Atomic bool s_flush_requested = false;
 volatile bool is_buffering = false;
 volatile uint32_t buffered_bytes = 0;
-#define JITTER_BUFFER_TARGET_BYTES 43200 // ~900ms Pre-buffer (24000Hz * 2 bytes * 0.90s = 43.2KB)
-#define JITTER_BUFFER_TIMEOUT_MS   1200  // Timeout gom gói đầu lượt
-#define REBUFFER_TARGET_BYTES      19200 // ~400ms Re-buffer giữa lượt
-#define REBUFFER_TIMEOUT_MS        500   // Timeout gom lại giữa lượt (tính từ khi có byte đầu tiên)
-
-static volatile uint32_t s_buffering_wait_ms = 0;
-static volatile bool s_is_re_buffering = false;
+static volatile unsigned s_underruns;
+static volatile TickType_t s_dma_written_at;
+static volatile bool s_dma_pending;
 static volatile bool is_turn_active = false;
 
 void audio_hal_set_turn_active(bool active) {
@@ -50,11 +47,13 @@ static uint32_t get_tx_buffered_bytes(void) {
 }
 
 static void audio_playback_task(void *arg) {
-    ESP_LOGI(TAG, "Audio Playback Task started on Core 1 (Priority 8, Internal SRAM DMA Bounce Buffer).");
+    ESP_LOGI(TAG, "Audio Playback Task started on Core 1 (Priority 8, gain=1.5, stack=PSRAM, DMA buffer=internal).");
     size_t item_size;
-    bool is_i2s_enabled = true; // Started enabled in init
+    unsigned tx_failures = 0;
+    TickType_t fill_start = 0;
+    bool filling = false;
     uint32_t idle_time_ms = 0;
-    uint32_t underrun_empty_ms = 0;
+    bool stream_written = false;
 
     // Cấp phát Bounce Buffer trong Internal SRAM DMA để decoupling hoàn toàn RingBuffer PSRAM khỏi i2s_channel_write
     size_t bounce_size = 4096;
@@ -66,7 +65,7 @@ static void audio_playback_task(void *arg) {
     }
     if (!bounce_buf) {
         ESP_LOGE(TAG, "CRITICAL: Failed to allocate internal DMA bounce buffer! Stopping audio_playback_task.");
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);
         return;
     }
 
@@ -77,76 +76,79 @@ static void audio_playback_task(void *arg) {
         // Nếu có yêu cầu xả đệm (Barge-In hoặc đổi lượt):
         // Chỉ duy nhất task này được đọc và xả ringbuf để đảm bảo an toàn tuyệt đối (Single-Reader Thread Safety)
         if (s_flush_requested) {
-            s_flush_requested = false;
             size_t dummy_sz;
             uint8_t *dummy_it;
             while ((dummy_it = (uint8_t *)xRingbufferReceiveUpTo(tx_ringbuf, &dummy_sz, 0, 8192)) != NULL) {
                 vRingbufferReturnItem(tx_ringbuf, (void *)dummy_it);
             }
             buffered_bytes = 0;
-            s_buffering_wait_ms = 0;
-            s_is_re_buffering = false;
-            underrun_empty_ms = 0;
+            filling = false;
+            stream_written = false;
+            s_flush_requested = false;
         }
 
         if (is_buffering) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            buffered_bytes = get_tx_buffered_bytes();
-            if (buffered_bytes == 0) {
-                s_buffering_wait_ms = 0;
-                if (!is_turn_active) {
-                    is_buffering = false;
-                    s_is_re_buffering = false;
-                }
+            if (!buffered_bytes) {
+                filling = false;
+                if (!is_turn_active) is_buffering = false;
             } else {
-                s_buffering_wait_ms += 10;
-                uint32_t target_bytes = s_is_re_buffering ? REBUFFER_TARGET_BYTES : JITTER_BUFFER_TARGET_BYTES;
-                uint32_t timeout_ms = s_is_re_buffering ? REBUFFER_TIMEOUT_MS : JITTER_BUFFER_TIMEOUT_MS;
-                bool timeout_start = (s_buffering_wait_ms >= timeout_ms);
-                // Thoát buffering nếu đủ target bytes, câu trả lời kết thúc (!is_turn_active), hoặc đã có dữ liệu và chờ quá timeout
-                if (buffered_bytes >= target_bytes || timeout_start || !is_turn_active) {
-                    const char *timeout_str = timeout_start
-                                                  ? (s_is_re_buffering ? ", 500ms timeout" : ", 1200ms timeout")
-                                                  : "";
+                TickType_t now = xTaskGetTickCount();
+                if (!filling) {
+                    fill_start = now;
+                    filling = true;
+                }
+                uint32_t elapsed = (now - fill_start) * portTICK_PERIOD_MS;
+                playback_policy_t policy = playback_policy(s_underruns);
+                if (playback_ready(policy, buffered_bytes, elapsed, is_turn_active)) {
                     is_buffering = false;
-                    s_is_re_buffering = false;
-                    s_buffering_wait_ms = 0;
-                    underrun_empty_ms = 0;
-                    ESP_LOGI(TAG, "Jitter buffer filled (%lu bytes%s), starting playback.",
-                             (unsigned long)buffered_bytes, timeout_str);
+                    ESP_LOGI(TAG, "[PLAY_READY] bytes=%lu waited=%lu ms refills=%u",
+                             (unsigned long)buffered_bytes, (unsigned long)elapsed, s_underruns);
                 }
             }
-            continue;
+            if (is_buffering) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
         }
+        filling = false;
 
-        // Nhận từng khối nhỏ (tối đa bounce_size) bằng xRingbufferReceiveUpTo và luôn copy qua DMA bounce_buf.
-        uint8_t *item = (uint8_t *)xRingbufferReceiveUpTo(tx_ringbuf, &item_size, pdMS_TO_TICKS(20), bounce_size);
+        // Do not sleep inside receive across a change from idle to buffering:
+        // otherwise the first packet can reach DMA before the buffer is ready.
+        uint8_t *item = buffered_bytes ?
+            (uint8_t *)xRingbufferReceiveUpTo(tx_ringbuf, &item_size, 0, bounce_size) : NULL;
         if (item != NULL) {
             idle_time_ms = 0;
-            underrun_empty_ms = 0;
             s_speaker_active = true;
-            if (!is_i2s_enabled) {
-                esp_err_t err = i2s_channel_enable(tx_handle);
-                if (err == ESP_OK) {
-                    is_i2s_enabled = true;
-                    ESP_LOGI(TAG, "I2S TX Enabled (Resumed playback).");
-                }
-            }
             size_t written = 0;
             memcpy(bounce_buf, item, item_size);
             vRingbufferReturnItem(tx_ringbuf, (void *)item);
-            // Khuếch đại số x1.8 kèm kẹp bão hòa 16-bit chống vỡ tiếng
             int16_t *pcm_samples = (int16_t *)bounce_buf;
             size_t sample_count = item_size / sizeof(int16_t);
             for (size_t i = 0; i < sample_count; i++) {
-                int32_t boosted = ((int32_t)pcm_samples[i] * 9) / 5;
+                int32_t boosted = ((int32_t)pcm_samples[i] * 3) / 2;
                 if (boosted > 32767) boosted = 32767;
                 else if (boosted < -32768) boosted = -32768;
                 pcm_samples[i] = (int16_t)boosted;
             }
-            i2s_channel_write(tx_handle, bounce_buf, item_size, &written, portMAX_DELAY);
+            // DMA descriptors cover 20 ms each. Bound each wait for a free descriptor.
+            esp_err_t status = i2s_channel_write(tx_handle, bounce_buf, item_size, &written, 100);
+            if (written) {
+                stream_written = is_turn_active;
+                s_dma_written_at = xTaskGetTickCount();
+                s_dma_pending = true;
+            }
+            if (status != ESP_OK || written != item_size) {
+                if (++tx_failures == 1 || tx_failures % 32 == 0) {
+                    ESP_LOGE(TAG, "[I2S_TX] %s written=%u/%u consecutive=%u",
+                             esp_err_to_name(status), (unsigned)written, (unsigned)item_size, tx_failures);
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+            } else {
+                tx_failures = 0;
+            }
             if (s_wake_sound_bytes_pending > 0) {
-                size_t consumed = (written > 0) ? written : item_size;
+                // The whole block was dequeued, including any unsent tail.
+                size_t consumed = item_size;
                 if (consumed >= s_wake_sound_bytes_pending) {
                     s_wake_sound_bytes_pending = 0;
                     // Khi byte cuối cùng của chuông Ding vừa nạp xong vào I2S TX DMA (10 * 480 = 4800 mẫu = 200ms @ 24kHz),
@@ -158,20 +160,22 @@ static void audio_playback_task(void *arg) {
             }
         } else {
             s_speaker_active = false;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            if (s_dma_pending && xTaskGetTickCount() - s_dma_written_at >= pdMS_TO_TICKS(200))
+                s_dma_pending = false;
+            if (is_buffering || s_flush_requested || get_tx_buffered_bytes()) continue;
             idle_time_ms += 20;
-
             if (is_turn_active) {
-                underrun_empty_ms += 20;
-                // ĐANG TRONG LƯỢT NÓI mà buffer cạn dữ liệu >= 450ms (200ms DMA + 250ms im lặng thật) -> Re-buffering 400ms (19.200 bytes)
-                if (underrun_empty_ms >= 450) {
+                if (stream_written && xTaskGetTickCount() - s_dma_written_at >= pdMS_TO_TICKS(450)) {
+                    ++s_underruns;
                     is_buffering = true;
-                    s_is_re_buffering = true;
-                    s_buffering_wait_ms = 0;
-                    ESP_LOGW(TAG, "Mid-turn underrun >= 450ms detected, re-buffering 400ms (%u bytes)...",
-                             (unsigned int)REBUFFER_TARGET_BYTES);
-                    underrun_empty_ms = 0;
+                    playback_policy_t policy = playback_policy(s_underruns);
+                    ESP_LOGW(TAG, "[PLAY_UNDERRUN] count=%u refill_ms=%lu",
+                             s_underruns, (unsigned long)(policy.target_bytes / 48));
+                    stream_written = false;
                 }
             } else {
+                stream_written = false;
                 // Sau khi phát xong chuông Ding: reset cờ đúng theo mốc xả hết I2S TX DMA thực tế
                 if (s_is_wake_sound_playing && s_wake_sound_bytes_pending == 0 && s_wake_sound_dma_done_tick != 0) {
                     if ((int32_t)(xTaskGetTickCount() - s_wake_sound_dma_done_tick) >= 0) {
@@ -296,7 +300,13 @@ void audio_hal_init(void) {
         if (tx_ringbuf == NULL) return;
     }
     s_tx_rb_size = rb_size;
-    xTaskCreatePinnedToCoreWithCaps(audio_playback_task, "audio_play_task", 4096, NULL, 8, NULL, 1, MALLOC_CAP_SPIRAM);
+    if (xTaskCreatePinnedToCoreWithCaps(audio_playback_task, "audio_play_task", 4096, NULL, 8, NULL, 1, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGE(TAG, "Cannot start I2S playback task");
+        vRingbufferDeleteWithCaps(tx_ringbuf);
+        tx_ringbuf = NULL;
+        s_tx_rb_size = 0;
+        return;
+    }
     
     ESP_LOGI(TAG, "Speaker initialized with %uKB RingBuffer in PSRAM.", (unsigned int)(rb_size / 1024));
 }
@@ -321,10 +331,8 @@ size_t audio_hal_record_chunk(int16_t *buffer, size_t buffer_size_bytes) {
 }
 
 size_t audio_hal_play_chunk(const uint8_t *buffer, size_t buffer_size_bytes) {
-    if (tx_ringbuf == NULL) return 0;
+    if (tx_ringbuf == NULL || s_flush_requested) return 0;
     
-    // Timeout 25ms: Trả quyền điều khiển cực nhanh cho luồng WebSocket task (Core 0),
-    // ngăn chặn 100% nguy cơ treo stack TCP/TLS gây ngắt kết nối Wi-Fi (DELBA reason 39)
     if (xRingbufferSend(tx_ringbuf, (void *)buffer, buffer_size_bytes, pdMS_TO_TICKS(25)) == pdTRUE) {
         return buffer_size_bytes;
     } else {
@@ -456,6 +464,7 @@ bool audio_vad_instant_webrtc_chunk(const int16_t *buffer, size_t num_samples) {
     const size_t frame_len = 480; // 30ms @ 16kHz
     int16_t vad_frame[480];
 
+    bool speech = false;
     for (size_t offset = 0; offset + frame_len <= num_samples; offset += frame_len) {
         for (size_t i = 0; i < frame_len; i++) {
             int32_t scaled = (int32_t)buffer[offset + i] * 3;
@@ -464,10 +473,10 @@ bool audio_vad_instant_webrtc_chunk(const int16_t *buffer, size_t num_samples) {
             vad_frame[i] = (int16_t)scaled;
         }
         if (vad_process(s_vad_inst, vad_frame, 16000, 30) == VAD_SPEECH) {
-            return true;
+            speech = true;
         }
     }
-    return false;
+    return speech;
 }
 
 void audio_vad_reset_trigger(void) {
@@ -481,10 +490,7 @@ void audio_hal_play_wake_sound(void) {
     ESP_LOGI(TAG, "Playing wake sound (Full Ding-ding %lu ms)...", (unsigned long)total_ding_ms);
     is_turn_active = false;
     is_buffering = false;
-    s_is_re_buffering = false;
-    s_buffering_wait_ms = 0;
     audio_hal_flush_tx();
-    s_flush_requested = false;
     s_wake_sound_dma_done_tick = 0;
     s_wake_sound_bytes_pending = wake_sound_len;
     s_is_wake_sound_playing = true;
@@ -537,40 +543,41 @@ void audio_hal_flush_rx(void) {
 }
 
 void audio_hal_start_buffering(void) {
-    is_buffering = true;
-    buffered_bytes = 0;
-    s_buffering_wait_ms = 0;
-    s_is_re_buffering = false;
+    s_underruns = 0;
     is_turn_active = true;
-    s_flush_requested = false;
-    ESP_LOGI(TAG, "Started Jitter Buffering (900ms / 43.2KB)...");
+    is_buffering = true;
 }
 
 void audio_hal_force_start_playing(void) {
     if (is_buffering) {
         is_buffering = false;
-        s_is_re_buffering = false;
-        s_buffering_wait_ms = 0;
         ESP_LOGI(TAG, "Forced start playing (Jitter buffer skipped/finished).");
     }
 }
 
+bool audio_hal_wait_tx_flush(void) {
+    // Only the playback task acknowledges a flush. No delay on the normal path.
+    TickType_t start = xTaskGetTickCount();
+    while (s_flush_requested) {
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(200)) {
+            ESP_LOGE(TAG, "[PLAY_FLUSH] Playback task did not acknowledge flush");
+            return false;
+        }
+        vTaskDelay(1);
+    }
+    return true;
+}
+
 void audio_hal_flush_tx(void) {
     s_flush_requested = true;
-    int timeout = 20; // Đợi tối đa 200ms (> 85ms chu kỳ i2s_channel_write) để luồng audio_playback_task xả sạch đệm
-    while (s_flush_requested && timeout-- > 0) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
+    audio_hal_wait_tx_flush();
 }
 
 void audio_hal_play_error_sound(void) {
     ESP_LOGI(TAG, "Playing error sound...");
     is_turn_active = false;
     is_buffering = false;
-    s_is_re_buffering = false;
-    s_buffering_wait_ms = 0;
     audio_hal_flush_tx(); // Xả sạch âm thanh cũ đồng bộ trước khi phát tiếng báo lỗi
-    s_flush_requested = false;
     
     audio_hal_play_chunk(error_sound_pcm, error_sound_len);
     vTaskDelay(pdMS_TO_TICKS(error_sound_len / 48 + 50));
@@ -584,15 +591,13 @@ void audio_hal_stop_playback(void) {
     ESP_LOGI(TAG, "Stopping playback immediately & flushing ringbuffer (Barge-In).");
     is_turn_active = false;
     is_buffering = false;
-    s_is_re_buffering = false;
-    s_buffering_wait_ms = 0;
     s_speaker_active = false;
     s_flush_requested = true; // Yêu cầu luồng playback tự xả sạch an toàn
 }
 
 bool audio_hal_is_playing(void) {
     bool has_queued = (tx_ringbuf && s_tx_rb_size > 0 && xRingbufferGetCurFreeSize(tx_ringbuf) < s_tx_rb_size);
-    return is_turn_active || s_speaker_active || s_is_wake_sound_playing || has_queued;
+    return is_turn_active || s_speaker_active || s_dma_pending || s_is_wake_sound_playing || has_queued;
 }
 
 

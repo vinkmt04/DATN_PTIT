@@ -224,6 +224,7 @@ void ui_voice_overlay_init(void) {
 
 void ui_voice_overlay_show(void) {
     if (!s_overlay_container) return;
+    if (s_btn_abort) lv_obj_clear_flag(s_btn_abort, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(s_overlay_container, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_overlay_container);
     if (s_btn_finish) {
@@ -252,6 +253,13 @@ void ui_voice_overlay_resume_anim(void) {
     if (s_anim_timer) {
         lv_timer_resume(s_anim_timer);
     }
+}
+
+void ui_voice_overlay_show_interruption(void) {
+    if (s_anim_timer) lv_timer_pause(s_anim_timer);
+    if (s_btn_finish) lv_obj_add_flag(s_btn_finish, LV_OBJ_FLAG_HIDDEN);
+    if (s_btn_abort) lv_obj_add_flag(s_btn_abort, LV_OBJ_FLAG_HIDDEN);
+    ui_voice_overlay_set_status("Phản hồi bị gián đoạn", UI_COLOR_ACCENT_ORANGE);
 }
 
 void ui_voice_overlay_hide(void) {

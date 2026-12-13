@@ -42,6 +42,8 @@ void audio_hal_stop_playback(void);
 
 // Xả sạch bộ đệm phát TX đồng bộ an toàn
 void audio_hal_flush_tx(void);
+// Wait only for a pending flush, without discarding any additional PCM.
+bool audio_hal_wait_tx_flush(void);
 
 // Xả sạch bộ đệm thu RX DMA để loại bỏ âm thanh cũ/tiếng dội tích tụ
 void audio_hal_flush_rx(void);

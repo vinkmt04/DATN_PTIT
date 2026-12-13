@@ -48,6 +48,9 @@ void ai_cloud_cancel_turn(void);
 // Kiểm tra AI Cloud có đang bận xử lý lượt nói hoặc chờ phản hồi hay không
 bool ai_cloud_is_busy(void);
 
+// Read once after the buffered reply has finished playing.
+bool ai_cloud_take_interruption(void);
+
 // Kiểm tra AI Cloud có đang tiếp nhận luồng âm thanh mic hay không (BUFFERING hoặc RECORDING)
 bool ai_cloud_is_accepting_audio(void);
 

@@ -1,4 +1,5 @@
 #include "ai_cloud.h"
+#include "live_reply.h"
 #include "esp_log.h"
 #include "esp_websocket_client.h"
 #include "mbedtls/base64.h"
@@ -45,6 +46,10 @@ static size_t s_ws_rx_len = 0;
 static unsigned char *s_rx_pcm_buf = NULL;
 
 // Timeouts
+// Give short buffered input a separate no-activity deadline. Normal first
+// response and tool deadlines remain in force once the server detects speech.
+#define LIVE_ACTIVITY_GRACE_MS 3500
+#define LIVE_SHORT_PCM_LIMIT (2U * 16000U * sizeof(int16_t))
 #define RESPONSE_TIMEOUT_MS  8000   // Chờ phản hồi/toolCall đầu tiên từ Gemini sau khi chốt câu: 8s
 #define CHUNK_TIMEOUT_MS     5000   // Chờ chunk tiếp theo giữa chừng: 5s (phản ứng nhanh khi cloud ngừng cấp audio)
 #define WS_KEEP_ALIVE_TIMEOUT_MS 15000 // Giữ kết nối ngầm 15 giây (Keep-Alive Idle Pool)
@@ -89,6 +94,11 @@ static volatile bool s_setup_complete = false;
 static uint32_t s_last_disconnect_time_ms = 0;
 
 // Cờ theo dõi trạng thái đã truyền audio trong lượt (phục vụ keep-alive / clean session khi hủy)
+static volatile uint32_t s_turn_generation;
+static volatile uint32_t s_timeout_generation;
+static volatile uint32_t s_pcm_bytes_sent;
+static volatile bool s_stt_seen;
+static volatile bool s_server_activity_started;
 static volatile bool s_audio_sent_in_turn = false;
 static volatile bool s_turn_ending = false;
 static volatile bool s_server_activity_ended = false;
@@ -115,7 +125,21 @@ static TaskHandle_t s_tx_task_handle = NULL;
 // Tách biệt hoàn toàn luồng đọc WebSocket TLS (Core 0) khỏi luồng parse JSON / decode Base64 PCM (Core 1).
 static RingbufHandle_t s_rx_json_ringbuf = NULL;
 static TaskHandle_t s_rx_task_handle = NULL;
-static volatile bool s_rx_flush_requested = false;
+// Tag each message at its first fragment. Invalidating an old turn must
+// not drain messages arriving for the next turn while the consumer is asleep.
+static bool s_ws_failure_handled;
+static bool s_interrupted;
+static uint32_t s_rx_epoch;
+static uint32_t s_rx_connection;
+static rx_stamp_t s_frame_stamp;
+
+static void invalidate_rx(void) {
+    __atomic_add_fetch(&s_rx_epoch, 1, __ATOMIC_RELEASE);
+}
+
+static uint32_t rx_epoch(void) {
+    return __atomic_load_n(&s_rx_epoch, __ATOMIC_ACQUIRE);
+}
 
 static volatile bool expecting_first_chunk = false;
 static volatile bool s_gen_complete_received = false;
@@ -150,41 +174,56 @@ void ai_cloud_abort(void) {
         return;
     }
     s_abort_pending = true;
-    s_rx_flush_requested = true;
+    invalidate_rx();
     ESP_LOGW(TAG, "ai_cloud_abort() requested -> Notifying worker task...");
     xTaskNotify(s_tx_task_handle, CLOUD_EVT_ABORT, eSetBits);
 }
 
-// Cầu chì phục hồi khi WebSocket đứt đột ngột / lệch khung:
-// - Hạ ngay cờ bận (s_current_state = AI_STATE_IDLE) để ai_edge không bao giờ bị treo ở AI_RESPONDING
-// - Nếu đang trong pha SPEAKING: cho phép audio_hal phát hết nốt phần âm thanh còn trong Jitter Buffer (không ngắt ngang)
+bool ai_cloud_take_interruption(void) {
+    return __atomic_exchange_n(&s_interrupted, false, __ATOMIC_ACQ_REL);
+}
+
+// The RX consumer drains all preceding PCM and completion messages before
+// publishing IDLE. Never replay a partial response or a possible tool call.
+static void finish_disconnected_reply(rx_stamp_t event) {
+    live_reply_end_t end = live_reply_end(event, rx_epoch(),
+        __atomic_load_n(&s_rx_connection, __ATOMIC_ACQUIRE),
+        s_current_state == AI_STATE_SPEAKING, s_gen_complete_received, s_mute_response_audio);
+    if (end == LIVE_IGNORE) return;
+    invalidate_rx();
+    if (s_session_timer) xTimerStop(s_session_timer, 0);
+    if (!s_mute_response_audio) audio_hal_force_start_playing();
+    audio_hal_set_turn_active(false);
+    reset_turn_flags(true);
+    __atomic_store_n(&s_interrupted, end == LIVE_INTERRUPTED, __ATOMIC_RELEASE);
+    s_current_state = AI_STATE_IDLE;
+}
+
 static void recover_from_ws_failure(const char *reason, bool force_close_socket) {
+    // CLOSE, CLOSED, DISCONNECTED and FINISH can describe the same failure.
+    if (s_is_ws_stopping || __atomic_exchange_n(&s_ws_failure_handled, true, __ATOMIC_ACQ_REL)) return;
     s_is_ws_connected = false;
     s_is_ws_connecting = false;
     s_setup_complete = false;
     s_last_disconnect_time_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     s_ws_rx_reset_req = true;
-    s_rx_flush_requested = true;
-    if (s_keep_alive_timer) {
-        xTimerStop(s_keep_alive_timer, 0);
-    }
-
+    if (s_keep_alive_timer) xTimerStop(s_keep_alive_timer, 0);
     if (s_current_state == AI_STATE_SPEAKING) {
-        ESP_LOGW(TAG, ">>> [WS RECOVERY] %s khi đang phát loa -> Hạ cờ bận ngay để phát hết Jitter Buffer & về IDLE! <<<", reason);
-        bool was_muted = s_mute_response_audio;
-        s_current_state = AI_STATE_IDLE;
-        reset_turn_flags(true);
-        if (s_session_timer) {
-            xTimerStop(s_session_timer, 0);
+        const rx_stamp_t end = { .epoch = rx_epoch(),
+            .connection = __atomic_load_n(&s_rx_connection, __ATOMIC_ACQUIRE) };
+        ESP_LOGW(TAG, "[WS RECOVERY] %s during reply, draining received audio", reason);
+        // A stamp alone represents EOF. JSON items always include at least a NUL.
+        // Do not block the WebSocket task if the RX queue is saturated.
+        if (!s_rx_json_ringbuf || xRingbufferSend(s_rx_json_ringbuf, &end, sizeof(end), 0) != pdTRUE) {
+            ESP_LOGW(TAG, "[WS RECOVERY] RX queue full, draining decoded PCM only");
+            finish_disconnected_reply(end);
         }
-        if (!was_muted) {
-            audio_hal_force_start_playing();
-        }
-        audio_hal_set_turn_active(false);
-        if (force_close_socket && s_tx_task_handle) {
+        if (force_close_socket && s_tx_task_handle)
             xTaskNotify(s_tx_task_handle, CLOUD_EVT_WS_CLEANUP, eSetBits);
-        }
-    } else if (s_current_state == AI_STATE_BUFFERING) {
+        return;
+    }
+    invalidate_rx();
+    if (s_current_state == AI_STATE_BUFFERING) {
         ESP_LOGW(TAG, ">>> [WS RECOVERY] Kết nối Keep-Alive cũ vừa đóng (%s) khi đang BUFFERING -> Giữ nguyên lượt thu âm hiện tại! <<<", reason);
         if (force_close_socket && s_tx_task_handle) {
             xTaskNotify(s_tx_task_handle, CLOUD_EVT_WS_CLEANUP, eSetBits);
@@ -205,6 +244,7 @@ static void recover_from_ws_failure(const char *reason, bool force_close_socket)
 }
 
 static void session_timer_cb(TimerHandle_t xTimer) {
+    s_timeout_generation = s_turn_generation;
     if (s_tx_task_handle) {
         xTaskNotify(s_tx_task_handle, CLOUD_EVT_TIMEOUT, eSetBits);
     }
@@ -261,7 +301,10 @@ static bool stt_mentions_missing_device(const char *stt, const gateway_device_st
     return false;
 }
 
-static void parse_server_message(const char *json_string) {
+static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
+    // Statistics are owned by the single RX consumer.
+    static uint32_t last_audio_ms, audio_bytes, audio_packets, max_gap_ms, max_queue_ms;
+    static uint32_t decode_max_us, dropped_bytes;
     if (!json_string || json_string[0] == '\0') {
         return;
     }
@@ -279,6 +322,7 @@ static void parse_server_message(const char *json_string) {
 
     // 1. Kiểm tra xác nhận hoàn tất thiết lập từ Gemini Live API
     if (strstr(json_string, "\"setupComplete\"")) {
+        if (!s_is_ws_connected || s_is_ws_stopping) return;
         ESP_LOGI(TAG, ">>> [GEMINI LIVE] Setup Complete! Connection Ready for Realtime Audio. <<<");
         s_setup_complete = true;
         if (s_current_state == AI_STATE_IDLE && !s_turn_ending && s_keep_alive_timer) {
@@ -300,7 +344,7 @@ static void parse_server_message(const char *json_string) {
     // hoặc đang abort/flush -> hủy bỏ ngay lập tức mọi gói tin trễ từ lượt cũ trên kênh Keep-Alive!
     if (s_current_state == AI_STATE_IDLE ||
         s_current_state == AI_STATE_BUFFERING ||
-        s_abort_handling || s_abort_pending || s_rx_flush_requested) {
+        s_abort_handling || s_abort_pending || stamp.epoch != rx_epoch()) {
         return;
     }
     // Bảo vệ thêm ở AI_STATE_RECORDING: nếu chưa gửi bất kỳ âm thanh hay direct text nào của lượt hiện tại
@@ -312,9 +356,6 @@ static void parse_server_message(const char *json_string) {
     // 3. Xử lý nhận diện giọng nói Người Dùng (STT) nếu có
     const char *stt_tag = strstr(json_string, "\"inputTranscription\"");
     if (stt_tag) {
-        if (s_current_state == AI_STATE_WAITING_AI && s_session_timer) {
-            xTimerReset(s_session_timer, 0);
-        }
         const char *text_key = strstr(stt_tag, "\"text\"");
         if (text_key) {
             const char *val_start = strchr(text_key + 6, '\"');
@@ -325,6 +366,7 @@ static void parse_server_message(const char *json_string) {
                     val_end = strchr(val_end + 1, '\"');
                 }
                 if (val_end && val_end > val_start) {
+                    s_stt_seen = true;
                     char stt_buf[256];
                     size_t len = val_end - val_start;
                     if (len >= sizeof(stt_buf)) len = sizeof(stt_buf) - 1;
@@ -714,7 +756,7 @@ static void parse_server_message(const char *json_string) {
 
         if (call_count > 0 && all_already_ok && !has_query_tool && !has_tool_error && s_mute_response_audio) {
             ESP_LOGI(TAG, ">>> [SILENT DEDUP EXIT] Gemini lặp toolCall đã xong ở chế độ Im lặng -> Đóng sạch phiên WS không báo lỗi! <<<");
-            s_rx_flush_requested = true;
+            invalidate_rx();
             if (s_tx_task_handle) {
                 xTaskNotify(s_tx_task_handle, CLOUD_EVT_CANCEL, eSetBits);
             }
@@ -768,6 +810,7 @@ static void parse_server_message(const char *json_string) {
     // 4.2 Đồng bộ trạng thái Server VAD (ACTIVITY_START / ACTIVITY_END) để không gửi đè audioStreamEnd sau khi Server đã chốt lượt
     if (strstr(json_string, "\"voiceActivity\"")) {
         if (strstr(json_string, "ACTIVITY_START")) {
+            s_server_activity_started = true;
             s_server_activity_ended = false;
         } else if (strstr(json_string, "ACTIVITY_END")) {
             if (s_audio_sent_in_turn) {
@@ -793,16 +836,15 @@ static void parse_server_message(const char *json_string) {
                     }
                 }
             }
-            if (s_current_state == AI_STATE_WAITING_AI && s_session_timer) {
-                xTimerReset(s_session_timer, 0);
-            }
         }
     }
 
     // 5. Fast-Path: Trích xuất Audio PCM (Base64) từ inlineData - ZERO MALLOC & ZERO HEAP CONTENTION
     const char *search_ptr = json_string;
     const char *inline_tag = NULL;
+    bool contains_audio = false;
     while ((inline_tag = strstr(search_ptr, "\"inlineData\"")) != NULL) {
+        contains_audio = true;
         const char *data_key = strstr(inline_tag, "\"data\"");
         if (!data_key) break;
         const char *colon = strchr(data_key + 6, ':');
@@ -847,12 +889,7 @@ static void parse_server_message(const char *json_string) {
         }
 
         if (s_current_state == AI_STATE_SPEAKING && !s_mute_response_audio) {
-            if (expecting_first_chunk) {
-                expecting_first_chunk = false;
-                audio_hal_start_buffering(); // Kích hoạt đệm trước 700ms (~33KB) chống giật
-                audio_hal_set_turn_active(true);
-            }
-
+            int64_t decode_start = esp_timer_get_time();
             size_t req_pcm_size = (b64_len / 4) * 3 + 4;
             if (s_rx_pcm_buf && req_pcm_size <= RX_PCM_BUF_SIZE) {
                 size_t pcm_len = 0;
@@ -868,7 +905,35 @@ static void parse_server_message(const char *json_string) {
                         samples[i] = (int16_t)(((int32_t)samples[i] * 80) / 100);
                     }
 
-                    audio_hal_play_chunk(s_rx_pcm_buf, pcm_len);
+                    if (stamp.epoch != rx_epoch() || s_current_state != AI_STATE_SPEAKING ||
+                        s_mute_response_audio || !pcm_len) return;
+                    uint32_t decode_us = (uint32_t)(esp_timer_get_time() - decode_start);
+                    uint32_t queue_ms = (uint32_t)(decode_start / 1000) - stamp.received_ms;
+                    if (expecting_first_chunk) {
+                        // A cancellation may invalidate this turn while the old queue drains.
+                        if (!audio_hal_wait_tx_flush() || stamp.epoch != rx_epoch() ||
+                            s_current_state != AI_STATE_SPEAKING || s_mute_response_audio) return;
+                        expecting_first_chunk = false;
+                        audio_packets = audio_bytes = max_gap_ms = max_queue_ms = 0;
+                        decode_max_us = dropped_bytes = 0;
+                        audio_hal_start_buffering();
+                    }
+                    uint32_t gap_ms = audio_packets ? stamp.received_ms - last_audio_ms : 0;
+                    last_audio_ms = stamp.received_ms;
+                    if (gap_ms > max_gap_ms) max_gap_ms = gap_ms;
+                    if (queue_ms > max_queue_ms) max_queue_ms = queue_ms;
+                    if (decode_us > decode_max_us) decode_max_us = decode_us;
+                    ++audio_packets;
+                    audio_bytes += pcm_len;
+                    size_t sent = audio_hal_play_chunk(s_rx_pcm_buf, pcm_len);
+                    dropped_bytes += pcm_len - sent;
+                    if (gap_ms >= 450 || queue_ms >= 150 || decode_us >= 50000 || sent != pcm_len) {
+                        ESP_LOGW(TAG, "[LIVE_AUDIO_GAP] ws_gap_ms=%lu queue_ms=%lu decode_us=%lu pcm_ms=%u dropped=%u",
+                                 (unsigned long)gap_ms, (unsigned long)queue_ms, (unsigned long)decode_us,
+                                 (unsigned)(pcm_len / 48), (unsigned)(pcm_len - sent));
+                    }
+                } else {
+                    ESP_LOGW(TAG, "[LIVE_AUDIO_DECODE] error=%d encoded=%u", ret, (unsigned)b64_len);
                 }
             } else {
                 ESP_LOGE(TAG, "Audio chunk too large for PCM buffer! req=%u, max=%u", (unsigned int)req_pcm_size, (unsigned int)RX_PCM_BUF_SIZE);
@@ -965,6 +1030,11 @@ static void parse_server_message(const char *json_string) {
     }
 
     if (is_turn_finished && s_current_state != AI_STATE_IDLE) {
+        if (s_current_state == AI_STATE_SPEAKING && !expecting_first_chunk && audio_packets) {
+            ESP_LOGI(TAG, "[LIVE_AUDIO_SUMMARY] chunks=%lu pcm_ms=%lu max_ws_gap_ms=%lu max_queue_ms=%lu max_decode_us=%lu dropped=%lu",
+                     (unsigned long)audio_packets, (unsigned long)(audio_bytes / 48), (unsigned long)max_gap_ms,
+                     (unsigned long)max_queue_ms, (unsigned long)decode_max_us, (unsigned long)dropped_bytes);
+        }
         ESP_LOGI(TAG, "Model turn complete. Waiting for next user input...");
         bool was_muted = s_mute_response_audio;
         s_current_state = AI_STATE_IDLE;
@@ -979,7 +1049,7 @@ static void parse_server_message(const char *json_string) {
     }
 
     // 7. Log toan bo sieu du lieu (Metadata / Event) co y nghia tu Google (bo qua heartbeat rong {} ke ca co khoang trang/xuong dong)
-    if (!inline_tag && !text_source && !stt_tag && !strstr(json_string, "\"setupComplete\"")) {
+    if (!contains_audio && !text_source && !stt_tag && !strstr(json_string, "\"setupComplete\"")) {
         bool has_meaningful_content = false;
         for (const char *p = json_string; *p != '\0'; p++) {
             if (*p != '{' && *p != '}' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
@@ -1104,7 +1174,7 @@ static void send_setup_frame(void) {
             "{\"setup\":{\"model\":\"models/gemini-4-live\",\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],\"speechConfig\":{\"languageCode\":\"vi-VN\"}},"
             "%s"
             "\"systemInstruction\":{\"parts\":[{\"text\":\"%s\"}]},"
-            "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":false,\"endOfSpeechSensitivity\":\"END_SENSITIVITY_LOW\",\"silenceDurationMs\":1600}},\"inputAudioTranscription\":{}}}",
+            "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":false,\"endOfSpeechSensitivity\":\"END_SENSITIVITY_LOW\",\"silenceDurationMs\":1200}},\"inputAudioTranscription\":{}}}",
             tools_json ? tools_json : "",
             prompt_buf
         );
@@ -1171,6 +1241,9 @@ static void enqueue_rx_json_message(void) {
 
     s_ws_rx_buf[s_ws_rx_len] = '\0';
     size_t msg_size = s_ws_rx_len + 1;
+    s_frame_stamp.received_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    memcpy(s_ws_rx_buf + msg_size, &s_frame_stamp, sizeof(s_frame_stamp));
+    msg_size += sizeof(s_frame_stamp);
     s_ws_rx_len = 0;
 
     if (!s_rx_json_ringbuf) {
@@ -1189,6 +1262,8 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
     switch (event_id) {
     case WEBSOCKET_EVENT_BEGIN:
+        __atomic_store_n(&s_ws_failure_handled, false, __ATOMIC_RELEASE);
+        s_ws_rx_len = 0;
         s_ws_task_active = true;
         break;
 
@@ -1197,6 +1272,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
         break;
 
     case WEBSOCKET_EVENT_CONNECTED:
+        __atomic_add_fetch(&s_rx_connection, 1, __ATOMIC_RELEASE);
         ESP_LOGI(TAG, ">>> WEBSOCKET_EVENT_CONNECTED <<<");
         s_is_ws_connected = true;
         s_is_ws_connecting = false;
@@ -1218,7 +1294,6 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
 
     case WEBSOCKET_EVENT_FINISH:
         ESP_LOGD(TAG, "WEBSOCKET_EVENT_FINISH");
-        s_ws_task_active = false;
         if (!s_is_ws_stopping && s_current_state != AI_STATE_IDLE) {
             recover_from_ws_failure("WEBSOCKET_EVENT_FINISH", false);
         } else {
@@ -1227,6 +1302,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
             s_setup_complete = false;
             s_ws_rx_len = 0;
         }
+        s_ws_task_active = false;
         break;
 
     case WEBSOCKET_EVENT_ERROR:
@@ -1236,6 +1312,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
         break;
 
     case WEBSOCKET_EVENT_DATA:
+        if (s_is_ws_stopping || __atomic_load_n(&s_ws_failure_handled, __ATOMIC_ACQUIRE)) break;
         if (s_ws_rx_reset_req) {
             s_ws_rx_reset_req = false;
             s_ws_rx_len = 0;
@@ -1288,6 +1365,8 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
             if (data->payload_offset == 0) {
                 // Chỉ reset & kiểm tra '{' khi bắt đầu message mới (không phải Continuation frame 0x00)
                 if (data->op_code != 0x00) {
+                    s_frame_stamp.epoch = rx_epoch();
+                    s_frame_stamp.connection = __atomic_load_n(&s_rx_connection, __ATOMIC_ACQUIRE);
                     s_ws_rx_len = 0;
                     if (data->op_code == 0x01 || data->op_code == 0x02) {
                         bool valid_json_start = false;
@@ -1333,19 +1412,6 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
     }
 }
 
-// Xả toàn bộ item tồn đọng trong s_rx_json_ringbuf (chỉ gọi từ cloud_rx_process_task để giữ Single-Consumer Thread Safety)
-static void drain_rx_json_ringbuf(void) {
-    if (!s_rx_json_ringbuf) {
-        return;
-    }
-    size_t dummy_size = 0;
-    void *dummy_item = NULL;
-    while ((dummy_item = xRingbufferReceive(s_rx_json_ringbuf, &dummy_size, 0)) != NULL) {
-        vRingbufferReturnItem(s_rx_json_ringbuf, dummy_item);
-    }
-}
-
-// Luồng Consumer độc lập (Core 1): Lấy từng chuỗi JSON hoàn chỉnh từ s_rx_json_ringbuf để parse & giải mã PCM Base64
 static void cloud_rx_process_task(void *arg) {
     ESP_LOGI(TAG, "Cloud RX Process Task Started on Core %d (Decoupled JSON Parse & PCM Base64 Decode).",
              xPortGetCoreID());
@@ -1356,30 +1422,26 @@ static void cloud_rx_process_task(void *arg) {
             continue;
         }
 
-        if (s_rx_flush_requested) {
-            s_rx_flush_requested = false;
-            drain_rx_json_ringbuf();
-        }
-
         size_t item_size = 0;
         char *item = (char *)xRingbufferReceive(s_rx_json_ringbuf, &item_size, pdMS_TO_TICKS(20));
-        if (item != NULL) {
-            if (s_rx_flush_requested) {
-                vRingbufferReturnItem(s_rx_json_ringbuf, (void *)item);
-                s_rx_flush_requested = false;
-                drain_rx_json_ringbuf();
-                continue;
+        if (!item) continue;
+        if (item_size == sizeof(rx_stamp_t)) {
+            rx_stamp_t end;
+            memcpy(&end, item, sizeof(end));
+            finish_disconnected_reply(end);
+        } else if (item_size > sizeof(rx_stamp_t)) {
+            rx_stamp_t stamp;
+            size_t len = item_size - sizeof(stamp);
+            memcpy(&stamp, item + len, sizeof(stamp));
+            if (item[len-1] == 0 && stamp.connection == __atomic_load_n(&s_rx_connection, __ATOMIC_ACQUIRE) &&
+                (stamp.epoch == rx_epoch() || strstr(item, "\"setupComplete\""))) {
+                parse_server_message(item, stamp);
             }
-
-            if (item_size > 0 && item[item_size - 1] == '\0') {
-                parse_server_message((const char *)item);
-            }
-            vRingbufferReturnItem(s_rx_json_ringbuf, (void *)item);
         }
+        vRingbufferReturnItem(s_rx_json_ringbuf, item);
     }
 }
 
-// Không có phản hồi cho lượt này: dọn phiên Cloud mà không phát âm báo lỗi.
 static void silent_cancel_unanswered_turn(void) {
     if (s_session_timer) {
         xTimerStop(s_session_timer, 0);
@@ -1388,7 +1450,7 @@ static void silent_cancel_unanswered_turn(void) {
         xTimerStop(s_keep_alive_timer, 0);
     }
     reset_turn_flags(true);
-    s_rx_flush_requested = true;
+    invalidate_rx();
     if (s_tx_rb_mutex && xSemaphoreTake(s_tx_rb_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         if (s_tx_audio_ringbuf) {
             size_t dummy_sz;
@@ -1410,6 +1472,8 @@ static void silent_cancel_unanswered_turn(void) {
 // Luồng truyền âm thanh độc lập & FSM Worker (Consumer):
 // Tiếp nhận các cờ sự kiện điều khiển (Task Notification Bitmask) và stream âm thanh từ RingBuffer TX.
 static void cloud_tx_task(void *arg) {
+    int64_t activity_deadline_us = 0;
+    uint32_t activity_turn = 0;
     ESP_LOGI(TAG, "Cloud TX Task Started (Dedicated Asynchronous Streaming & FSM Worker on Core %d).", xPortGetCoreID());
 
     while (1) {
@@ -1437,7 +1501,7 @@ static void cloud_tx_task(void *arg) {
                     if (s_session_timer) xTimerStop(s_session_timer, 0);
                     if (s_keep_alive_timer) xTimerStop(s_keep_alive_timer, 0);
                     reset_turn_flags(true);
-                    s_rx_flush_requested = true;
+                    invalidate_rx();
                     if (s_tx_rb_mutex && xSemaphoreTake(s_tx_rb_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                         if (s_tx_audio_ringbuf) {
                             size_t dummy_sz;
@@ -1513,13 +1577,18 @@ static void cloud_tx_task(void *arg) {
             }
 
             // Xử lý TIMEOUT từ Software Timer
-            if (notify_bits & CLOUD_EVT_TIMEOUT) {
+            if ((notify_bits & CLOUD_EVT_TIMEOUT) && s_timeout_generation == s_turn_generation) {
                 if (has_new_turn) {
                     ESP_LOGW(TAG, "Stale CLOUD_EVT_TIMEOUT arrived with CLOUD_EVT_START_TURN -> Cleaning stale WS & preserving new turn...");
                     stop_ws_client_safe();
                 } else {
                     if (s_current_state == AI_STATE_SPEAKING) {
-                        ESP_LOGI(TAG, "Chunk timeout during speaking -> Ending turn gracefully (no error sound)...");
+                        if (!s_gen_complete_received) {
+                            // Late audio from a stalled stream must not reach the next turn.
+                            recover_from_ws_failure("Reply audio timeout", true);
+                            continue;
+                        }
+                        ESP_LOGI(TAG, "Generation finished, turnComplete grace period expired");
                         s_current_state = AI_STATE_IDLE;
                         reset_turn_flags(true);
                         // KHÔNG gọi ai_edge_stop_recording() để loa phát hết Jitter Buffer rồi ai_edge tự về IDLE_WAKEWORD
@@ -1534,6 +1603,7 @@ static void cloud_tx_task(void *arg) {
                     }
                     if (s_current_state == AI_STATE_WAITING_AI || s_current_state == AI_STATE_WAITING_POST_TOOL_SPEECH) {
                         ESP_LOGI(TAG, "[CLOUD NO RESPONSE] Hết thời gian chờ phản hồi -> Hủy êm và trở về nghe wake word.");
+                        ESP_LOGW(TAG, "[LIVE_TIMEOUT] turn=%lu pcm=%lu stt=%d server_start=%d server_end=%d", (unsigned long)s_turn_generation, (unsigned long)s_pcm_bytes_sent, s_stt_seen, s_server_activity_started, s_server_activity_ended);
                         silent_cancel_unanswered_turn();
                         continue;
                     }
@@ -1549,7 +1619,7 @@ static void cloud_tx_task(void *arg) {
                     ESP_LOGI(TAG, "Worker handling CLOUD_EVT_CANCEL (Local match / no-speech / silent dedup)...");
                     bool audio_was_sent = s_audio_sent_in_turn;
                     if (s_session_timer) xTimerStop(s_session_timer, 0);
-                    s_rx_flush_requested = true;
+                    invalidate_rx();
                     if (s_tx_rb_mutex && xSemaphoreTake(s_tx_rb_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                         if (s_tx_audio_ringbuf) {
                             size_t dummy_sz;
@@ -1607,6 +1677,22 @@ static void cloud_tx_task(void *arg) {
                 if (s_current_state == AI_STATE_RECORDING) {
                     s_turn_ending = true;
                 }
+            }
+        }
+
+        // Only the TX worker owns this deadline. Check after processing abort,
+        // cancel and new-turn notifications. Never cut short a reply or tool call.
+        if (activity_deadline_us) {
+            if (activity_turn != s_turn_generation || s_current_state != AI_STATE_WAITING_AI ||
+                !expecting_first_chunk || s_server_activity_started || s_server_activity_ended ||
+                s_stt_seen || s_tool_call_count || s_abort_pending || s_abort_handling) {
+                activity_deadline_us = 0;
+            } else if (esp_timer_get_time() >= activity_deadline_us) {
+                activity_deadline_us = 0;
+                ESP_LOGW(TAG, "[LIVE_NO_ACTIVITY] turn=%lu pcm=%lu wait_ms=%d",
+                         (unsigned long)activity_turn, (unsigned long)s_pcm_bytes_sent, LIVE_ACTIVITY_GRACE_MS);
+                silent_cancel_unanswered_turn();
+                continue;
             }
         }
 
@@ -1740,6 +1826,7 @@ static void cloud_tx_task(void *arg) {
         }
 
         // 5. Gom gói PCM 180ms (5760 bytes) vào s_tx_pcm_buf (PSRAM) để giảm tần suất xung Wi-Fi TX
+        bool drained = false;
         if (s_tx_pcm_buf && s_tx_pcm_len < TX_PCM_BATCH_BYTES) {
             size_t space = (TX_PCM_BATCH_BYTES - s_tx_pcm_len) & ~1;
             if (space >= 2 && s_tx_rb_mutex && xSemaphoreTake(s_tx_rb_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
@@ -1747,6 +1834,7 @@ static void cloud_tx_task(void *arg) {
                     size_t rcv_sz = 0;
                     uint8_t *it = (uint8_t *)xRingbufferReceiveUpTo(s_tx_audio_ringbuf, &rcv_sz, 0, space);
                     if (!it || rcv_sz == 0) {
+                        drained = s_turn_ending;
                         if (it) vRingbufferReturnItem(s_tx_audio_ringbuf, (void *)it);
                         break;
                     }
@@ -1773,6 +1861,12 @@ static void cloud_tx_task(void *arg) {
                             (s_tx_pcm_len > 0 && s_tx_pcm_first_ms > 0 && (now_tx_ms - s_tx_pcm_first_ms >= 200));
 
         if (should_flush) {
+            // Keep raw PCM intact across mutex contention. Apply gain only once.
+            if (!ws_mutex || xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(100)) != pdTRUE) continue;
+            if (s_current_state != AI_STATE_RECORDING || !s_tx_pcm_len) {
+                xSemaphoreGive(ws_mutex);
+                continue;
+            }
             size_t flush_len = s_tx_pcm_len;
             // Khuếch đại thích ứng có trần an toàn cho STT tiếng Việt (nhắm đỉnh ~14000 khi có tiếng nói, tối đa x6; giữ nền yên < 180 ở tối đa x2)
             int16_t *pcm = (int16_t *)s_tx_pcm_buf;
@@ -1784,7 +1878,6 @@ static void cloud_tx_task(void *arg) {
             }
             float tx_gain = 2.0f;
             if (batch_peak >= 180) {
-                s_server_activity_ended = false;
                 tx_gain = 14000.0f / (float)batch_peak;
                 if (tx_gain > 6.0f) tx_gain = 6.0f;
                 if (tx_gain < 1.0f) tx_gain = 1.0f;
@@ -1796,37 +1889,38 @@ static void cloud_tx_task(void *arg) {
                 pcm[i] = (int16_t)scaled;
             }
 
-            bool audio_send_failed = false;
-            if (ws_mutex && xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                if (ws_client && s_is_ws_connected && s_setup_complete) {
-                    if (s_tx_base64_buf && s_tx_json_buf) {
-                        size_t base64_len = 0;
-                        if (mbedtls_base64_encode(s_tx_base64_buf, TX_BASE64_BUF_SIZE - 1, &base64_len, s_tx_pcm_buf, flush_len) == 0) {
-                            s_tx_base64_buf[base64_len] = '\0';
+            bool audio_send_failed = true;
+            if (ws_client && s_is_ws_connected && s_setup_complete) {
+                if (s_tx_base64_buf && s_tx_json_buf) {
+                    size_t base64_len = 0;
+                    if (mbedtls_base64_encode(s_tx_base64_buf, TX_BASE64_BUF_SIZE - 1, &base64_len, s_tx_pcm_buf, flush_len) == 0) {
+                        s_tx_base64_buf[base64_len] = '\0';
 
-                            int json_len = snprintf(s_tx_json_buf, TX_JSON_BUF_SIZE,
-                                     "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"%s\"}}}",
-                                     (char *)s_tx_base64_buf);
-                            
-                            if (json_len > 0 && json_len < TX_JSON_BUF_SIZE) {
-                                int sent = esp_websocket_client_send_text(ws_client, s_tx_json_buf, json_len, pdMS_TO_TICKS(4000));
-                                if (sent > 0) {
-                                    s_audio_sent_in_turn = true;
-                                } else {
-                                    ESP_LOGW(TAG, "Audio send_text poll timeout or write fail (sent=%d)", sent);
-                                    audio_send_failed = true;
-                                }
+                        int json_len = snprintf(s_tx_json_buf, TX_JSON_BUF_SIZE,
+                                 "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"%s\"}}}",
+                                 (char *)s_tx_base64_buf);
+
+                        if (json_len > 0 && json_len < TX_JSON_BUF_SIZE) {
+                            int sent = esp_websocket_client_send_text(ws_client, s_tx_json_buf, json_len, pdMS_TO_TICKS(4000));
+                            if (sent == json_len) {
+                                audio_send_failed = false;
+                                s_pcm_bytes_sent += flush_len;
+                                s_audio_sent_in_turn = true;
+                            } else {
+                                ESP_LOGW(TAG, "Audio send_text poll timeout or write fail (sent=%d)", sent);
+                                audio_send_failed = true;
                             }
                         }
                     }
                 }
-                xSemaphoreGive(ws_mutex);
             }
+            xSemaphoreGive(ws_mutex);
 
             s_tx_pcm_len = 0;
             s_tx_pcm_first_ms = 0;
 
-            if (audio_send_failed) {
+            if (audio_send_failed && s_current_state == AI_STATE_RECORDING) {
+                ESP_LOGE(TAG, "[LIVE_TX_FAILED] turn=%lu pcm=%lu", (unsigned long)s_turn_generation, (unsigned long)s_pcm_bytes_sent);
                 if (!s_abort_pending && !s_abort_handling) {
                     ai_cloud_abort();
                 }
@@ -1836,56 +1930,17 @@ static void cloud_tx_task(void *arg) {
             // Giãn nhịp gửi gói 180ms để không làm tràn hàng đợi TCP_SND_BUF (43.2KB) trên Mobile Hotspot
             vTaskDelay(pdMS_TO_TICKS(s_turn_ending ? 45 : 25));
         } else {
-            // RingBuffer và s_tx_pcm_buf đều đã rỗng hoàn toàn: bơm 1.44s im lặng chốt Server VAD rồi gửi audioStreamEnd: true
-            if (s_turn_ending && s_current_state == AI_STATE_RECORDING && s_tx_pcm_len == 0) {
+            // Flush the real audio once, after confirming the input queue is empty.
+            if (drained && s_turn_ending && s_current_state == AI_STATE_RECORDING && s_tx_pcm_len == 0) {
                 if (!s_audio_sent_in_turn) {
                     ESP_LOGW(TAG, ">>> [NO-AUDIO GUARD] Không gửi được âm thanh nào lên Cloud -> Hủy lượt. <<<");
                     silent_cancel_unanswered_turn();
                     continue;
                 }
 
-                // Tái sử dụng buffer tĩnh PSRAM để bơm tối đa 1.44s im lặng sau phần im lặng đã thu tại Gateway (ngắt ngay khi Server VAD đã báo ACTIVITY_END).
-                bool tx_aborted = false;
-                if (!s_server_activity_ended && s_tx_pcm_buf && s_tx_base64_buf && s_tx_json_buf) {
-                    memset(s_tx_pcm_buf, 0, TX_PCM_BATCH_BYTES);
-                    size_t sil_b64_len = 0;
-                    if (mbedtls_base64_encode(s_tx_base64_buf, TX_BASE64_BUF_SIZE - 1, &sil_b64_len, s_tx_pcm_buf, TX_PCM_BATCH_BYTES) == 0) {
-                        s_tx_base64_buf[sil_b64_len] = '\0';
-                        int sil_json_len = snprintf(s_tx_json_buf, TX_JSON_BUF_SIZE,
-                            "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"%s\"}}}",
-                            (char *)s_tx_base64_buf);
-                        if (sil_json_len > 0 && sil_json_len < TX_JSON_BUF_SIZE) {
-                            ESP_LOGI(TAG, ">>> [TAIL SILENCE] Đang bơm tối đa 1.44s im lặng sạch để chốt Server VAD... <<<");
-                            for (int s_idx = 0; s_idx < 8; s_idx++) {
-                                if (!s_is_ws_connected || s_abort_handling || s_abort_pending ||
-                                    s_current_state != AI_STATE_RECORDING || !s_turn_ending || s_server_activity_ended) {
-                                    break;
-                                }
-                                if (ws_mutex && xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-                                    int sent = 0;
-                                    if (ws_client && s_is_ws_connected && s_setup_complete) {
-                                        sent = esp_websocket_client_send_text(ws_client, s_tx_json_buf, sil_json_len, pdMS_TO_TICKS(4000));
-                                    }
-                                    xSemaphoreGive(ws_mutex);
-                                    if (sent <= 0) {
-                                        tx_aborted = true;
-                                        if (!s_abort_pending && !s_abort_handling) {
-                                            ai_cloud_abort();
-                                        }
-                                        break;
-                                    }
-                                }
-                                vTaskDelay(pdMS_TO_TICKS(65));
-                            }
-                        }
-                    }
-                }
-
-                if (tx_aborted || s_abort_handling || s_abort_pending ||
-                    !s_is_ws_connected || s_current_state != AI_STATE_RECORDING) {
-                    continue;
-                }
-
+                if (s_abort_handling || s_abort_pending || !s_is_ws_connected) continue;
+                ESP_LOGI(TAG, "[LIVE_END] turn=%lu pcm=%lu stt=%d",
+                         (unsigned long)s_turn_generation, (unsigned long)s_pcm_bytes_sent, s_stt_seen);
                 s_turn_ending = false;
                 s_current_state = AI_STATE_WAITING_AI;
                 expecting_first_chunk = true;
@@ -1902,10 +1957,14 @@ static void cloud_tx_task(void *arg) {
                         if (ws_client != NULL && s_is_ws_connected) {
                             const char *audio_stream_end_msg = "{\"realtimeInput\":{\"audioStreamEnd\":true}}";
                             int sent = esp_websocket_client_send_text(ws_client, audio_stream_end_msg, strlen(audio_stream_end_msg), pdMS_TO_TICKS(4000));
-                            if (sent > 0) {
+                            if (sent == (int)strlen(audio_stream_end_msg)) {
                                 end_sent = true;
+                                if (s_pcm_bytes_sent && s_pcm_bytes_sent <= LIVE_SHORT_PCM_LIMIT) {
+                                    activity_turn = s_turn_generation;
+                                    activity_deadline_us = esp_timer_get_time() + LIVE_ACTIVITY_GRACE_MS * 1000LL;
+                                }
                                 ESP_LOGI(TAG, "Sent audioStreamEnd:true (turn complete, all audio flushed). Waiting for AI response...");
-                                if (s_session_timer) {
+                                if (s_session_timer && s_current_state == AI_STATE_WAITING_AI && expecting_first_chunk) {
                                     xTimerChangePeriod(s_session_timer, pdMS_TO_TICKS(RESPONSE_TIMEOUT_MS), 0);
                                     xTimerStart(s_session_timer, 0);
                                 }
@@ -1959,6 +2018,10 @@ void ai_cloud_prewarm_session(void) {
     }
 
     if (ws_mutex && xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+        if (s_is_ws_stopping || s_is_ws_connecting || (s_current_state == AI_STATE_SPEAKING && !s_is_ws_connected)) {
+            xSemaphoreGive(ws_mutex);
+            return;
+        }
         if (ws_client == NULL) {
             ESP_LOGI(TAG, "Initializing WebSocket connection to Gemini Live...");
             esp_websocket_client_config_t websocket_cfg = {
@@ -2036,7 +2099,7 @@ void ai_cloud_init(void) {
     s_tx_pcm_buf = (uint8_t *)heap_caps_malloc(TX_PCM_BATCH_BYTES, MALLOC_CAP_SPIRAM);
     s_tx_base64_buf = (unsigned char *)heap_caps_malloc(TX_BASE64_BUF_SIZE, MALLOC_CAP_SPIRAM);
     s_tx_json_buf = (char *)heap_caps_malloc(TX_JSON_BUF_SIZE, MALLOC_CAP_SPIRAM);
-    s_ws_rx_buf = (char *)heap_caps_malloc(WS_RX_BUF_SIZE, MALLOC_CAP_SPIRAM);
+    s_ws_rx_buf = (char *)heap_caps_malloc(WS_RX_BUF_SIZE + sizeof(rx_stamp_t), MALLOC_CAP_SPIRAM);
     s_rx_pcm_buf = (unsigned char *)heap_caps_malloc(RX_PCM_BUF_SIZE, MALLOC_CAP_SPIRAM);
     if (!s_tx_pcm_buf || !s_tx_base64_buf || !s_tx_json_buf || !s_ws_rx_buf || !s_rx_pcm_buf) {
         ESP_LOGE(TAG, "Failed to allocate static PSRAM buffers for TX/RX!");
@@ -2073,7 +2136,7 @@ bool ai_cloud_start_turn(void) {
     if (s_session_timer) {
         xTimerStop(s_session_timer, 0);
     }
-    s_rx_flush_requested = true;
+    invalidate_rx();
 
     // 2. Lấy s_tx_rb_mutex, xả sạch mọi byte tồn dư trong s_tx_audio_ringbuf trước khi nhận pre-roll từ ai_edge
     if (s_tx_rb_mutex && xSemaphoreTake(s_tx_rb_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -2091,6 +2154,11 @@ bool ai_cloud_start_turn(void) {
     ai_cloud_prewarm_session();
 
     // 4. Chuyển sang trạng thái đệm BUFFERING (chờ Model 2 chốt lệnh đơn hay câu hỏi mở)
+    __atomic_store_n(&s_interrupted, false, __ATOMIC_RELEASE);
+    ++s_turn_generation;
+    s_pcm_bytes_sent = 0;
+    s_stt_seen = false;
+    s_server_activity_started = false;
     s_current_state = AI_STATE_BUFFERING;
     reset_turn_flags(true);
 
@@ -2133,6 +2201,9 @@ void ai_cloud_send_audio_chunk(const uint8_t *data, size_t size) {
                          (unsigned int)to_send, (unsigned int)offset, (unsigned int)size);
                 break;
             }
+        } else {
+            ESP_LOGW(TAG, "[LIVE_TX_DROP] queue busy, lost %u bytes", (unsigned)(size - offset));
+            break;
         }
         offset += to_send;
     }
@@ -2216,7 +2287,7 @@ void ai_cloud_report_unmet_local_command(const char *cmd_label, bool is_register
     if (s_session_timer) {
         xTimerStop(s_session_timer, 0);
     }
-    s_rx_flush_requested = true;
+    invalidate_rx();
     reset_turn_flags(true);
     s_mute_response_audio = false;
     expecting_first_chunk = true;
@@ -2232,6 +2303,7 @@ void ai_cloud_report_unmet_local_command(const char *cmd_label, bool is_register
                  "Hãy trả lời ngắn gọn đúng 1 câu bằng tiếng Việt nhắc người dùng kiểm tra nguồn điện của %s.",
                  action_vi, dev_vi, dev_vi);
     }
+    __atomic_store_n(&s_interrupted, false, __ATOMIC_RELEASE);
     s_pending_direct_text_turn = true;
     s_current_state = AI_STATE_RECORDING;
 

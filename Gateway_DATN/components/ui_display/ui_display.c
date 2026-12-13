@@ -65,6 +65,7 @@ typedef enum {
     UI_EVT_VOICE_HIDE,
     UI_EVT_COMMAND_DONE,
     UI_EVT_CLOUD_SPEAKING,
+    UI_EVT_CLOUD_INTERRUPTED,
     UI_EVT_BOOT_PROGRESS,
     UI_EVT_BOOT_FINISH,
 } ui_event_type_t;
@@ -388,6 +389,15 @@ static void ui_display_task(void *pvParameters) {
                         ui_voice_overlay_set_status("Gemini Live đang trả lời...", UI_COLOR_SIRI_PURPLE);
                         ui_voice_overlay_resume_anim();
                         break;
+                    case UI_EVT_CLOUD_INTERRUPTED:
+                        cancel_toast_hide_timer();
+                        if (ui_voice_overlay_is_visible()) {
+                            ui_voice_overlay_show_interruption();
+                            s_toast_hide_timer = lv_timer_create(auto_hide_toast_cb, 2000, NULL);
+                            if (!s_toast_hide_timer) ui_voice_overlay_hide();
+                        }
+                        s_last_interaction_us = esp_timer_get_time();
+                        break;
                     case UI_EVT_BOOT_PROGRESS:
                         ui_screen_splash_set_progress(msg.data.boot.percent, msg.data.boot.status);
                         break;
@@ -639,6 +649,13 @@ void ui_display_notify_cloud_speaking(void) {
     if (!s_ui_event_queue) return;
     ui_event_msg_t msg = {.type = UI_EVT_CLOUD_SPEAKING};
     xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(20));
+}
+
+void ui_display_notify_cloud_interrupted(void) {
+    if (!s_ui_event_queue) return;
+    ui_event_msg_t msg = {.type = UI_EVT_CLOUD_INTERRUPTED};
+    if (xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(20)) != pdTRUE)
+        ui_display_hide_voice_overlay();
 }
 
 void ui_display_hide_voice_overlay(void) {

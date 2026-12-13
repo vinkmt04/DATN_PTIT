@@ -211,7 +211,7 @@ bool xpt2046_read(int16_t *x, int16_t *y) {
     if (calc_y < 0) calc_y = 0;
     if (calc_y >= UI_LCD_V_RES) calc_y = UI_LCD_V_RES - 1;
 
-    if (x) *x = (int16_t)calc_x;
-    if (y) *y = (int16_t)calc_y;
+    if (x) *x = (int16_t)(UI_LCD_H_RES - 1 - calc_x);
+    if (y) *y = (int16_t)(UI_LCD_V_RES - 1 - calc_y);
     return true;
 }

@@ -2,3 +2,5 @@
 thread_mesh_repos/
 report_assets/
 i2s_example/i2s_recorder_test/
+.build_thesis/
+DATN_MD6_local.pdf

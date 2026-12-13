@@ -16,6 +16,7 @@ void ui_voice_overlay_show(void);
 
 // Bật lại hiệu ứng animation sóng âm khi AI trả lời (mic không còn thu)
 void ui_voice_overlay_resume_anim(void);
+void ui_voice_overlay_show_interruption(void);
 
 // Ẩn lớp phủ Siri
 void ui_voice_overlay_hide(void);

@@ -11,12 +11,17 @@
 #include "thread_gateway.h"
 #include "ui_display.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "gateway_state_manager.h"
 
 static const char *TAG = "main";
 
 void app_main(void)
 {
+    const esp_reset_reason_t reset = esp_reset_reason();
+    ESP_LOGI(TAG, "[BOOT_RESET] idf_reason=%d wdt=%d brownout=%d panic=%d", (int)reset,
+             reset == ESP_RST_WDT || reset == ESP_RST_TASK_WDT || reset == ESP_RST_INT_WDT,
+             reset == ESP_RST_BROWNOUT, reset == ESP_RST_PANIC);
     ESP_LOGI(TAG, "=================================================");
     ESP_LOGI(TAG, ">>> STARTING SMART HOME VOICE GATEWAY (ESP32-S3) <<<");
     ESP_LOGI(TAG, "=================================================");

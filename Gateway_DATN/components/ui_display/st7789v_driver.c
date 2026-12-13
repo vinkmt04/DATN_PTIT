@@ -73,7 +73,7 @@ esp_err_t st7789v_driver_init(esp_lcd_panel_handle_t *out_panel, esp_lcd_panel_i
 
     // Chuyển sang chế độ Ngang (Landscape 320x240)
     esp_lcd_panel_swap_xy(panel_handle, true);
-    esp_lcd_panel_mirror(panel_handle, false, true);
+    esp_lcd_panel_mirror(panel_handle, true, false);
 
     // Bật hiển thị panel
     esp_lcd_panel_disp_on_off(panel_handle, true);

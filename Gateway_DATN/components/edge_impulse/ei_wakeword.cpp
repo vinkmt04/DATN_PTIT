@@ -7,7 +7,8 @@ using namespace ModelWakeWord;
 
 #include "edge-impulse-sdk/classifier/ei_run_classifier.h"
 #include "esp_log.h"
-#include "esp_timer.h"
+#include "wake_evidence.h"
+#include "wake_debug_config.h"
 #include "esp_heap_caps.h"
 #include <string.h>
 #include <stdlib.h>
@@ -21,16 +22,11 @@ static_assert(EI_CLASSIFIER_SLICE_SIZE == EI_WAKEWORD_SLICE_SAMPLES, "Wake word 
 static_assert(EI_CLASSIFIER_SLICE_SIZE == 4 * EI_WAKEWORD_SUBFRAME_SAMPLES, "Subframe geometry mismatch");
 static_assert(EI_CLASSIFIER_LABEL_COUNT == 4, "Wake word label count mismatch");
 static_assert(EI_CLASSIFIER_NN_INPUT_FRAME_SIZE == EI_WAKEWORD_NN_MFCC_FRAMES * EI_WAKEWORD_NUM_CEPSTRAL, "MFCC frame geometry mismatch");
-static_assert(EI_WAKEWORD_VETO_DURATION_MS > 250, "Veto lock must outlive at least one 250ms slice");
-
 static constexpr size_t EXT_MFCC_FEATURE_COUNT = EI_WAKEWORD_EXT_MFCC_FRAMES * EI_WAKEWORD_NUM_CEPSTRAL;
 
 static const char *TAG = "ei_wakeword";
 
-// Hằng số khuếch đại tuyến tính cố định sang miền float32:
-// Khối MFCC của Model 1 bật cmvnw (win_size=101, chuẩn hóa cả Mean và Variance trên 16 hệ số cepstral).
-// Giữ hệ số tỉ lệ KHÔNG ĐỔI giữa mọi lát cắt 250ms giúp khớp tuyệt đối với dataset_recorder_main.c
-// (không tạo bước nhảy giả trên hệ số năng lượng c0 giữa các lát 250ms và không bao giờ cắt ngọn int16).
+// Fixed float gain across slices. The recorder also supports auto gain.
 static constexpr float UNIFORM_FLOAT_SCALE = 4.0f;
 
 typedef struct {
@@ -49,11 +45,8 @@ static ww_subframe_t s_subframes[EI_WAKEWORD_HISTORY_SUBFRAMES];
 static uint16_t s_ongoing_speech_frames = 0;
 static uint16_t s_ongoing_quiet_frames = 0;
 
-static float s_prev_hey_cherry_score = 0.0f;
-static float s_prev_similar_score = 0.0f;
-static float s_prev_unknown_score = 1.0f;
-static float s_utt_max_similar = 0.0f;
-static int64_t s_veto_until_ms = 0;
+static WakeEvidence s_evidence;
+static uint64_t s_subframes_seen = 0;
 
 static int get_wakeword_audio_signal_data(size_t offset, size_t length, float *out_ptr) {
     if (!s_raw_slice_ptr) return -1;
@@ -63,19 +56,17 @@ static int get_wakeword_audio_signal_data(size_t offset, size_t length, float *o
     return 0;
 }
 
-static void reset_utterance_history(bool clear_veto_timer) {
-    s_prev_hey_cherry_score = 0.0f;
-    s_prev_similar_score = 0.0f;
-    s_prev_unknown_score = 1.0f;
-    s_utt_max_similar = 0.0f;
-    if (clear_veto_timer) {
-        s_veto_until_ms = 0;
-    }
-}
+#if WAKE_DEBUG_CAPTURE
+#include "wake_debug.h"
+#endif
 
 static void clear_wakeword_runtime_state(void) {
     run_classifier_init(&ModelWakeWord::ei_default_impulse);
     s_cont_features_written = 0;
+#if WAKE_DEBUG_CAPTURE
+    debug_discard();
+#endif
+    s_subframes_seen = 0;
     if (s_cont_features_buf) {
         memset(s_cont_features_buf, 0, EXT_MFCC_FEATURE_COUNT * sizeof(float));
     }
@@ -85,7 +76,7 @@ static void clear_wakeword_runtime_state(void) {
     memset(s_subframes, 0, sizeof(s_subframes));
     s_ongoing_speech_frames = 0;
     s_ongoing_quiet_frames = 0;
-    reset_utterance_history(true);
+    s_evidence = {};
 }
 
 bool ei_wakeword_init(void) {
@@ -265,16 +256,15 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     // 1. Trượt mảng 20 khung phụ (20 * 62.5ms = 1250ms) sang trái 4 khung và nạp 4 khung mới vào [16..19]
     memmove(&s_subframes[0], &s_subframes[4], (EI_WAKEWORD_HISTORY_SUBFRAMES - 4) * sizeof(ww_subframe_t));
 
+    s_subframes_seen += 4;
     int rt_voice_rms_gate = (int)(ambient_rms * 1.65f + 12.0f);
     if (rt_voice_rms_gate < 32) rt_voice_rms_gate = 32;
 
-    int16_t curr_slice_peak = 0;
     for (int sub = 0; sub < 4; sub++) {
         const int16_t *sub_ptr = &audio_chunk[sub * EI_WAKEWORD_SUBFRAME_SAMPLES];
         int16_t sub_rms = 0;
         int16_t sub_peak = 0;
         analyze_subframe_1000(sub_ptr, EI_WAKEWORD_SUBFRAME_SAMPLES, &sub_rms, &sub_peak);
-        if (sub_peak > curr_slice_peak) curr_slice_peak = sub_peak;
 
         bool sub_webrtc = ((sub_webrtc_mask >> sub) & 0x01) != 0;
         // Chỉ tính hội thoại người nói khi có WebRTC VAD xác nhận formant giọng nói,
@@ -291,12 +281,8 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
                 s_ongoing_quiet_frames++;
             }
             // Khoảng nghỉ tự nhiên >= 3 khung phụ (187.5ms) tách biệt cụm phát âm mới khỏi câu trước
-            if (s_ongoing_quiet_frames >= 3) {
+            if (s_ongoing_quiet_frames >= WakeEvidence::quiet_frames) {
                 s_ongoing_speech_frames = 0;
-            }
-            // Dứt im lặng >= 4 khung phụ (250ms = trọn 1 lát) -> xóa lịch sử đỉnh 'similar' của cụm cũ
-            if (s_ongoing_quiet_frames >= 4) {
-                s_utt_max_similar = 0.0f;
             }
         }
 
@@ -308,6 +294,9 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     }
 
     // 2. Luôn cập nhật MFCC của lát 250ms mới vào bộ đệm 1.25s với hệ số tỉ lệ float cố định
+#if WAKE_DEBUG_CAPTURE
+    debug_append(audio_chunk);
+#endif
     s_raw_slice_ptr = audio_chunk;
     signal_t signal;
     signal.total_length = chunk_samples;
@@ -319,6 +308,7 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 
     if (dsp_err != EI_IMPULSE_OK) {
         ESP_LOGE(TAG, "update_continuous_mfcc_slice error: %d", (int)dsp_err);
+        clear_wakeword_runtime_state();
         return false;
     }
 
@@ -382,7 +372,7 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
                 gap = 0;
             } else {
                 gap++;
-                if (gap > 2) {
+                if (gap >= WakeEvidence::quiet_frames) {
                     break;
                 }
             }
@@ -398,25 +388,32 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     }
 
     int cluster_span = (ext_first >= 0 && ext_last >= ext_first) ? (ext_last - ext_first + 1) : 0;
-
-    // Xác định câu nói đã dứt ở mép phải hay vẫn còn đang phát âm dở ở f[19]:
-    bool phrase_settled = (ext_last >= 0) &&
-                          ((!voiced_ext[19]) || (s_subframes[19].rms <= (int)(win_max_rms * 0.40f)));
-
-    // Chọn vị trí trích xuất cửa sổ 1.00s (66 khung MFCC, độ phân giải 15ms):
-    // - Khi câu vẫn đang nói ở f[19] (!phrase_settled): lấy 1.00s mới nhất sát mép phải (mfcc_offset = 17).
-    // - Khi câu vừa dứt nhịp (phrase_settled): tự động CĂN TÂM cụm [ext_first..ext_last] vào chính giữa cửa sổ 1.00s,
-    //   xóa hoàn toàn điểm mù lệch pha của bước nhảy 250ms (khớp y hệt phân bố Split Sample lúc huấn luyện)!
-    int mfcc_offset = EI_WAKEWORD_MAX_MFCC_OFFSET;
-    if (phrase_settled && ext_first >= 0) {
-        float center_mfcc = (((float)(ext_first + ext_last) + 1.0f) * 0.5f / (float)EI_WAKEWORD_HISTORY_SUBFRAMES) *
-                            (float)EI_WAKEWORD_EXT_MFCC_FRAMES;
-        mfcc_offset = (int)lroundf(center_mfcc - ((float)EI_WAKEWORD_NN_MFCC_FRAMES * 0.5f));
-        if (mfcc_offset < min_valid_mfcc_offset) mfcc_offset = min_valid_mfcc_offset;
-        if (mfcc_offset > EI_WAKEWORD_MAX_MFCC_OFFSET) mfcc_offset = EI_WAKEWORD_MAX_MFCC_OFFSET;
+    // Associate decision history with the utterance, not just adjacent NN
+    // calls. A separate phrase must not inherit a previous phrase's similar
+    // veto or contribute its score to the two-window acceptance rule.
+    if (ext_first >= 0) {
+        uint64_t cluster_start = s_subframes_seen + (uint64_t)ext_first;
+        uint64_t cluster_end = s_subframes_seen + (uint64_t)ext_last;
+        const bool changed = s_evidence.begin_cluster(cluster_start, cluster_end);
+#if WAKE_DEBUG_CAPTURE
+        if (changed && debug_start >= 0) debug_discard();
+#else
+        (void)changed;
+#endif
     }
 
-    int win_sub_offset = (mfcc_offset * 4 + 8) / EI_WAKEWORD_MAX_MFCC_OFFSET;
+    const bool phrase_settled = WakeEvidence::ended(ext_last);
+    const int64_t frame_base = (int64_t)(s_cont_features_written / EI_WAKEWORD_NUM_CEPSTRAL)
+                               - EI_WAKEWORD_EXT_MFCC_FRAMES;
+    const int64_t origin = ((int64_t)s_subframes_seen - EI_WAKEWORD_HISTORY_SUBFRAMES)
+                           * EI_WAKEWORD_SUBFRAME_SAMPLES;
+    const int mfcc_offset = phrase_settled
+        ? s_evidence.select_offset(frame_base, origin, ext_first, ext_last, min_valid_mfcc_offset)
+        : EI_WAKEWORD_MAX_MFCC_OFFSET;
+    const int64_t frame = frame_base + mfcc_offset;
+    const int64_t start_sample = frame * WakeEvidence::stride - origin;
+    int win_sub_offset = (int)((start_sample + EI_WAKEWORD_SUBFRAME_SAMPLES / 2) /
+                               EI_WAKEWORD_SUBFRAME_SAMPLES);
     if (win_sub_offset < min_valid_sub_idx) win_sub_offset = min_valid_sub_idx;
     if (win_sub_offset > 4) win_sub_offset = 4;
 
@@ -445,54 +442,50 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 
     // Cổng tiết kiệm CPU Core 1 & Chặn kích hoạt ảo khi im lặng:
     if (!has_valid_speech_window) {
-        reset_utterance_history(false);
+#if WAKE_DEBUG_CAPTURE
+        if (debug_compare()) clear_wakeword_runtime_state();
+#endif
+        s_evidence = {};
         return false;
     }
 
     // 4. Chạy CMVN + TFLite NN trên cửa sổ 1.0s đã căn tâm tối ưu
     ei_impulse_result_t result = {0};
-    EI_IMPULSE_ERROR nn_err = run_gated_cmvn_and_nn(&result, dsp_ms, mfcc_offset);
-    if (nn_err != EI_IMPULSE_OK) {
-        ESP_LOGE(TAG, "run_gated_cmvn_and_nn error: %d", (int)nn_err);
-        reset_utterance_history(false);
-        return false;
-    }
-
-    float hey_cherry_score = 0.0f;
-    float noise_score = 0.0f;
-    float unknown_score = 0.0f;
-    float similar_score = 0.0f;
-    float max_score = 0.0f;
-    const char *best_label = "unknown";
-
-    for (size_t i = 0; i < ModelWakeWord::ei_default_impulse.impulse->label_count; i++) {
-        float val = result.classification[i].value;
-        const char *lbl = result.classification[i].label;
-
-        if (strcmp(lbl, "hey_cherry") == 0) {
-            hey_cherry_score = val;
-        } else if (strcmp(lbl, "noise") == 0) {
-            noise_score = val;
-        } else if (strcmp(lbl, "unknown") == 0) {
-            unknown_score = val;
-        } else if (strcmp(lbl, "similar") == 0) {
-            similar_score = val;
+    auto &scores = s_evidence.scores;
+    const bool reused = scores.reusable(frame);
+    if (!reused) {
+        if (run_gated_cmvn_and_nn(&result, dsp_ms, mfcc_offset) != EI_IMPULSE_OK) {
+            ESP_LOGE(TAG, "run_gated_cmvn_and_nn failed");
+#if WAKE_DEBUG_CAPTURE
+            debug_discard();
+#endif
+            s_evidence = {};
+            return false;
         }
-
-        if (val > max_score) {
-            max_score = val;
-            best_label = lbl;
+        scores = {};
+        float best = 0;
+        for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; ++i) {
+            const auto &c = result.classification[i];
+            if (c.value > best) { best = c.value; scores.label = c.label; }
+            if (!strcmp(c.label, "hey_cherry")) scores.cherry = c.value;
+            else if (!strcmp(c.label, "similar")) scores.similar = c.value;
+            else if (!strcmp(c.label, "unknown")) scores.unknown = c.value;
+            else if (!strcmp(c.label, "noise")) scores.noise = c.value;
         }
+        scores.frame = frame;
     }
-
+    const float hey_cherry_score = scores.cherry;
+    const float similar_score = scores.similar;
+    const float unknown_score = scores.unknown;
+    const float noise_score = scores.noise;
     if (out_confidence) *out_confidence = hey_cherry_score;
-    if (out_label) *out_label = best_label;
+    if (out_label) *out_label = scores.label;
 
     uint16_t pre_ongoing = (ext_first >= 0) ? s_subframes[ext_first].ongoing_run : 0;
     uint16_t end_ongoing = (ext_last >= 0) ? s_subframes[ext_last].ongoing_run : 0;
     // Nếu ngay trước cụm phát âm có >= 3 khung phụ yên tĩnh (!voiced_ext[..ext_first-1], >= 187.5ms),
     // đó là bằng chứng âm học trực tiếp rằng người nói đã ngắt nhịp trước khi gọi từ khóa -> đồng bộ lại bộ đếm run.
-    if (ext_first >= min_valid_sub_idx + 3) {
+    if (ext_first >= min_valid_sub_idx + WakeEvidence::quiet_frames) {
         int quiet_prefix = 0;
         for (int q = ext_first - 1; q >= min_valid_sub_idx; q--) {
             if (!voiced_ext[q]) {
@@ -501,172 +494,40 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
                 break;
             }
         }
-        if (quiet_prefix >= 3) {
+        if (quiet_prefix >= WakeEvidence::quiet_frames) {
             pre_ongoing = 1;
             end_ongoing = (uint16_t)cluster_span;
-            s_ongoing_speech_frames = voiced_ext[19] ? (uint16_t)(19 - ext_first + 1) : 0;
+            // Local verification must not rewrite the live VAD history.
         }
     }
     bool is_mid_conversation = (pre_ongoing >= 8) || (end_ongoing >= 18);
-
-    // 1. Khi câu nói chưa dứt ở sát mép phải (!phrase_settled), HOẶC vừa mới chấm khỏi mép phải (ext_last >= 14):
-    //    âm cuối "-rry" còn nhẹ ở đuôi hoặc chưa vào trọn tâm -> chưa ghi s_utt_max_similar quá sớm.
-    // 2. Ngược lại, nếu tại cửa sổ ĐÃ DỨT ÂM & CĂN TÂM hiện tại mà hey_cherry thắng áp đảo (>= 85% và gấp >= 6 lần similar),
-    //    đỉnh similar thoáng qua lúc câu còn đang vào khung trước đó chỉ là nhiễu quá độ mép phải -> hạ s_utt_max_similar theo thực tế đã căn tâm.
-    bool is_right_edge_transient = (!phrase_settled) || (ext_last >= 14);
-    if (!is_right_edge_transient && similar_score > hey_cherry_score && similar_score > s_utt_max_similar) {
-        s_utt_max_similar = similar_score;
+    const bool body = cluster_span >= 6 && cluster_voiced >= 5 && webrtc_cnt >= 2;
+    const WakeWindow window{frame, hey_cherry_score, similar_score, unknown_score, body,
+                            body && cluster_span >= 7 && cluster_voiced >= 6,
+                            phrase_settled, ext_last <= 13};
+    const int delta = s_evidence.has_previous ? (int)(frame - s_evidence.previous.frame) : -1;
+    const float prior = s_evidence.previous.cherry;
+    float accepted = s_evidence.observe(window, is_mid_conversation);
+    if (accepted || hey_cherry_score >= 0.45f || similar_score >= 0.50f || prior >= WakeEvidence::support) {
+        ESP_LOGI(TAG, "[%s] cherry=%.1f%% similar=%.1f%% unknown=%.1f%% noise=%.1f%% peak=%.1f%% pair=%.1f%% "
+                 "prev=%.1f%% delta_frames=%d settled=%d body=%d full=%d interior=%d conversation=%d run=%u/%u negatives=%u blocked=%d off=%d seg=[%d..%d] reuse=%d DSP=%ums NN=%ums",
+                 accepted ? "WAKE_ACCEPT" : (s_evidence.blocked ? "WAKE_REJECT" : "WAKE_EVAL"),
+                 hey_cherry_score*100, similar_score*100, unknown_score*100, noise_score*100,
+                 s_evidence.peak.cherry*100, s_evidence.best_pair*100, prior*100, delta, phrase_settled, body, window.full,
+                 window.interior, is_mid_conversation, (unsigned)pre_ongoing, (unsigned)end_ongoing,
+                 s_evidence.negatives, s_evidence.blocked, mfcc_offset,
+                 cluster_first, cluster_last, reused, reused ? (unsigned)dsp_ms : (unsigned)result.timing.dsp, (unsigned)result.timing.classification);
     }
-    if (phrase_settled && hey_cherry_score >= 0.85f && similar_score <= 0.12f && (hey_cherry_score >= similar_score * 6.0f)) {
-        if (s_utt_max_similar > similar_score) {
-            s_utt_max_similar = similar_score;
-        }
+#if WAKE_DEBUG_CAPTURE
+    if (accepted || is_mid_conversation) {
+        debug_discard();
+    } else if (phrase_settled && ext_last <= 13 &&
+               (similar_score >= 0.50f || s_evidence.peak.cherry >= 0.65f)) {
+        debug_stage(frame, s_subframes_seen, window);
     }
-
-    if (hey_cherry_score >= 0.45f || similar_score >= 0.50f) {
-        ESP_LOGI(TAG, "[EVAL] hey_cherry: %4.1f%% | similar: %4.1f%% (uttMax:%4.1f%%) | unknown: %4.1f%% | noise: %4.1f%% (SlicePk:%d WinPk:%d MaxRMS:%d | Seg:[%d..%d] off=%d settled=%d span=%d v=%d vad=%d run=%u/%u) | DSP:%ums NN:%ums",
-                 hey_cherry_score * 100.0f, similar_score * 100.0f, s_utt_max_similar * 100.0f,
-                 unknown_score * 100.0f, noise_score * 100.0f,
-                 curr_slice_peak, win_max_peak, win_max_rms,
-                 cluster_first, cluster_last, mfcc_offset, phrase_settled ? 1 : 0,
-                 cluster_span, cluster_voiced, webrtc_cnt,
-                 (unsigned int)pre_ongoing, (unsigned int)end_ongoing,
-                 (unsigned int)result.timing.dsp, (unsigned int)result.timing.classification);
-    }
-
-    int64_t now_ms = esp_timer_get_time() / 1000;
-
-    // 5. KIỂM TRA VETO LOCKOUT (350ms > 1 chu kỳ 250ms, bảo vệ pha trượt ra mép trái của các từ đồng âm ĐÃ ĐỊNH HÌNH):
-    // Tuyệt đối chỉ kích hoạt khóa 350ms khi câu nói ĐÃ DỨT ÂM và trôi vào trong cửa sổ (phrase_settled && ext_last <= 13),
-    // không bao giờ khóa khi câu còn đang nói hoặc vừa mới chớm rời mép phải (ext_last >= 14), vì lúc đó âm cuối "-rry" chưa vào trọn tâm!
-    bool is_settled_interior_similar = phrase_settled && (ext_last >= 0) && (ext_last <= 13);
-    bool is_strong_similar = is_settled_interior_similar &&
-                             ((similar_score >= EI_WAKEWORD_VETO_SIMILAR_THRESH &&
-                               similar_score > hey_cherry_score * 1.5f) ||
-                              (similar_score >= 0.65f)) &&
-                             (hey_cherry_score < 0.30f);
-
-    if (is_strong_similar) {
-        bool is_cherry_tail_slideout = (s_prev_hey_cherry_score >= 0.70f && s_prev_similar_score <= 0.15f);
-        s_prev_hey_cherry_score = 0.0f;
-        s_prev_similar_score = similar_score;
-        s_prev_unknown_score = unknown_score;
-
-        if (is_cherry_tail_slideout || is_right_edge_transient) {
-            ESP_LOGD(TAG, "Skip veto lock on %s (similar=%.1f%%, seg=[%d..%d])",
-                     is_right_edge_transient ? "right-edge transient" : "cherry tail slide-out",
-                     similar_score * 100.0f, cluster_first, cluster_last);
-        } else {
-            s_veto_until_ms = now_ms + EI_WAKEWORD_VETO_DURATION_MS;
-            ESP_LOGW(TAG, ">>> [VETO LOCK] Phát hiện từ đồng âm đã định hình (similar: %.1f%%, cherry: %.1f%%, seg=[%d..%d]) -> Khóa %dms! <<<",
-                     similar_score * 100.0f, hey_cherry_score * 100.0f,
-                     cluster_first, cluster_last, EI_WAKEWORD_VETO_DURATION_MS);
-        }
-        return false;
-    }
-
-    if (now_ms < s_veto_until_ms) {
-        if (hey_cherry_score >= 0.50f) {
-            ESP_LOGW(TAG, ">>> [VETO BLOCKED] Bỏ qua hey_cherry %.1f%% do khóa đồng âm trước đó (còn %lld ms) <<<",
-                     hey_cherry_score * 100.0f, (long long)(s_veto_until_ms - now_ms));
-        }
-        s_prev_hey_cherry_score = 0.0f;
-        s_prev_similar_score = similar_score;
-        s_prev_unknown_score = unknown_score;
-        return false;
-    }
-
-    // 6. CHỐT CHẶN HỘI THOẠI LIÊN TỤC (Chặn kích hoạt nhầm khi đang nói chuyện dài không ngắt nhịp):
-    if (is_mid_conversation) {
-        if (hey_cherry_score >= 0.70f) {
-            ESP_LOGI(TAG, "[WAKE_REJECT] continuous conversation guard (score=%.1f%%, pre_run=%u, end_run=%u)",
-                     hey_cherry_score * 100.0f, (unsigned int)pre_ongoing, (unsigned int)end_ongoing);
-        }
-        s_prev_hey_cherry_score = 0.0f;
-        s_prev_similar_score = 0.0f;
-        s_prev_unknown_score = 1.0f;
-        return false;
-    }
-
-    // 7. HAI BẤT BIẾN QUYẾT ĐỊNH TRÊN CỬA SỔ CĂN TÂM 1.0S (TỪ LỊCH SỬ 1.25S):
-    float max_two = (s_prev_hey_cherry_score > hey_cherry_score) ? s_prev_hey_cherry_score : hey_cherry_score;
-    float min_two = (s_prev_hey_cherry_score < hey_cherry_score) ? s_prev_hey_cherry_score : hey_cherry_score;
-    float avg_score = (s_prev_hey_cherry_score + hey_cherry_score) * 0.5f;
-    float avg_similar = (s_prev_similar_score + similar_score) * 0.5f;
-    float avg_unknown = (s_prev_unknown_score + unknown_score) * 0.5f;
-
-    // Lọc đồng âm dai dẳng ("Hey Siri" / "Hey Kerry" thường neo similar >= 8-13% ở cả 2 lát và hey_cherry < 90%):
-    bool persistent_similar = ((s_prev_similar_score >= EI_WAKEWORD_PERSIST_SIMILAR_THRESH) &&
-                               (similar_score >= EI_WAKEWORD_PERSIST_SIMILAR_THRESH)) ||
-                              (avg_similar >= 0.09f);
-    bool passes_homophone_guard = !persistent_similar ||
-                                  ((max_two >= EI_WAKEWORD_PERSIST_OVERRIDE_PEAK) && (hey_cherry_score >= 0.85f));
-
-    // Khi câu vẫn đang nói dở ở mép phải (!phrase_settled), chỉ cho phép chốt sớm nếu tín hiệu rất sạch (hey_cherry >= 90%, similar <= 6%);
-    // còn lại đợi lát kế tiếp khi câu đã dứt và được căn tâm 1.0s để phân định chính xác.
-    bool settled_or_unambiguous = phrase_settled ||
-                                  ((hey_cherry_score >= 0.90f) && (similar_score <= 0.06f) && (avg_similar <= 0.07f));
-
-    bool symmetric_pair = (min_two >= EI_WAKEWORD_DUAL_SLICE_MIN);
-    bool asymmetric_peak_pair = (max_two >= EI_WAKEWORD_ASYM_PEAK_MIN) &&
-                                (min_two >= EI_WAKEWORD_ASYM_PARTNER_MIN) &&
-                                (cluster_span >= 7) &&
-                                (cluster_voiced >= 6);
-    bool phrase_has_full_body = (cluster_span >= 6) && (cluster_voiced >= 5) && (webrtc_cnt >= 2);
-
-    bool dual_window_accept = phrase_has_full_body &&
-                              settled_or_unambiguous &&
-                              passes_homophone_guard &&
-                              (symmetric_pair || asymmetric_peak_pair) &&
-                              (avg_score >= EI_WAKEWORD_AVERAGE_THRESHOLD) &&
-                              (avg_similar <= EI_WAKEWORD_AVG_SIMILAR_MAX) &&
-                              (similar_score <= EI_WAKEWORD_CURR_SIMILAR_MAX) &&
-                              (s_utt_max_similar <= EI_WAKEWORD_UTT_SIMILAR_MAX) &&
-                              (avg_unknown <= EI_WAKEWORD_AVG_UNKNOWN_MAX) &&
-                              ((hey_cherry_score - similar_score) >= EI_WAKEWORD_DUAL_MARGIN);
-
-    if (dual_window_accept) {
-        ESP_LOGI(TAG, "[WAKE_ACCEPT] dual_window curr=%.1f%% prev=%.1f%% avg=%.1f%% avg_sim=%.1f%% avg_unk=%.1f%% utt_sim=%.1f%% off=%d seg=[%d..%d] span=%d v=%d",
-                 hey_cherry_score * 100.0f, s_prev_hey_cherry_score * 100.0f, avg_score * 100.0f,
-                 avg_similar * 100.0f, avg_unknown * 100.0f, s_utt_max_similar * 100.0f,
-                 mfcc_offset, cluster_first, cluster_last, cluster_span, cluster_voiced);
-        if (out_confidence) *out_confidence = max_two;
-        if (out_label) *out_label = "hey_cherry";
-        return true;
-    }
-
-    // Bất biến B: Câu nói 3 âm tiết trọn vẹn đã dứt âm (phrase_settled) và được CĂN TÂM trong cửa sổ 1.0s:
-    // - Nhánh sạch: hey_cherry >= 82.0%, similar <= 10.5% (vẫn dưới sàn Hey Siri/Kerry >= 12.5%),
-    //   và lát trước không phải đồng âm kéo dài (hoặc lát trước chỉ là pha quá độ chưa căn tâm < 50% khi câu mới vào mép phải).
-    // - Nhánh đỉnh cao: hey_cherry >= 88.0%, similar <= 14.0%, cách biệt >= 74.0%.
-    bool prev_not_persistent_homophone = (s_prev_similar_score < 0.11f) ||
-                                         (s_prev_hey_cherry_score < 0.50f && hey_cherry_score >= 0.86f);
-    bool clean_centered_score = (hey_cherry_score >= EI_WAKEWORD_CENTERED_CLEAN_THRESH) &&
-                                (similar_score <= EI_WAKEWORD_CENTERED_CLEAN_SIM_MAX) &&
-                                prev_not_persistent_homophone;
-    bool high_centered_score = (hey_cherry_score >= EI_WAKEWORD_SINGLE_THRESHOLD) &&
-                               (similar_score <= EI_WAKEWORD_SINGLE_SIMILAR_MAX) &&
-                               ((hey_cherry_score - similar_score) >= EI_WAKEWORD_SINGLE_SIMILAR_MARGIN);
-
-    bool centered_settled_accept = phrase_settled &&
-                                   (cluster_span >= 7) &&
-                                   (cluster_voiced >= 6) &&
-                                   (webrtc_cnt >= 2) &&
-                                   (s_utt_max_similar <= EI_WAKEWORD_UTT_SIMILAR_MAX) &&
-                                   (unknown_score <= EI_WAKEWORD_SINGLE_UNKNOWN_MAX) &&
-                                   (clean_centered_score || high_centered_score);
-
-    if (centered_settled_accept) {
-        ESP_LOGI(TAG, "[WAKE_ACCEPT] centered_settled score=%.1f%% sim=%.1f%% utt_sim=%.1f%% off=%d seg=[%d..%d] span=%d v=%d",
-                 hey_cherry_score * 100.0f, similar_score * 100.0f, s_utt_max_similar * 100.0f,
-                 mfcc_offset, cluster_first, cluster_last, cluster_span, cluster_voiced);
-        if (out_confidence) *out_confidence = hey_cherry_score;
-        if (out_label) *out_label = "hey_cherry";
-        return true;
-    }
-
-    s_prev_hey_cherry_score = hey_cherry_score;
-    s_prev_similar_score = similar_score;
-    s_prev_unknown_score = unknown_score;
-    return false;
+#endif
+    if (!accepted) return false;
+    if (out_confidence) *out_confidence = accepted;
+    if (out_label) *out_label = "hey_cherry";
+    return true;
 }

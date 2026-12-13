@@ -56,6 +56,7 @@ void ui_display_notify_command_executed(const char *cmd_name, uint32_t latency_m
 
 // Báo chuyển sang luồng trả lời Gemini Live API (Cloud AI)
 void ui_display_notify_cloud_speaking(void);
+void ui_display_notify_cloud_interrupted(void);
 
 // Tắt / Ẩn lớp phủ Siri Voice Overlay
 void ui_display_hide_voice_overlay(void);
