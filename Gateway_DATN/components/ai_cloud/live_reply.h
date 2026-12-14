@@ -23,3 +23,17 @@ static inline live_reply_end_t live_reply_end(rx_stamp_t event, uint32_t epoch,
         return LIVE_IGNORE;
     return generated || muted ? LIVE_DRAIN : LIVE_INTERRUPTED;
 }
+
+// TX polls at most every 50 ms while waiting for a reply. Store the
+// deadline with its originating epoch rather than tagging it at expiry.
+typedef struct {
+    int64_t due_us;
+    uint32_t epoch;
+} live_deadline_t;
+
+#ifdef __cplusplus
+constexpr
+#endif
+static inline bool live_due(live_deadline_t deadline, uint32_t epoch, int64_t now_us) {
+    return deadline.due_us > 0 && deadline.epoch == epoch && now_us >= deadline.due_us;
+}

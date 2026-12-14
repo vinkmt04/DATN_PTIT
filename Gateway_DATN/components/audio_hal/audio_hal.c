@@ -17,6 +17,7 @@ static const char *TAG = "audio_hal";
 
 static RingbufHandle_t tx_ringbuf = NULL;
 static size_t s_tx_rb_size = 0;
+static size_t s_bounce_size;
 static i2s_chan_handle_t rx_handle = NULL;
 static i2s_chan_handle_t tx_handle = NULL;
 static vad_handle_t s_vad_inst = NULL;
@@ -29,7 +30,7 @@ static volatile bool s_dma_pending;
 static volatile bool is_turn_active = false;
 
 void audio_hal_set_turn_active(bool active) {
-    is_turn_active = active;
+    is_turn_active = active && tx_ringbuf;
 }
 
 #include "error_sound.h"
@@ -55,19 +56,8 @@ static void audio_playback_task(void *arg) {
     uint32_t idle_time_ms = 0;
     bool stream_written = false;
 
-    // Cấp phát Bounce Buffer trong Internal SRAM DMA để decoupling hoàn toàn RingBuffer PSRAM khỏi i2s_channel_write
-    size_t bounce_size = 4096;
-    uint8_t *bounce_buf = (uint8_t *)heap_caps_malloc(bounce_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (!bounce_buf) {
-        bounce_size = 2048;
-        ESP_LOGW(TAG, "Failed to allocate 4KB internal DMA bounce buffer! Trying 2KB...");
-        bounce_buf = (uint8_t *)heap_caps_malloc(bounce_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    }
-    if (!bounce_buf) {
-        ESP_LOGE(TAG, "CRITICAL: Failed to allocate internal DMA bounce buffer! Stopping audio_playback_task.");
-        vTaskDeleteWithCaps(NULL);
-        return;
-    }
+    uint8_t *const bounce_buf = (uint8_t *)arg;
+    const size_t bounce_size = s_bounce_size;
 
     while (1) {
         // Cập nhật chính xác số byte âm thanh còn trong RingBuffer (Single-Writer tại playback task)
@@ -300,8 +290,18 @@ void audio_hal_init(void) {
         if (tx_ringbuf == NULL) return;
     }
     s_tx_rb_size = rb_size;
-    if (xTaskCreatePinnedToCoreWithCaps(audio_playback_task, "audio_play_task", 4096, NULL, 8, NULL, 1, MALLOC_CAP_SPIRAM) != pdPASS) {
-        ESP_LOGE(TAG, "Cannot start I2S playback task");
+    // Publish a working playback path or leave the speaker disabled.
+    // The task owns the buffer for its entire lifetime.
+    s_bounce_size = 4096;
+    uint8_t *dma = heap_caps_malloc(s_bounce_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (!dma) {
+        s_bounce_size = 2048;
+        dma = heap_caps_malloc(s_bounce_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    }
+    if (!dma || xTaskCreatePinnedToCoreWithCaps(audio_playback_task, "audio_play_task", 4096,
+                                               dma, 8, NULL, 1, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGE(TAG, "Cannot allocate DMA buffer or start I2S playback task");
+        heap_caps_free(dma);
         vRingbufferDeleteWithCaps(tx_ringbuf);
         tx_ringbuf = NULL;
         s_tx_rb_size = 0;
@@ -486,6 +486,7 @@ void audio_vad_reset_trigger(void) {
 }
 
 void audio_hal_play_wake_sound(void) {
+    if (!tx_ringbuf) return;
     uint32_t total_ding_ms = (wake_sound_len * 1000) / (24000 * 2);
     ESP_LOGI(TAG, "Playing wake sound (Full Ding-ding %lu ms)...", (unsigned long)total_ding_ms);
     is_turn_active = false;
@@ -543,6 +544,7 @@ void audio_hal_flush_rx(void) {
 }
 
 void audio_hal_start_buffering(void) {
+    if (!tx_ringbuf) return;
     s_underruns = 0;
     is_turn_active = true;
     is_buffering = true;
@@ -569,11 +571,13 @@ bool audio_hal_wait_tx_flush(void) {
 }
 
 void audio_hal_flush_tx(void) {
+    if (!tx_ringbuf) return;
     s_flush_requested = true;
     audio_hal_wait_tx_flush();
 }
 
 void audio_hal_play_error_sound(void) {
+    if (!tx_ringbuf) return;
     ESP_LOGI(TAG, "Playing error sound...");
     is_turn_active = false;
     is_buffering = false;
@@ -584,6 +588,7 @@ void audio_hal_play_error_sound(void) {
 }
 
 void audio_hal_stop_playback(void) {
+    if (!tx_ringbuf) return;
     if (s_is_wake_sound_playing) {
         // Bảo vệ tiếng chuông Ding-ding luôn được phát trọn vẹn, không bị ngắt giữa chừng
         return;

@@ -6,6 +6,7 @@ struct WakeWindow {
     int64_t frame;
     float cherry, similar, unknown;
     bool body, full, settled, interior;
+    bool clipped; // voice was already active before the oldest buffered frame
 };
 
 struct WakeScores {
@@ -15,6 +16,28 @@ struct WakeScores {
 
     constexpr bool reusable(int64_t next) const {
         return next >= 0 && frame == next;
+    }
+};
+
+// One voice decision per 62.5 ms frame. Zero denotes an inactive frame.
+// A short gap between syllables preserves the run but does not lengthen it.
+struct WakeRun {
+    static constexpr int quiet_frames = 3;
+    uint16_t count{};
+    unsigned quiet{};
+
+    constexpr uint16_t feed(bool active) {
+        if (active) {
+            quiet = 0;
+            if (count < UINT16_MAX) ++count;
+            return count;
+        }
+        if (quiet < quiet_frames && ++quiet == quiet_frames) count = 0;
+        return 0;
+    }
+
+    static constexpr bool conversation(unsigned first_run, unsigned last_run) {
+        return first_run >= 8 || last_run >= 18;
     }
 };
 
@@ -28,24 +51,45 @@ struct WakeEvidence {
     bool has_previous{}, blocked{};
     uint64_t cluster_end{};
 
-    static constexpr int min_shift = 4;   // 60 ms
+    static constexpr int min_shift = 8;   // 120 ms: two views overlap 88%, still fit a ~0.88 s word
     static constexpr int max_gap = 34;    // 510 ms
     static constexpr int stride = 240;
     static constexpr int width = (EI_WAKEWORD_NN_MFCC_FRAMES - 1) * stride + 320;
-    static constexpr float single = .93f;
-    static constexpr float support = .67f;
+    // ---- Decision parameters (one place, derived from the v7 confusion matrix) ----
+    // Validation: similar->cherry 1.7%, cherry->similar 4.9%, AUC 0.98.
+    // Streaming runs ~4 windows/s, so a per-window 1.7% false accept is too
+    // frequent; a wake normally needs two distinct views (>= 60 ms apart).
+    // No single-view accept: an isolated peak inside conversation is the main
+    // false-accept source measured on the device, so two views are mandatory.
+    static constexpr float support = .60f;       // pair: each view must be >= this
+    static constexpr float strong = .90f;        // pair: if one view >= strong, partner may be >= partner_min
+    static constexpr float partner_min = .50f;
+    static constexpr float pair_mean = .75f;     // pair: mean cherry
+    // "Hey" is shared with the similar class, so some similar mass is normal
+    // for a genuine wake. Similar is judged relative to cherry, not alone.
+    static constexpr float sim_view_max = .25f;  // pair: per-view similar ceiling
+    static constexpr float sim_persist = .08f;   // pair: similar >= this on BOTH views ...
+    static constexpr float persist_override = .90f; // ... is tolerated only if mean cherry >= this
+    static constexpr float unk_sum_max = .40f;   // pair: unknown(a)+unknown(b)
+    static constexpr float contrary = .50f;      // a view where similar wins with >= 50%
+    static constexpr unsigned block_after = 2;   // 2 contrary views block the utterance (cherry->similar 4.9% allows one)
 
-    // Reuse the same silence boundary for segmentation and decisions.
-    static constexpr int quiet_frames = 3;
+    static constexpr int quiet_frames = WakeRun::quiet_frames;
     static constexpr bool ended(int last) {
         return last >= 0 && last + quiet_frames < EI_WAKEWORD_HISTORY_SUBFRAMES;
     }
 
-    constexpr bool begin_cluster(uint64_t first, uint64_t last) {
-        const bool changed = cluster_end && first > cluster_end + quiet_frames;
-        if (changed) *this = {};
+    // As soon as a trailing quiet frame exists, recover the onset if the
+    // newest 1 s view would clip it. Acceptance still requires ended().
+    static constexpr bool align_window(int first, int last) {
+        constexpr int newest_start = EI_WAKEWORD_SLICE_SAMPLES / EI_WAKEWORD_SUBFRAME_SAMPLES;
+        return ended(last) || (first >= 0 && first < newest_start && last >= first &&
+                                last + 1 < EI_WAKEWORD_HISTORY_SUBFRAMES);
+    }
+
+    constexpr void begin_cluster(uint64_t first, uint64_t last) {
+        if (cluster_end && first > cluster_end + quiet_frames) *this = {};
         cluster_end = last;
-        return changed;
     }
 
     // Map measured PCM boundaries to the actual MFCC grid. The two buffers
@@ -64,57 +108,90 @@ struct WakeEvidence {
             const int64_t next = previous.frame + min_shift - base;
             if (next > target && next <= upper && next * stride <= onset) target = next;
         }
+        // A long utterance may not fit. Preserve the suffix that separates
+        // Cherry from other names sharing the same prefix.
+        const int64_t tail = (end - width + stride - 1) / stride;
+        if (target < tail) target = tail < upper ? tail : upper;
         return (int)target;
     }
 
-    // Both scores must support the wake word. Persistent similar evidence
-    // is especially significant for names sharing the same "Hey" prefix.
+    static constexpr bool is_contrary(const WakeWindow &w) {
+        return w.similar >= contrary && w.similar > w.cherry;
+    }
+
+    // Smoothed score of two distinct views of the same utterance, or 0.
     static constexpr float pair_score(const WakeWindow &a, const WakeWindow &b) {
         const int64_t gap = b.frame - a.frame;
         if (!a.full || !b.full || gap < min_shift || gap > max_gap) return 0;
-        const bool complete = a.settled && b.interior;
-        // A strong peak can support a weaker partner, but never a near tie.
         const float high = a.cherry > b.cherry ? a.cherry : b.cherry;
-        const float floor = high >= .88f ? .55f : (complete ? .60f : support);
+        const float floor = high >= strong ? partner_min : support;
         const float mean = (a.cherry + b.cherry) * .5f;
-        if (a.cherry < floor || b.cherry < floor || mean < (complete ? .72f : .73f)) return 0;
-        if (a.similar > .20f || b.similar > .20f ||
-            (a.similar >= .08f && b.similar >= .08f) ||
-            a.unknown + b.unknown > .44f) return 0;
+        if (a.cherry < floor || b.cherry < floor || mean < pair_mean) return 0;
+        if (a.similar > sim_view_max || b.similar > sim_view_max) return 0;
+        if (a.similar * 2 > a.cherry || b.similar * 2 > b.cherry) return 0;
+        if (a.similar >= sim_persist && b.similar >= sim_persist && mean < persist_override) return 0;
+        if (a.unknown + b.unknown > unk_sum_max) return 0;
         return mean;
     }
 
-    constexpr float observe(const WakeWindow &w, bool conversation) {
+    // Every clean view of the current utterance, in arrival order. Views taken
+    // while the word was still being spoken are valid evidence: a slow "Hey
+    // Cherry" (voiced span ~1.1-1.3 s incl. VAD hangover) never fits a single
+    // 1.0 s window together with its endpoint, and once it settles the newest
+    // view has its onset clipped. Deciding only on the settled view therefore
+    // rejected genuine wakes whose earlier views scored 90-99%.
+    static constexpr int max_views = 6;
+    WakeWindow views[max_views]{};
+    int view_count{};
+
+    constexpr void remember(const WakeWindow &w) {
+        for (int i = 0; i < view_count; ++i) {
+            if (views[i].frame == w.frame) {
+                if (w.cherry > views[i].cherry) views[i] = w;
+                return;
+            }
+        }
+        if (view_count == max_views) {
+            for (int i = 1; i < max_views; ++i) views[i - 1] = views[i];
+            --view_count;
+        }
+        views[view_count++] = w;
+    }
+
+    // Called once per evaluated window. Returns the accepted score, or 0.
+    // Timing: a wake is decided only once the utterance has ended (settled)
+    // and is not conversation, so a prefix such as "hey che" followed by more
+    // speech can never fire mid-sentence. Evidence: the best pair of distinct
+    // clean views (>= min_shift apart) of this utterance.
+    constexpr float observe(const WakeWindow &w) {
         best_pair = 0;
-        if (conversation) blocked = true;
         if (blocked) return 0;
         if (w.frame - peak.frame > max_gap) peak = {};
         const bool distinct = !has_previous || w.frame >= previous.frame + min_shift;
-        const bool contrary = w.similar >= .50f && w.similar > w.cherry;
-        if (w.settled && contrary && (!negatives || w.frame >= last_negative + min_shift)) {
+        const bool against = is_contrary(w);
+        // A clipped view lost the onset ("Hey"), so "...rry" alone resembling
+        // similar is expected and is not evidence against the wake.
+        if (against && !w.clipped && (!negatives || w.frame >= last_negative + min_shift)) {
             last_negative = w.frame;
-            if (++negatives >= 2) blocked = true;
+            if (++negatives >= block_after) blocked = true;
         }
-        // Only the current endpoint may confirm a wake. Discard an isolated
-        // peak across repeated contrary views, even before the endpoint.
-        if (contrary && ((w.settled && w.interior) || (distinct && previous.similar >= .50f))) peak = {};
-        float accepted = 0;
-        if (!blocked && w.settled && w.body && w.full && !contrary) {
-            if (!negatives && w.cherry >= single) accepted = w.cherry;
-            if (has_previous && distinct) {
-                best_pair = pair_score(previous,w);
-                if (w.interior && peak.cherry >= single && peak.frame < previous.frame) {
-                    const float supported = pair_score(peak,w);
-                    if (supported > best_pair) best_pair = supported;
-                }
-                if (best_pair > accepted) accepted = best_pair;
-            }
-        }
-        if (w.body && w.full && w.cherry > peak.cherry) peak = w;
+        if (!against && !w.clipped && w.body && w.full) remember(w);
+        if (!against && w.full && w.cherry > peak.cherry) peak = w;
         if (distinct || (w.full && w.cherry > previous.cherry)) {
             previous = w;
             has_previous = true;
         }
-        return accepted;
+        if (blocked || !w.settled) return 0;
+
+        float best = 0;
+        for (int i = 0; i < view_count; ++i)
+            for (int j = i + 1; j < view_count; ++j) {
+                const float s = pair_score(views[i], views[j]);
+                if (s > best) best = s;
+            }
+        // After one contrary view the pair must be clearly stronger.
+        if (negatives && best < .85f) best = 0;
+        best_pair = best;
+        return best;
     }
 };
