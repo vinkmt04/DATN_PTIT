@@ -23,6 +23,7 @@
 #include "esp_heap_caps.h"
 #include "esp_openthread.h"
 #include "esp_openthread_lock.h"
+#include "thread_gateway.h"
 
 #include "openthread/coap.h"
 #include "openthread/ip6.h"
@@ -385,7 +386,7 @@ static void actuator_dispatch_pending_for_device(otInstance *instance, actuator_
     }
 
     bool sent = false;
-    if (esp_openthread_lock_acquire(portMAX_DELAY)) {
+    if (thread_gateway_is_rcp_connected() && esp_openthread_lock_acquire(pdMS_TO_TICKS(150))) {
         otDeviceRole role = otThreadGetDeviceRole(instance);
         bool in_network = (role == OT_DEVICE_ROLE_CHILD ||
                            role == OT_DEVICE_ROLE_ROUTER ||
@@ -555,7 +556,7 @@ esp_err_t actuator_client_start(void)
 
 esp_err_t actuator_set_relay(bool on)
 {
-    if (s_evt_queue == NULL || s_snapshot_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    if (!thread_gateway_is_rcp_connected() || !s_evt_queue || !s_snapshot_mutex) return ESP_ERR_INVALID_STATE;
     if (xSemaphoreTake(s_snapshot_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
     actuator_slot_t *slot = &s_slots[actuator_dev_index(ACTUATOR_RELAY)];
     slot->has_pending_set   = true;
@@ -568,7 +569,7 @@ esp_err_t actuator_set_relay(bool on)
 
 esp_err_t actuator_set_brightness(int percent)
 {
-    if (s_evt_queue == NULL || s_snapshot_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    if (!thread_gateway_is_rcp_connected() || !s_evt_queue || !s_snapshot_mutex) return ESP_ERR_INVALID_STATE;
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     if (xSemaphoreTake(s_snapshot_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
@@ -583,7 +584,7 @@ esp_err_t actuator_set_brightness(int percent)
 
 esp_err_t actuator_read_relay(void)
 {
-    if (s_evt_queue == NULL || s_snapshot_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    if (!thread_gateway_is_rcp_connected() || !s_evt_queue || !s_snapshot_mutex) return ESP_ERR_INVALID_STATE;
     if (xSemaphoreTake(s_snapshot_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
     actuator_slot_t *slot = &s_slots[actuator_dev_index(ACTUATOR_RELAY)];
     if (!slot->has_pending_set) {
@@ -596,7 +597,7 @@ esp_err_t actuator_read_relay(void)
 
 esp_err_t actuator_read_brightness(void)
 {
-    if (s_evt_queue == NULL || s_snapshot_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    if (!thread_gateway_is_rcp_connected() || !s_evt_queue || !s_snapshot_mutex) return ESP_ERR_INVALID_STATE;
     if (xSemaphoreTake(s_snapshot_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
     actuator_slot_t *slot = &s_slots[actuator_dev_index(ACTUATOR_DIMMER)];
     if (!slot->has_pending_set) {

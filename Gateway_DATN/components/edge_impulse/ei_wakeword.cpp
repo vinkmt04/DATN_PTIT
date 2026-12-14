@@ -29,10 +29,9 @@ static const char *TAG = "ei_wakeword";
 static constexpr float UNIFORM_FLOAT_SCALE = 4.0f;
 
 typedef struct {
-    int16_t rms;
     int16_t med_peak;
     uint16_t ongoing_run;
-    bool clean_onset;
+    WakeContext context;
 } ww_subframe_t;
 
 static const int16_t *s_raw_slice_ptr = nullptr;
@@ -70,7 +69,7 @@ static void clear_wakeword_runtime_state(void) {
 }
 
 bool ei_wakeword_init(void) {
-    ESP_LOGI(TAG, "Initializing Model 1: 'Hey Cherry' Wake Word Engine (Uniform Continuous MFCC + 16-Subframe Verifier)...");
+    ESP_LOGI(TAG, "Initializing Model 1: 'Hey Cherry' Wake Word Engine (Continuous MFCC + contextual wake verification)...");
 
     if (!s_cont_features_buf) {
         s_cont_features_buf = (float *)heap_caps_malloc(
@@ -251,7 +250,7 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
         const bool vad = (sub_webrtc_mask & (1U << sub)) != 0;
         const auto run = s_voice_run.feed(vad, sub_rms, ambient_rms);
         const int dst_idx = EI_WAKEWORD_HISTORY_SUBFRAMES - 4 + sub;
-        s_subframes[dst_idx] = {sub_rms, sub_peak, run, s_voice_run.clean_onset};
+        s_subframes[dst_idx] = {sub_peak, run, s_voice_run.context};
     }
 
     // 2. Luôn cập nhật MFCC của lát 250ms mới vào bộ đệm 1.25s với hệ số tỉ lệ float cố định
@@ -277,69 +276,42 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     int min_valid_mfcc_offset = (s_cont_features_written >= EXT_MFCC_FEATURE_COUNT) ? 0 : EI_WAKEWORD_MAX_MFCC_OFFSET;
     int min_valid_sub_idx = (min_valid_mfcc_offset == 0) ? 0 : 4;
 
-    // Use the same immutable speech decisions for the endpoint, the
-    // conversation guard and the gap separating two sets of model scores.
-    // A transient outside the selected utterance cannot change its boundaries.
-    int ext_first = -1;
-    int ext_last = -1;
-    int cluster_voiced = 0;
-    int best_cluster_energy = 0;
-
-    int k = min_valid_sub_idx;
-    while (k < EI_WAKEWORD_HISTORY_SUBFRAMES) {
-        if (!s_subframes[k].ongoing_run) {
-            k++;
-            continue;
+    // Choose the most recent eligible run. A loud previous phrase must
+    // never win over a new wake or lend its scores to the next utterance.
+    int ext_first = -1, ext_last = -1, cluster_voiced = 0;
+    int first = -1, last = -1, voiced = 0;
+    for (int k = min_valid_sub_idx; k < EI_WAKEWORD_HISTORY_SUBFRAMES; ++k) {
+        if (!s_subframes[k].ongoing_run) continue;
+        if (first < 0 || k - last > WakeEvidence::quiet_frames) {
+            first = k;
+            voiced = 0;
         }
-        int c_start = k;
-        int c_end = k;
-        int c_voiced = 0;
-        int c_energy = 0;
-        int gap = 0;
-        int idx = k;
-        while (idx < EI_WAKEWORD_HISTORY_SUBFRAMES) {
-            if (s_subframes[idx].ongoing_run) {
-                c_end = idx;
-                c_voiced++;
-                c_energy += s_subframes[idx].rms;
-                gap = 0;
-            } else {
-                gap++;
-                if (gap >= WakeEvidence::quiet_frames) {
-                    break;
-                }
-            }
-            idx++;
+        last = k;
+        ++voiced;
+        if (last >= 8 && voiced >= 4 && last - first >= 4) {
+            ext_first = first;
+            ext_last = last;
+            cluster_voiced = voiced;
         }
-        if (c_end >= 8 && c_voiced >= 4 && c_end - c_start >= 4 && c_energy > best_cluster_energy) {
-            best_cluster_energy = c_energy;
-            ext_first = c_start;
-            ext_last = c_end;
-            cluster_voiced = c_voiced;
-        }
-        k = c_end + 1;
     }
-
-    const int cluster_span = ext_last - ext_first + 1;
-    if (ext_first < 0 || cluster_voiced < 4 || cluster_span < 5) {
+    if (ext_first < 0) {
         s_evidence = {};
         return false;
     }
-
+    const int cluster_span = ext_last - ext_first + 1;
     const auto position = [](int index) {
         return s_subframes_seen - (EI_WAKEWORD_HISTORY_SUBFRAMES - 1 - index);
     };
-    s_evidence.begin_cluster(position(ext_first), position(ext_last));
     const unsigned pre_ongoing = s_subframes[ext_first].ongoing_run;
     const unsigned end_ongoing = s_subframes[ext_last].ongoing_run;
-    const bool clean_onset = s_subframes[ext_first].clean_onset;
-    if (s_evidence.conversation(pre_ongoing, end_ongoing, clean_onset)) {
-        if (!s_evidence.blocked)
-            ESP_LOGI(TAG, "[WAKE_REJECT] conversation=1 run=%u/%u", pre_ongoing, end_ongoing);
-        s_evidence.blocked = true;
+    const bool rejected = s_evidence.decision == WakeDecision::Rejected;
+    if (s_evidence.begin_cluster(position(ext_first), position(ext_last), s_subframes[ext_first].context,
+                                 pre_ongoing, end_ongoing) == WakeDecision::Rejected) {
+        if (!rejected)
+            ESP_LOGI(TAG, "[WAKE_REJECT] duration run=%u/%u pair=%.1f%%", pre_ongoing, end_ongoing,
+                     s_evidence.best_pair * 100);
+        return false;
     }
-    // MFCC history has already advanced. Do not run the NN for vetoed speech.
-    if (s_evidence.blocked) return false;
 
     int peak = 0;
     for (int n = ext_first; n <= ext_last; ++n) {
@@ -348,14 +320,18 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     }
     if (peak < EI_WAKEWORD_MIN_RAW_PEAK) return false;
 
-    const bool phrase_settled = WakeEvidence::ended(ext_last);
+    const int local_floor = s_voice_run.floor.level > ambient_rms ? s_voice_run.floor.level : ambient_rms;
+    const int run_span = (int)(s_evidence.cluster_end - s_evidence.cluster_start + 1);
+    const WakeEndpoint endpoint{run_span, end_ongoing, WakeEvidence::ended(ext_last),
+                                s_voice_run.history.fading(local_floor, EI_WAKEWORD_HISTORY_SUBFRAMES - ext_first)};
     const int64_t frame_base = (int64_t)(s_cont_features_written / EI_WAKEWORD_NUM_CEPSTRAL)
                                - EI_WAKEWORD_EXT_MFCC_FRAMES;
     const int64_t origin = ((int64_t)s_subframes_seen - EI_WAKEWORD_HISTORY_SUBFRAMES)
                            * EI_WAKEWORD_SUBFRAME_SAMPLES;
-    const int mfcc_offset = WakeEvidence::align_window(ext_first, ext_last)
-        ? s_evidence.select_offset(frame_base, origin, ext_first, ext_last, min_valid_mfcc_offset)
-        : EI_WAKEWORD_MAX_MFCC_OFFSET;
+    const int selected = s_evidence.select_offset(frame_base, origin, ext_first, ext_last,
+                                                  min_valid_mfcc_offset);
+    const int confirm = s_evidence.confirm_offset(frame_base, selected, min_valid_mfcc_offset, endpoint);
+    const int mfcc_offset = confirm >= 0 ? confirm : selected;
     const int64_t frame = frame_base + mfcc_offset;
     const int64_t start_sample = frame * WakeEvidence::stride - origin;
     int win_sub_offset = (int)((start_sample + EI_WAKEWORD_SUBFRAME_SAMPLES / 2) /
@@ -368,12 +344,31 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     if (cluster_first < 0) cluster_first = 0;
     if (cluster_last >= EI_WAKEWORD_WINDOW_SUBFRAMES) cluster_last = EI_WAKEWORD_WINDOW_SUBFRAMES - 1;
 
+    // Allow one subframe of onset uncertainty from VAD and MFCC alignment.
+    const bool clipped = confirm < 0 && (pre_ongoing > 1 || win_sub_offset > ext_first + 1);
+    const bool full = cluster_span >= 7 && cluster_voiced >= 6;
+    // Neither partial nor clipped windows can contribute a vote. A clipped
+    // endpoint may still confirm a pair already recorded for this same run.
+    const bool evaluate = full && !clipped;
+    if (!evaluate && s_evidence.view_count < 2) {
+        // Once the onset has rolled out, later slices cannot recover it.
+        if (endpoint.settled && pre_ongoing > 1 && s_evidence.view_count == 1) {
+            s_evidence.decision = WakeDecision::Rejected;
+            ESP_LOGI(TAG, "[WAKE_REJECT] no_confirmation span=%d peak=%.1f%%",
+                     run_span, s_evidence.peak * 100);
+        }
+        return false;
+    }
+    if (!evaluate && !endpoint.settled && !endpoint.faded) return false;
+
     // 4. Chạy CMVN + TFLite NN trên cửa sổ 1.0s đã căn tâm tối ưu
     WakeInference storage{};
     auto &result = storage.result;
     auto &scores = s_evidence.scores;
-    const bool reused = scores.reusable(frame);
-    if (!reused) {
+    const int delta = scores.frame < 0 ? -1 : (int)(frame - scores.frame);
+    const float prior = scores.cherry;
+    const bool reused = evaluate && scores.reusable(frame);
+    if (evaluate && !reused) {
         if (run_gated_cmvn_and_nn(storage, dsp_ms, mfcc_offset) != EI_IMPULSE_OK) {
             ESP_LOGE(TAG, "run_gated_cmvn_and_nn failed");
             s_evidence = {};
@@ -391,33 +386,37 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
         }
         scores.frame = frame;
     }
-    const float hey_cherry_score = scores.cherry;
-    const float similar_score = scores.similar;
-    const float unknown_score = scores.unknown;
-    const float noise_score = scores.noise;
+    const WakeScores skipped{};
+    const WakeScores &current = evaluate ? scores : skipped;
+    const float hey_cherry_score = current.cherry;
+    const float similar_score = current.similar;
+    const float unknown_score = current.unknown;
+    const float noise_score = current.noise;
     if (out_confidence) *out_confidence = hey_cherry_score;
-    if (out_label) *out_label = scores.label;
+    if (out_label) *out_label = current.label;
 
-    const bool body = cluster_span >= 6 && cluster_voiced >= 5;
-    const WakeWindow window{frame, hey_cherry_score, similar_score, unknown_score, body,
-                            body && cluster_span >= 7 && cluster_voiced >= 6,
-                            phrase_settled, ext_last <= 13,
-                            ext_first == min_valid_sub_idx && pre_ongoing > 1};
-    const int delta = s_evidence.has_previous ? (int)(frame - s_evidence.previous.frame) : -1;
-    const float prior = s_evidence.previous.cherry;
-    float accepted = s_evidence.observe(window, clean_onset, end_ongoing);
-    if (accepted || hey_cherry_score >= 0.45f || similar_score >= 0.50f || prior >= WakeEvidence::support) {
+    const WakeWindow window{frame, hey_cherry_score, similar_score, unknown_score,
+                            full, clipped};
+    const WakeDecision decision = s_evidence.observe(window, endpoint, s_subframes_seen);
+    const bool accepted = decision == WakeDecision::Accepted;
+    if (decision != WakeDecision::Pending || hey_cherry_score >= 0.45f ||
+        similar_score >= WakeEvidence::contrary || prior >= WakeEvidence::support) {
+        const char *context = s_evidence.context == WakeContext::Quiet ? "quiet" :
+                              s_evidence.context == WakeContext::Noisy ? "noisy" : "conversation";
         ESP_LOGI(TAG, "[%s] cherry=%.1f%% similar=%.1f%% unknown=%.1f%% noise=%.1f%% peak=%.1f%% pair=%.1f%% "
-                 "prev=%.1f%% delta_frames=%d settled=%d body=%d full=%d interior=%d clip=%d views=%d clean=%d run=%u/%u negatives=%u blocked=%d off=%d seg=[%d..%d] reuse=%d DSP=%ums NN=%ums",
-                 accepted ? "WAKE_ACCEPT" : (s_evidence.blocked ? "WAKE_REJECT" : "WAKE_EVAL"),
+                 "support=%.1f%% prev=%.1f%% delta_frames=%d settled=%d faded=%d full=%d clip=%d views=%d ctx=%s run=%u/%u negatives=%u "
+                 "off=%d seg=[%d..%d] source=%s DSP=%ums NN=%ums",
+                 accepted ? "WAKE_ACCEPT" : (decision == WakeDecision::Rejected ? "WAKE_REJECT" : "WAKE_EVAL"),
                  hey_cherry_score*100, similar_score*100, unknown_score*100, noise_score*100,
-                 s_evidence.peak.cherry*100, s_evidence.best_pair*100, prior*100, delta, phrase_settled, body, window.full,
-                 window.interior, window.clipped, s_evidence.view_count, clean_onset, pre_ongoing, end_ongoing,
-                 s_evidence.negatives, s_evidence.blocked, mfcc_offset,
-                 cluster_first, cluster_last, reused, reused ? (unsigned)dsp_ms : (unsigned)result.timing.dsp, (unsigned)result.timing.classification);
+                 s_evidence.peak*100, s_evidence.best_pair*100,
+                 s_evidence.close_support*100, prior*100, delta, endpoint.settled, endpoint.faded,
+                 window.full, window.clipped, s_evidence.view_count, context, pre_ongoing, end_ongoing,
+                 s_evidence.negatives, mfcc_offset, cluster_first, cluster_last, !evaluate ? "history" : (reused ? "cache" : "nn"),
+                 !evaluate || reused ? (unsigned)dsp_ms : (unsigned)result.timing.dsp, (unsigned)result.timing.classification);
     }
     if (!accepted) return false;
-    if (out_confidence) *out_confidence = accepted;
+    if (out_confidence) *out_confidence = s_evidence.close_support > s_evidence.best_pair
+        ? s_evidence.close_support : s_evidence.best_pair;
     if (out_label) *out_label = "hey_cherry";
     return true;
 }

@@ -49,33 +49,66 @@
 
 #define TAG "THREAD_GW"
 
-static bool s_initialized = false;
-static bool s_rcp_connected = false;
-static SemaphoreHandle_t s_ot_init_sem = NULL;
+// Only the OT worker owns the Spinel lifecycle. Readers (including UI and
+// AI) must never wait for a radio reset just to check availability.
+typedef enum { RCP_STARTING, RCP_READY, RCP_RECOVERING, RCP_FAILED } rcp_state_t;
+static rcp_state_t s_rcp_state = RCP_STARTING;
+static StaticSemaphore_t s_init_storage;
+static SemaphoreHandle_t s_ot_init_sem;
+static TaskHandle_t s_ot_worker;
+static uart_port_t s_rcp_uart;
+// Only read or changed by the OT worker. During esp_openthread_init the
+// Spinel driver can call the same hooks before the OT locks exist.
+static bool s_in_mainloop;
+
+static rcp_state_t rcp_state(void)
+{
+    return __atomic_load_n(&s_rcp_state, __ATOMIC_ACQUIRE);
+}
+
+static void set_rcp_state(rcp_state_t state)
+{
+    __atomic_store_n(&s_rcp_state, state, __ATOMIC_RELEASE);
+}
 
 bool thread_gateway_is_rcp_connected(void)
 {
-    return s_rcp_connected;
+    return rcp_state() == RCP_READY;
+}
+
+// IDF reopens the UART before this hook and reads the Spinel reset indication
+// after it returns. There is no dedicated H2 reset GPIO on this board.
+static void rcp_recovery_cb(void)
+{
+    if (rcp_state() == RCP_READY) set_rcp_state(RCP_RECOVERING);
+    ESP_LOGW(TAG, "[RCP_RECOVERY] H2 unresponsive, pausing Thread requests");
+    xSemaphoreGive(s_ot_init_sem);
+
+    // Do not block a caller such as the commissioner or a CoAP client.
+    if (xTaskGetCurrentTaskHandle() != s_ot_worker) return;
+
+    // In IDF 5.4.3 platform_process runs under the OT API lock. Keep that
+    // lock to serialize Spinel recovery, but let lwIP use its switching lock
+    // while the worker sleeps. No OT API calls in the unlocked interval.
+    if (s_in_mainloop) esp_openthread_task_switching_lock_release();
+    size_t pending = 0;
+    while (uart_get_buffered_data_len(s_rcp_uart, &pending) == ESP_OK && !pending) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    if (s_in_mainloop) esp_openthread_task_switching_lock_acquire(portMAX_DELAY);
 }
 
 static void rcp_reset_failure_cb(void)
 {
-    ESP_LOGE(TAG, "======================================================================");
-    ESP_LOGE(TAG, "[THREAD_GW] OpenThread RCP (ESP32-H2) NOT RESPONDING on UART1!");
-    ESP_LOGE(TAG, "[THREAD_GW] Baud Rate: 460800 | S3 TX: GPIO 18 -> H2 RX: GPIO 4");
-    ESP_LOGE(TAG, "[THREAD_GW]                     S3 RX: GPIO 14 <- H2 TX: GPIO 5");
-    ESP_LOGE(TAG, "[THREAD_GW]                     GND: Common Ground");
-    ESP_LOGE(TAG, "[THREAD_GW] Gateway switching to STANDALONE MODE (Wi-Fi, UI, Audio, AI Active).");
-    ESP_LOGE(TAG, "======================================================================");
-
-    s_rcp_connected = false;
-
-    if (s_ot_init_sem) {
-        xSemaphoreGive(s_ot_init_sem);
+    // IDF 5.4.3 SpinelDriver::ResetCoprocessor calls DieNow on return.
+    // Never delete a mutex owner or start a second stack over the failed one.
+    set_rcp_state(RCP_FAILED);
+    xSemaphoreGive(s_ot_init_sem);
+    ESP_LOGE(TAG, "[RCP_FAILED] H2 reset failed, Thread unavailable until restart");
+    if (xTaskGetCurrentTaskHandle() == s_ot_worker && s_in_mainloop) {
+        esp_openthread_task_switching_lock_release();
     }
-
-    // Kết thúc task ot_task_worker an toàn để OpenThread KHÔNG gọi DieNow(OT_EXIT_FAILURE) / abort()!
-    vTaskDelete(NULL);
+    for (;;) vTaskSuspend(NULL);
 }
 
 static otCoapResource s_report_resource;
@@ -138,7 +171,8 @@ static esp_err_t send_unpair_to_registered_node(thread_dev_type_t type)
         // The next identified /report can trigger an identity-bound request.
         return ESP_ERR_NOT_FOUND;
     }
-    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(1000))) return ESP_ERR_TIMEOUT;
+    if (!thread_gateway_is_rcp_connected()) return ESP_ERR_INVALID_STATE;
+    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(100))) return ESP_ERR_TIMEOUT;
     otInstance *instance = esp_openthread_get_instance();
     if (instance == NULL) {
         esp_openthread_lock_release();
@@ -309,7 +343,7 @@ static void report_request_handler(void *aContext, otMessage *aMessage,
 
 static esp_err_t thread_coap_server_start(void)
 {
-    if (!esp_openthread_lock_acquire(portMAX_DELAY)) {
+    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(500))) {
         return ESP_ERR_TIMEOUT;
     }
     otInstance *instance = esp_openthread_get_instance();
@@ -366,28 +400,33 @@ static void ot_task_worker(void *aContext)
 
     esp_netif_config_t cfg = ESP_NETIF_DEFAULT_OPENTHREAD();
     esp_netif_t *openthread_netif = esp_netif_new(&cfg);
-    assert(openthread_netif != NULL);
+    if (!openthread_netif) {
+        set_rcp_state(RCP_FAILED);
+        xSemaphoreGive(s_ot_init_sem);
+        vTaskDelete(NULL);
+        return;
+    }
 
     // Đăng ký callback an toàn: Bắt lỗi khi co-processor H2 không phản hồi
+    s_rcp_uart = config.radio_config.radio_uart_config.port;
+    esp_openthread_register_rcp_failure_handler(rcp_recovery_cb);
     esp_openthread_set_coprocessor_reset_failure_callback(rcp_reset_failure_cb);
 
     esp_err_t ot_err = esp_openthread_init(&config);
     if (ot_err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_openthread_init failed: %s", esp_err_to_name(ot_err));
-        s_rcp_connected = false;
-        if (s_ot_init_sem) {
-            xSemaphoreGive(s_ot_init_sem);
-        }
-        esp_netif_destroy(openthread_netif);
-        vTaskDelete(NULL);
-        return;
+        ESP_LOGE(TAG, "OpenThread init failed: %s", esp_err_to_name(ot_err));
+        goto failed;
     }
-    s_rcp_connected = true;
+    void *glue = esp_openthread_netif_glue_init(&config);
+    if (!glue || esp_netif_attach(openthread_netif, glue) != ESP_OK) {
+        ESP_LOGE(TAG, "OpenThread netif attach failed");
+        if (glue) esp_openthread_netif_glue_deinit();
+        goto failed;
+    }
 
-    ESP_ERROR_CHECK(esp_netif_attach(openthread_netif, esp_openthread_netif_glue_init(&config)));
-
-    esp_openthread_lock_acquire(portMAX_DELAY);
+    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(500))) goto detach;
     otInstance *instance = esp_openthread_get_instance();
+    bool network_started = false;
     if (instance != NULL) {
         otLoggingSetLevel(OT_LOG_LEVEL_WARN);
         ESP_LOGI(TAG, "OpenThread logging level set to WARN (Production clean log)");
@@ -417,6 +456,7 @@ static void ot_task_worker(void *aContext)
                 th_err = otThreadSetEnabled(instance, true);
             }
             if (th_err == OT_ERROR_NONE) {
+                network_started = true;
                 ESP_LOGI(TAG, "Thread network restored from NVS (LeaderWeight=255)! Attaching naturally...");
             } else {
                 ESP_LOGE(TAG, "Failed to restore Thread network: %d", (int)th_err);
@@ -456,10 +496,10 @@ static void ot_task_worker(void *aContext)
                 dataset.mNetworkName.m8[name_len] = '\0';
                 dataset.mComponents.mIsNetworkNamePresent = true;
 
-                otDatasetSetActive(instance, &dataset);
-                otIp6SetEnabled(instance, true);
-                otThreadSetEnabled(instance, true);
-                ESP_LOGI(TAG, "Thread dataset '%s' activated; waiting for natural attach/leader election", net_name);
+                network_started = otDatasetSetActive(instance, &dataset) == OT_ERROR_NONE &&
+                                  otIp6SetEnabled(instance, true) == OT_ERROR_NONE &&
+                                  otThreadSetEnabled(instance, true) == OT_ERROR_NONE;
+                if (network_started) ESP_LOGI(TAG, "Thread dataset '%s' activated", net_name);
             } else {
                 ESP_LOGE(TAG, "Failed to create random Thread network dataset");
             }
@@ -467,22 +507,37 @@ static void ot_task_worker(void *aContext)
     }
     esp_openthread_lock_release();
 
-    if (s_ot_init_sem) {
-        xSemaphoreGive(s_ot_init_sem);
+    // Publish availability only after all services have started, including
+    // when H2 comes up after the application has already continued booting.
+    ot_err = network_started ? thread_coap_server_start() : ESP_ERR_INVALID_STATE;
+    if (ot_err == ESP_OK) ot_err = sensor_client_start();
+    if (ot_err == ESP_OK) ot_err = actuator_client_start();
+    if (ot_err == ESP_OK) ot_err = thread_commissioner_init();
+    if (ot_err == ESP_OK) {
+        set_rcp_state(RCP_READY);
+        ESP_LOGI(TAG, "[RCP_READY] Spinel and Thread services ready");
+    } else {
+        set_rcp_state(RCP_FAILED);
+        ESP_LOGE(TAG, "Thread services unavailable: %s", esp_err_to_name(ot_err));
     }
-
-    // Run the OpenThread main loop
-    esp_openthread_launch_mainloop();
-
-    // Clean up
+    xSemaphoreGive(s_ot_init_sem);
+    s_in_mainloop = true;
+    ot_err = esp_openthread_launch_mainloop();
+    s_in_mainloop = false;
+    ESP_LOGE(TAG, "OpenThread loop exited: %s", esp_err_to_name(ot_err));
+detach:
+    set_rcp_state(RCP_FAILED);
     esp_openthread_netif_glue_deinit();
+failed:
+    set_rcp_state(RCP_FAILED);
+    xSemaphoreGive(s_ot_init_sem);
     esp_netif_destroy(openthread_netif);
     vTaskDelete(NULL);
 }
 
 esp_err_t thread_gateway_init(void)
 {
-    if (s_initialized) {
+    if (s_ot_init_sem) {
         return ESP_OK;
     }
 
@@ -496,14 +551,14 @@ esp_err_t thread_gateway_init(void)
         ESP_LOGW(TAG, "eventfd register returned: %d", err);
     }
 
-    s_ot_init_sem = xSemaphoreCreateBinary();
+    s_ot_init_sem = xSemaphoreCreateBinaryStatic(&s_init_storage);
     if (!s_ot_init_sem) {
         ESP_LOGE(TAG, "Failed to create initialization semaphore");
         return ESP_ERR_NO_MEM;
     }
 
     // ot_br_main BẮT BUỘC có stack trong Internal DRAM vì OpenThread ghi NVS dataset khi cache PSRAM bị freeze
-    BaseType_t ret = xTaskCreate(ot_task_worker, "ot_br_main", 8192, NULL, 5, NULL);
+    BaseType_t ret = xTaskCreate(ot_task_worker, "ot_br_main", 8192, NULL, 5, &s_ot_worker);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create ot_br_main task");
         vSemaphoreDelete(s_ot_init_sem);
@@ -511,31 +566,17 @@ esp_err_t thread_gateway_init(void)
         return ESP_FAIL;
     }
 
-    if (xSemaphoreTake(s_ot_init_sem, pdMS_TO_TICKS(8000)) != pdTRUE) {
-        ESP_LOGW(TAG, "Timeout waiting for OpenThread initialization");
-        s_rcp_connected = false;
-    }
-    vSemaphoreDelete(s_ot_init_sem);
-    s_ot_init_sem = NULL;
-
-    if (!s_rcp_connected) {
-        ESP_LOGW(TAG, ">>> [THREAD_GW] RCP Not Connected. Gateway continuing in STANDALONE MODE (Wi-Fi, UI, Audio, AI Active). <<<");
-        return ESP_OK;
-    }
-
-    ESP_ERROR_CHECK(thread_coap_server_start());
-    ESP_ERROR_CHECK(sensor_client_start());
-    ESP_ERROR_CHECK(actuator_client_start());
-    ESP_ERROR_CHECK(thread_commissioner_init());
-
-    s_initialized = true;
-    ESP_LOGI(TAG, "Thread Gateway initialized successfully with RCP connected!");
+    // The semaphore has static lifetime: a later recovery cannot signal
+    // a deleted object. Normal boot proceeds even if the H2 is unpowered.
+    xSemaphoreTake(s_ot_init_sem, pdMS_TO_TICKS(1500));
+    if (!thread_gateway_is_rcp_connected())
+        ESP_LOGW(TAG, "Continuing startup without Thread; H2 not ready");
     return ESP_OK;
 }
 
 esp_err_t thread_gateway_set_relay(bool on)
 {
-    if (!s_rcp_connected) {
+    if (!thread_gateway_is_rcp_connected()) {
         ESP_LOGW(TAG, "Cannot control relay: Thread RCP not connected");
         return ESP_ERR_INVALID_STATE;
     }
@@ -544,7 +585,7 @@ esp_err_t thread_gateway_set_relay(bool on)
 
 esp_err_t thread_gateway_set_dimmer(uint8_t brightness)
 {
-    if (!s_rcp_connected) {
+    if (!thread_gateway_is_rcp_connected()) {
         ESP_LOGW(TAG, "Cannot control dimmer: Thread RCP not connected");
         return ESP_ERR_INVALID_STATE;
     }
@@ -553,14 +594,19 @@ esp_err_t thread_gateway_set_dimmer(uint8_t brightness)
 
 bool thread_gateway_is_attached(void)
 {
-    if (!s_rcp_connected) {
-        return false;
-    }
+    const rcp_state_t state = rcp_state();
+    if (state != RCP_READY && state != RCP_RECOVERING) return false;
     bool attached = false;
-    if (esp_openthread_lock_acquire(pdMS_TO_TICKS(100))) {
+    // A successful lock after recovery means Spinel has returned from its
+    // synchronous reset path. A reset failure leaves the gateway offline.
+    if (esp_openthread_lock_acquire(state == RCP_RECOVERING ? 0 : pdMS_TO_TICKS(50))) {
         otInstance *instance = esp_openthread_get_instance();
         if (instance != NULL) {
             otDeviceRole role = otThreadGetDeviceRole(instance);
+            if (rcp_state() == RCP_RECOVERING && role != OT_DEVICE_ROLE_DISABLED) {
+                set_rcp_state(RCP_READY);
+                ESP_LOGI(TAG, "[RCP_READY] Spinel recovery completed");
+            }
             attached = (role >= OT_DEVICE_ROLE_CHILD);
         }
         esp_openthread_lock_release();
@@ -570,7 +616,7 @@ bool thread_gateway_is_attached(void)
 
 uint8_t thread_gateway_get_node_count(void)
 {
-    if (!s_rcp_connected) {
+    if (!thread_gateway_is_rcp_connected()) {
         return 0;
     }
     return device_registry_count_active_locked(NULL);
@@ -578,7 +624,7 @@ uint8_t thread_gateway_get_node_count(void)
 
 bool thread_gateway_is_relay_online(void)
 {
-    if (!s_rcp_connected) {
+    if (!thread_gateway_is_rcp_connected()) {
         return false;
     }
     return device_registry_is_node_online(NULL, "relay");
@@ -586,7 +632,7 @@ bool thread_gateway_is_relay_online(void)
 
 bool thread_gateway_is_dimmer_online(void)
 {
-    if (!s_rcp_connected) {
+    if (!thread_gateway_is_rcp_connected()) {
         return false;
     }
     return device_registry_is_node_online(NULL, "dimmer");
@@ -594,7 +640,7 @@ bool thread_gateway_is_dimmer_online(void)
 
 bool thread_gateway_is_sensor_online(void)
 {
-    if (!s_rcp_connected) {
+    if (!thread_gateway_is_rcp_connected()) {
         return false;
     }
     return device_registry_is_node_online(NULL, "sensor");
@@ -645,7 +691,7 @@ esp_err_t thread_gateway_eject_candidate(commissioner_dev_type_t comm_type,
                                          const otIp6Address *peer_addr,
                                          const char *joiner_id)
 {
-    if (!s_rcp_connected || joiner_id == NULL || strlen(joiner_id) != 16) {
+    if (!thread_gateway_is_rcp_connected() || joiner_id == NULL || strlen(joiner_id) != 16) {
         return ESP_ERR_INVALID_ARG;
     }
 

@@ -22,6 +22,7 @@
 #include "esp_heap_caps.h"
 #include "esp_openthread.h"
 #include "esp_openthread_lock.h"
+#include "thread_gateway.h"
 
 #include "openthread/coap.h"
 #include "openthread/ip6.h"
@@ -295,7 +296,7 @@ static void sensor_poll_task(void *pvParameters)
     // Chờ 2 giây sau khi Thread stack sẵn sàng, chủ động lấy mẫu đầu tiên ngay lập tức
     vTaskDelay(pdMS_TO_TICKS(2000));
     if (device_registry_is_registered("sensor")) {
-        if (esp_openthread_lock_acquire(pdMS_TO_TICKS(1000))) {
+        if (thread_gateway_is_rcp_connected() && esp_openthread_lock_acquire(pdMS_TO_TICKS(150))) {
             otDeviceRole role = otThreadGetDeviceRole(instance);
             if (role >= OT_DEVICE_ROLE_CHILD) {
                 if (sensor_send_get_locked(instance) == OT_ERROR_NONE) {
@@ -351,7 +352,7 @@ static void sensor_poll_task(void *pvParameters)
             device_registry_is_registered("sensor") &&
             (last_rx_ms == 0 || (now_ms - last_rx_ms > SENSOR_WATCHDOG_MS))) {
 
-            if (esp_openthread_lock_acquire(portMAX_DELAY)) {
+            if (thread_gateway_is_rcp_connected() && esp_openthread_lock_acquire(pdMS_TO_TICKS(150))) {
                 otDeviceRole role = otThreadGetDeviceRole(instance);
                 bool in_network = (role == OT_DEVICE_ROLE_CHILD ||
                                    role == OT_DEVICE_ROLE_ROUTER ||
@@ -371,6 +372,7 @@ static void sensor_poll_task(void *pvParameters)
 
 esp_err_t sensor_client_poll_now(void)
 {
+    if (!thread_gateway_is_rcp_connected()) return ESP_ERR_INVALID_STATE;
     otInstance *instance = esp_openthread_get_instance();
     if (instance == NULL) return ESP_ERR_INVALID_STATE;
 

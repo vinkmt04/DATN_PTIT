@@ -1,0 +1,8 @@
+# Keep the TCP receive callback and its mailbox call in internal instruction RAM.
+# Leave the rest of lwIP under the ESP-IDF placement policy.
+[mapping:gateway_tcp_rx]
+archive: liblwip.a
+entries:
+    api_msg:recv_tcp (noflash_text)
+    if LWIP_IRAM_OPTIMIZATION = n:
+        sys_arch:sys_mbox_trypost (noflash_text)

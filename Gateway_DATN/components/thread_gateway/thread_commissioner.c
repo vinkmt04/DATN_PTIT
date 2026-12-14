@@ -249,6 +249,14 @@ static void finish_commissioner_cleanup(void)
 
 static void comm_worker_step(void)
 {
+    if (!thread_gateway_is_rcp_connected()) {
+        if (s_scanning || s_pairing_active) {
+            commissioner_pair_result_cb_t cb = s_pair_result_cb;
+            thread_commissioner_stop();
+            if (cb) cb(false, NULL);
+        }
+        return;
+    }
     // 1. Trục xuất ứng viên bị bấm Hủy / hết hạn chưa duyệt trước khi đóng hoàn toàn
     if (s_eject_pending) {
         commissioner_dev_type_t ej_type = s_eject_type;
@@ -776,7 +784,7 @@ esp_err_t thread_commissioner_start_scan(uint32_t timeout_sec)
     s_reported_pairing_type = COMMISSIONER_DEV_UNKNOWN;
     device_registry_clear_candidate_ram();
 
-    if (!esp_openthread_lock_acquire(portMAX_DELAY)) {
+    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(100))) {
         s_scanning = false;
         return ESP_ERR_TIMEOUT;
     }
