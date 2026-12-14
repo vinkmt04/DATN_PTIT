@@ -32,6 +32,7 @@ typedef struct {
     int16_t rms;
     int16_t med_peak;
     uint16_t ongoing_run;
+    bool clean_onset;
 } ww_subframe_t;
 
 static const int16_t *s_raw_slice_ptr = nullptr;
@@ -241,18 +242,16 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     memmove(&s_subframes[0], &s_subframes[4], (EI_WAKEWORD_HISTORY_SUBFRAMES - 4) * sizeof(ww_subframe_t));
 
     s_subframes_seen += 4;
-    int rt_voice_rms_gate = (int)(ambient_rms * 1.65f + 12.0f);
-    if (rt_voice_rms_gate < 32) rt_voice_rms_gate = 32;
-
     for (int sub = 0; sub < 4; sub++) {
         const int16_t *sub_ptr = &audio_chunk[sub * EI_WAKEWORD_SUBFRAME_SAMPLES];
         int16_t sub_rms = 0;
         int16_t sub_peak = 0;
         analyze_subframe_1000(sub_ptr, EI_WAKEWORD_SUBFRAME_SAMPLES, &sub_rms, &sub_peak);
 
-        const bool speech = (sub_webrtc_mask & (1U << sub)) && sub_rms >= rt_voice_rms_gate;
+        const bool vad = (sub_webrtc_mask & (1U << sub)) != 0;
+        const auto run = s_voice_run.feed(vad, sub_rms, ambient_rms);
         const int dst_idx = EI_WAKEWORD_HISTORY_SUBFRAMES - 4 + sub;
-        s_subframes[dst_idx] = {sub_rms, sub_peak, s_voice_run.feed(speech)};
+        s_subframes[dst_idx] = {sub_rms, sub_peak, run, s_voice_run.clean_onset};
     }
 
     // 2. Luôn cập nhật MFCC của lát 250ms mới vào bộ đệm 1.25s với hệ số tỉ lệ float cố định
@@ -333,7 +332,8 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     s_evidence.begin_cluster(position(ext_first), position(ext_last));
     const unsigned pre_ongoing = s_subframes[ext_first].ongoing_run;
     const unsigned end_ongoing = s_subframes[ext_last].ongoing_run;
-    if (WakeRun::conversation(pre_ongoing, end_ongoing)) {
+    const bool clean_onset = s_subframes[ext_first].clean_onset;
+    if (s_evidence.conversation(pre_ongoing, end_ongoing, clean_onset)) {
         if (!s_evidence.blocked)
             ESP_LOGI(TAG, "[WAKE_REJECT] conversation=1 run=%u/%u", pre_ongoing, end_ongoing);
         s_evidence.blocked = true;
@@ -405,14 +405,14 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
                             ext_first == min_valid_sub_idx && pre_ongoing > 1};
     const int delta = s_evidence.has_previous ? (int)(frame - s_evidence.previous.frame) : -1;
     const float prior = s_evidence.previous.cherry;
-    float accepted = s_evidence.observe(window);
+    float accepted = s_evidence.observe(window, clean_onset, end_ongoing);
     if (accepted || hey_cherry_score >= 0.45f || similar_score >= 0.50f || prior >= WakeEvidence::support) {
         ESP_LOGI(TAG, "[%s] cherry=%.1f%% similar=%.1f%% unknown=%.1f%% noise=%.1f%% peak=%.1f%% pair=%.1f%% "
-                 "prev=%.1f%% delta_frames=%d settled=%d body=%d full=%d interior=%d clip=%d views=%d run=%u/%u negatives=%u blocked=%d off=%d seg=[%d..%d] reuse=%d DSP=%ums NN=%ums",
+                 "prev=%.1f%% delta_frames=%d settled=%d body=%d full=%d interior=%d clip=%d views=%d clean=%d run=%u/%u negatives=%u blocked=%d off=%d seg=[%d..%d] reuse=%d DSP=%ums NN=%ums",
                  accepted ? "WAKE_ACCEPT" : (s_evidence.blocked ? "WAKE_REJECT" : "WAKE_EVAL"),
                  hey_cherry_score*100, similar_score*100, unknown_score*100, noise_score*100,
                  s_evidence.peak.cherry*100, s_evidence.best_pair*100, prior*100, delta, phrase_settled, body, window.full,
-                 window.interior, window.clipped, s_evidence.view_count, pre_ongoing, end_ongoing,
+                 window.interior, window.clipped, s_evidence.view_count, clean_onset, pre_ongoing, end_ongoing,
                  s_evidence.negatives, s_evidence.blocked, mfcc_offset,
                  cluster_first, cluster_last, reused, reused ? (unsigned)dsp_ms : (unsigned)result.timing.dsp, (unsigned)result.timing.classification);
     }

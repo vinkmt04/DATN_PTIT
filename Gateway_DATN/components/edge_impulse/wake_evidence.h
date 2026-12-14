@@ -19,25 +19,50 @@ struct WakeScores {
     }
 };
 
-// One voice decision per 62.5 ms frame. Zero denotes an inactive frame.
-// A short gap between syllables preserves the run but does not lengthen it.
+// Per-wake noise estimate. A stationary background may hold WebRTC high.
+// Keep it local so it cannot change command VAD after the ding.
+struct WakeFloor {
+    int low{}, high{}, frames{}, level{};
+
+    constexpr int update(int rms, int ambient) {
+        if (rms < level) level = rms;
+        if (!frames || rms < high * 3 / 4 || rms * 3 > low * 4) {
+            low = high = rms;
+            frames = 0;
+        }
+        if (rms < low) low = rms;
+        if (rms > high) high = rms;
+        if (++frames == 48) { // 3 seconds with a bounded energy spread
+            level = low < 180 ? low : 180;
+            frames = 0;
+        }
+        return level > ambient ? level : ambient;
+    }
+};
+
+// A run has one onset. Keep its history when that onset rolls out of the buffer.
 struct WakeRun {
-    static constexpr int quiet_frames = 3;
+    static constexpr unsigned quiet_frames = 3;
     uint16_t count{};
     unsigned quiet{};
+    bool weak_tail{};
+    bool clean_onset{};
+    WakeFloor floor{};
 
-    constexpr uint16_t feed(bool active) {
-        if (active) {
+    constexpr uint16_t feed(bool vad, int rms, int ambient) {
+        const int background = floor.update(rms, ambient);
+        const int start = background * 165 / 100 + 12;
+        // A weak tail can sustain voice for one frame, never indefinitely.
+        const int gate = count && !quiet && !weak_tail ? background * 145 / 100 + 10 : start;
+        if (vad && rms >= gate) {
+            if (!count) clean_onset = quiet >= quiet_frames;
+            weak_tail = rms < start;
             quiet = 0;
             if (count < UINT16_MAX) ++count;
             return count;
         }
         if (quiet < quiet_frames && ++quiet == quiet_frames) count = 0;
         return 0;
-    }
-
-    static constexpr bool conversation(unsigned first_run, unsigned last_run) {
-        return first_run >= 8 || last_run >= 18;
     }
 };
 
@@ -55,12 +80,10 @@ struct WakeEvidence {
     static constexpr int max_gap = 34;    // 510 ms
     static constexpr int stride = 240;
     static constexpr int width = (EI_WAKEWORD_NN_MFCC_FRAMES - 1) * stride + 320;
-    // ---- Decision parameters (one place, derived from the v7 confusion matrix) ----
-    // Validation: similar->cherry 1.7%, cherry->similar 4.9%, AUC 0.98.
-    // Streaming runs ~4 windows/s, so a per-window 1.7% false accept is too
-    // frequent; a wake normally needs two distinct views (>= 60 ms apart).
-    // No single-view accept: an isolated peak inside conversation is the main
-    // false-accept source measured on the device, so two views are mandatory.
+    // Two different MFCC windows are mandatory, including for early wake.
+    static constexpr float early_mean = .95f;
+    static constexpr float early_similarity = .05f;
+    static constexpr unsigned early_min_frames = 10; // 625 ms of active speech
     static constexpr float support = .60f;       // pair: each view must be >= this
     static constexpr float strong = .90f;        // pair: if one view >= strong, partner may be >= partner_min
     static constexpr float partner_min = .50f;
@@ -80,7 +103,7 @@ struct WakeEvidence {
     }
 
     // As soon as a trailing quiet frame exists, recover the onset if the
-    // newest 1 s view would clip it. Acceptance still requires ended().
+    // newest 1 s view would clip it. Ordinary pairs still require ended().
     static constexpr bool align_window(int first, int last) {
         constexpr int newest_start = EI_WAKEWORD_SLICE_SAMPLES / EI_WAKEWORD_SUBFRAME_SAMPLES;
         return ended(last) || (first >= 0 && first < newest_start && last >= first &&
@@ -158,12 +181,14 @@ struct WakeEvidence {
         views[view_count++] = w;
     }
 
-    // Called once per evaluated window. Returns the accepted score, or 0.
-    // Timing: a wake is decided only once the utterance has ended (settled)
-    // and is not conversation, so a prefix such as "hey che" followed by more
-    // speech can never fire mid-sentence. Evidence: the best pair of distinct
-    // clean views (>= min_shift apart) of this utterance.
-    constexpr float observe(const WakeWindow &w) {
+    // Only a clean onset with an existing pair can wait a little longer
+    // for a slow word to end. Never extend an established conversation.
+    constexpr bool conversation(unsigned first, unsigned last, bool clean) const {
+        const unsigned limit = clean && best_pair > 0 && !negatives ? 22 : 18;
+        return first >= 8 || last >= limit;
+    }
+
+    constexpr float observe(const WakeWindow &w, bool clean, unsigned active_frames) {
         best_pair = 0;
         if (blocked) return 0;
         if (w.frame - peak.frame > max_gap) peak = {};
@@ -181,17 +206,25 @@ struct WakeEvidence {
             previous = w;
             has_previous = true;
         }
-        if (blocked || !w.settled) return 0;
+        if (blocked) return 0;
 
-        float best = 0;
-        for (int i = 0; i < view_count; ++i)
+        float early = 0;
+        const bool allow_early = clean && !negatives && !w.clipped && !w.settled &&
+                                 active_frames >= early_min_frames && active_frames < 18;
+        for (int i = 0; i < view_count; ++i) {
             for (int j = i + 1; j < view_count; ++j) {
-                const float s = pair_score(views[i], views[j]);
-                if (s > best) best = s;
+                const auto &a = views[i];
+                const auto &b = views[j];
+                const float score = pair_score(a, b);
+                if (score > best_pair) best_pair = score;
+                // An old peak must never fire on a new, unrelated trailing sound.
+                if (allow_early && b.frame == w.frame && score >= early_mean &&
+                    a.cherry >= strong && b.cherry >= strong &&
+                    a.similar <= early_similarity && b.similar <= early_similarity &&
+                    score > early) early = score;
             }
-        // After one contrary view the pair must be clearly stronger.
-        if (negatives && best < .85f) best = 0;
-        best_pair = best;
-        return best;
+        }
+        if (!w.settled) return early;
+        return negatives && best_pair < .85f ? 0 : best_pair;
     }
 };
