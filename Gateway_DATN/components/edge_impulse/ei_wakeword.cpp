@@ -346,11 +346,12 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 
     // Allow one subframe of onset uncertainty from VAD and MFCC alignment.
     const bool clipped = confirm < 0 && (pre_ongoing > 1 || win_sub_offset > ext_first + 1);
-    const bool full = cluster_span >= 7 && cluster_voiced >= 6;
-    // Neither partial nor clipped windows can contribute a vote. A clipped
-    // endpoint may still confirm a pair already recorded for this same run.
-    const bool evaluate = full && !clipped;
-    if (!evaluate && s_evidence.view_count < 2) {
+    const bool full = cluster_span >= WakeEvidence::min_eval_span && cluster_voiced >= 6;
+    // A clipped endpoint can still settle evidence from the same run.
+    const bool check_suffix = full && clipped && s_evidence.needs_suffix(frame, endpoint);
+    const bool evaluate = full && (!clipped || check_suffix);
+    if (!evaluate && s_evidence.view_count < 2 && !s_evidence.suffix_score &&
+        !s_evidence.complete_score(endpoint)) {
         // Once the onset has rolled out, later slices cannot recover it.
         if (endpoint.settled && pre_ongoing > 1 && s_evidence.view_count == 1) {
             s_evidence.decision = WakeDecision::Rejected;
@@ -397,6 +398,7 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 
     const WakeWindow window{frame, hey_cherry_score, similar_score, unknown_score,
                             full, clipped};
+    if (check_suffix) s_evidence.verify_suffix(window);
     const WakeDecision decision = s_evidence.observe(window, endpoint, s_subframes_seen);
     const bool accepted = decision == WakeDecision::Accepted;
     if (decision != WakeDecision::Pending || hey_cherry_score >= 0.45f ||
@@ -411,7 +413,7 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
                  s_evidence.peak*100, s_evidence.best_pair*100,
                  s_evidence.close_support*100, prior*100, delta, endpoint.settled, endpoint.faded,
                  window.full, window.clipped, s_evidence.view_count, context, pre_ongoing, end_ongoing,
-                 s_evidence.negatives, mfcc_offset, cluster_first, cluster_last, !evaluate ? "history" : (reused ? "cache" : "nn"),
+                 s_evidence.negatives, mfcc_offset, cluster_first, cluster_last, !evaluate ? "history" : (reused ? "cache" : (check_suffix ? "suffix" : "nn")),
                  !evaluate || reused ? (unsigned)dsp_ms : (unsigned)result.timing.dsp, (unsigned)result.timing.classification);
     }
     if (!accepted) return false;

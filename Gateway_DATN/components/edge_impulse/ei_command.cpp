@@ -55,9 +55,9 @@ static bool is_valid_local_command(const char *label) {
             strcmp(label, "tat_den") == 0);
 }
 
-bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, 
-                         float *out_confidence, const char **out_label) {
-    if (audio_buffer == nullptr || num_samples == 0) return false;
+bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, ei_command_result_t *out) {
+    if (!out || !audio_buffer || num_samples != EI_COMMAND_WINDOW_SAMPLES) return false;
+    *out = {};
 
     // Chuẩn hóa đỉnh âm thanh đa khung (Multi-Frame Robust Peak Normalization)
     // Chia 19,200 samples thành 20 frames (mỗi frame 960 samples = 60ms)
@@ -158,14 +158,18 @@ bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples,
         else if (strcmp(lbl, "tat_den") == 0) score_tat_den = val;
         else if (strcmp(lbl, "unknown") == 0) score_unknown = val;
 
+        if (val > out->command_score && is_valid_local_command(lbl)) {
+            out->command = lbl;
+            out->command_score = val;
+        }
         if (val > max_score) {
             max_score = val;
             best_label = lbl;
         }
     }
 
-    if (out_confidence) *out_confidence = max_score;
-    if (out_label) *out_label = best_label;
+    out->confidence = max_score;
+    out->label = best_label;
 
     ESP_LOGI(TAG, ">>> [CMD_EVAL] bat_den: %.1f%% | tat_den: %.1f%% | bat_cong_tac: %.1f%% | tat_cong_tac: %.1f%% | unknown: %.1f%% | noise: %.1f%% (DSP: %dms, NN: %dms) <<<",
              score_bat_den * 100.0f, score_tat_den * 100.0f,
@@ -178,9 +182,6 @@ bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples,
     bool beats_unknown = ((max_score - score_unknown) >= EI_COMMAND_MARGIN_UNKNOWN);
     bool beats_noise = ((max_score - score_noise) >= EI_COMMAND_MARGIN_UNKNOWN);
 
-    if (is_command && meets_threshold && beats_unknown && beats_noise) {
-        return true;
-    }
-
-    return false;
+    out->matched = is_command && meets_threshold && beats_unknown && beats_noise;
+    return true;
 }

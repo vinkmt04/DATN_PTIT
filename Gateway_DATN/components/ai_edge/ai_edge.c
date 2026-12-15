@@ -341,8 +341,38 @@ static void cmd_infer_finalize_unmet_command(uint32_t local_turn_id, const char 
     }
 }
 
-// Luồng suy luận Model 2 bất đồng bộ (Core 1, Priority 4, Stack 24KB trong PSRAM)
-// Giúp audio_recording_task (Priority 6) không bao giờ bị nghẽn DMA I2S mic trong 200-400ms!
+// Evidence belongs to the utterance. Read device availability only after
+// resolving the label, so registry updates cannot split votes mid-turn.
+typedef struct {
+    const char *label;
+    const char *candidate;
+    int best_slice, matches, strong_matches;
+    float confidence;
+    bool conflict, strong_complete;
+} cmd_votes_t;
+
+static void cmd_vote(cmd_votes_t *v, const ei_command_result_t *r, int slice, bool complete) {
+    // 35% is the residual mass at the 65% classification threshold.
+    // A competing command can be significant even if unknown wins.
+    if (r->command && r->command_score >= 1.0f - EI_COMMAND_THRESHOLD) {
+        if (v->candidate && strcmp(v->candidate, r->command) != 0) v->conflict = true;
+        else v->candidate = r->command;
+    }
+    if (!r->matched || v->conflict) return;
+    ++v->matches;
+    if (complete && r->confidence >= 0.90f) ++v->strong_matches;
+    if (complete && r->confidence >= 0.95f) v->strong_complete = true;
+    if (r->confidence > v->confidence) {
+        v->confidence = r->confidence;
+        v->label = r->label;
+        v->best_slice = slice;
+    }
+}
+
+static bool cmd_confirmed(const cmd_votes_t *v) {
+    return !v->conflict && (v->matches >= 2 || v->strong_complete);
+}
+
 static void cmd_infer_task(void *arg) {
     ESP_LOGI(TAG, "Decoupled Command Inference Task Started on Core %d (Priority 4, 24KB PSRAM Stack).", xPortGetCoreID());
 
@@ -395,6 +425,8 @@ static void cmd_infer_task(void *arg) {
         int b_first_chunk = -1;
         int b_last_chunk = -1;
         int total_user_chunks = 0;
+        int voiced_chunks = 0;
+        int voice_begin = -1, voice_end = 0;
         int tail_active_chunks = 0;
         int silence_gap = 0;
         int b_silence_gap = 0;
@@ -403,6 +435,11 @@ static void cmd_infer_task(void *arg) {
 
         for (int k = 0; k < num_chunks; k++) {
             if (chunk_rms[k] >= boundary_thresh) {
+                if (local_webrtc_flags[k]) {
+                    if (voice_begin < 0) voice_begin = k * STREAM_CHUNK_SAMPLES;
+                    voice_end = (k + 1) * STREAM_CHUNK_SAMPLES;
+                    ++voiced_chunks;
+                }
                 if (b_first_chunk == -1) b_first_chunk = k;
                 if (!b_utterance_closed) {
                     b_last_chunk = k;
@@ -512,6 +549,13 @@ static void cmd_infer_task(void *arg) {
 
         const int MAX_OFFSET = (samples_available >= EI_COMMAND_WINDOW_SAMPLES) ? (samples_available - EI_COMMAND_WINDOW_SAMPLES) : 0;
         int desired_offset = speech_center_sample - (EI_COMMAND_WINDOW_SAMPLES / 2);
+        // Keep both ends of a short command in the primary crop, even
+        // when one loud syllable pulls the energy centroid to one side.
+        if (voice_begin >= 0 && voice_end - voice_begin <= EI_COMMAND_WINDOW_SAMPLES) {
+            if (desired_offset < voice_end - EI_COMMAND_WINDOW_SAMPLES)
+                desired_offset = voice_end - EI_COMMAND_WINDOW_SAMPLES;
+            if (desired_offset > voice_begin) desired_offset = voice_begin;
+        }
 
         bool use_left_pad = (desired_offset < 0) && (s_cmd_infer_centered_buf != NULL);
         const int16_t *slice_ptrs[3] = { NULL, NULL, NULL };
@@ -585,20 +629,8 @@ static void cmd_infer_task(void *arg) {
             slice_names[2] = "3/3 - Balanced Shift";
         }
 
-        const char *best_valid_lbl = NULL;
-        float best_valid_conf = 0.0f;
-        const char *best_valid_slice_name = NULL;
-        int best_valid_slice_offset = 0;
-        int valid_match_count = 0;
-        bool has_cross_slice_conflict = false;
-        const char *conflict_lbl_a = NULL;
-        const char *conflict_lbl_b = NULL;
-
-        const char *best_unavail_lbl = NULL;
-        float best_unavail_conf = 0.0f;
-        int unavail_match_count = 0;
-
-        float natural_unknown_conf = 0.0f;
+        cmd_votes_t votes = {0};
+        bool failed = false;
         float last_conf = 0.0f;
         const char *last_lbl = "unknown";
         int64_t infer_start_us = esp_timer_get_time();
@@ -610,9 +642,7 @@ static void cmd_infer_task(void *arg) {
             if (aborted_mid_loop) {
                 ESP_LOGW(TAG, ">>> [MODEL 2 ABORTED] Turn ID changed (%lu != %lu) or IDLE -> Bỏ qua kết quả! <<<",
                          (unsigned long)local_turn_id, (unsigned long)s_edge_turn_id);
-                best_valid_lbl = NULL;
-                best_unavail_lbl = NULL;
-                has_cross_slice_conflict = false;
+                failed = true;
                 break;
             }
             if (!slice_ptrs[s]) {
@@ -622,92 +652,34 @@ static void cmd_infer_task(void *arg) {
                 // Nhường CPU 10ms giữa các lát cắt để nuôi Watchdog IDLE1
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
-            float conf = 0.0f;
-            const char *lbl = NULL;
-
-            ESP_LOGI(TAG, ">>> [MODEL 2 ASYNC - SLICE %s] Offset: %d samples <<<",
-                     slice_names[s], slice_offsets[s]);
-
-            bool match = ei_command_classify(slice_ptrs[s], EI_COMMAND_WINDOW_SAMPLES, &conf, &lbl);
-            last_conf = conf;
-            if (lbl) last_lbl = lbl;
-
-            if (!match && slice_offsets[s] >= 0 && lbl != NULL) {
-                if (strcmp(lbl, "unknown") == 0 && conf > natural_unknown_conf) {
-                    natural_unknown_conf = conf;
-                }
+            ei_command_result_t result;
+            const int offset = slice_offsets[s];
+            ESP_LOGI(TAG, ">>> [MODEL 2 ASYNC - SLICE %s] Offset: %d samples <<<", slice_names[s], offset);
+            if (!ei_command_classify(slice_ptrs[s], EI_COMMAND_WINDOW_SAMPLES, &result)) {
+                failed = true;
+                break;
             }
+            last_conf = result.confidence;
+            last_lbl = result.label;
+            const bool light = !strcmp(last_lbl, "bat_den") || !strcmp(last_lbl, "tat_den");
+            if (light && speech_span_chunks >= 18 && total_user_chunks >= 15 && last_conf < 0.76f)
+                result.matched = false;
 
-            if (match && lbl != NULL) {
-                bool is_two_syllable_cmd = (strcmp(lbl, "bat_den") == 0 || strcmp(lbl, "tat_den") == 0);
-                if (is_two_syllable_cmd && speech_span_chunks >= 18 && total_user_chunks >= 15 && conf < 0.76f) {
-                    ESP_LOGW(TAG, ">>> [SPAN MISMATCH] Câu nói rất dài (Span=%d, Active=%d) với điểm '%s' (%.1f%% < 76%%) -> Bỏ qua! <<<",
-                             speech_span_chunks, total_user_chunks, lbl, conf * 100.0f);
-                    continue;
-                }
-
-                // Kiểm tra đồng thuận nhãn giữa các lát cắt: nếu 2 lát cắt của cùng 1 câu nói
-                // ra 2 lệnh khác nhau (vd: Slice 1 'tat_cong_tac' nhưng Slice 2 'tat_den'),
-                // đánh dấu mâu thuẫn để chuyển mượt sang Gemini Live (đã buffer sẵn PCM), tuyệt đối không bật/tắt nhầm thiết bị!
-                const char *prior_cmd_lbl = best_valid_lbl ? best_valid_lbl : best_unavail_lbl;
-                if (prior_cmd_lbl != NULL && strcmp(prior_cmd_lbl, lbl) != 0) {
-                    has_cross_slice_conflict = true;
-                    conflict_lbl_a = prior_cmd_lbl;
-                    conflict_lbl_b = lbl;
-                    ESP_LOGW(TAG, ">>> [SLICE CONFLICT] Mâu thuẫn nhãn giữa các lát cắt ('%s' vs '%s') -> Chuyển Gemini Live xử lý chính xác! <<<",
-                             conflict_lbl_a, conflict_lbl_b);
-                    break;
-                }
-
-                if (is_command_device_enabled(lbl)) {
-                    valid_match_count++;
-                    if (conf > best_valid_conf) {
-                        best_valid_lbl = lbl;
-                        best_valid_conf = conf;
-                        best_valid_slice_name = slice_names[s];
-                        best_valid_slice_offset = slice_offsets[s];
-                    }
-                    // Evaluate every distinct crop to detect competing commands.
-                } else {
-                    unavail_match_count++;
-                    ESP_LOGI(TAG, ">>> [LOCAL IGNORE]: Khớp nhãn '%s' (%.1f%%) nhưng thiết bị chưa ghép nối! <<<",
-                             lbl, conf * 100.0f);
-                    if (conf > best_unavail_conf) {
-                        best_unavail_lbl = lbl;
-                        best_unavail_conf = conf;
-                    }
-                }
+            // A single result must come from real PCM, with both speech
+            // boundaries inside the crop. Padded views can still corroborate.
+            const bool complete = voiced_chunks >= 3 && offset >= 0 &&
+                (size_t)(offset + EI_COMMAND_WINDOW_SAMPLES) <= raw_samples &&
+                offset <= voice_begin && offset + EI_COMMAND_WINDOW_SAMPLES >= voice_end;
+            cmd_vote(&votes, &result, s, complete);
+            if (votes.conflict) {
+                ESP_LOGW(TAG, "[SLICE CONFLICT] %s vs %s -> cloud", votes.candidate, result.command);
+                break;
             }
+            if (votes.strong_matches >= 2) break;
         }
 
-        // Chốt kiểm tra Đồng thuận (Cross-Slice Consensus):
-        // 1. Nếu 2 lát cắt mâu thuẫn nhãn lệnh -> Không thực thi cục bộ, giao toàn bộ buffer cho Gemini Live.
-        // 2. Nếu chỉ duy nhất lát bù biên âm nhân tạo (Left-Pad, Offset < 0) khớp yếu (< 80%),
-        //    trong khi các lát tự nhiên (Offset >= 0) không xác nhận và báo unknown cao (>= 60%) -> Giao cho Gemini Live.
-        if (has_cross_slice_conflict) {
-            best_valid_lbl = NULL;
-            best_unavail_lbl = NULL;
-        } else if (best_valid_lbl != NULL &&
-                   valid_match_count == 1 &&
-                   best_valid_slice_offset < 0 &&
-                   best_valid_conf < 0.80f &&
-                   natural_unknown_conf >= 0.60f) {
-            ESP_LOGW(TAG, ">>> [CONSENSUS GUARD] Chỉ lát đệm nhân tạo (Offset=%d) khớp yếu '%s' (%.1f%% < 80%%) nhưng lát tự nhiên báo unknown %.1f%% -> Chuyển Gemini Live! <<<",
-                     best_valid_slice_offset, best_valid_lbl, best_valid_conf * 100.0f, natural_unknown_conf * 100.0f);
-            best_valid_lbl = NULL;
-        } else if (best_unavail_lbl != NULL &&
-                   unavail_match_count == 1 &&
-                   best_unavail_conf < 0.80f &&
-                   natural_unknown_conf >= 0.60f) {
-            best_unavail_lbl = NULL;
-        }
-
-        // Distinct windows must agree. A single confident crop must not
-        // choose the actuator, nor stop evaluation before a conflicting crop.
-        if (valid_match_count < 2) best_valid_lbl = NULL;
-        if (unavail_match_count < 2) best_unavail_lbl = NULL;
-
-        if (best_valid_lbl && is_command_device_online(best_valid_lbl)) {
+        const char *accepted = !failed && cmd_confirmed(&votes) ? votes.label : NULL;
+        if (accepted && is_command_device_enabled(accepted) && is_command_device_online(accepted)) {
             taskENTER_CRITICAL(&s_infer_mux);
             bool is_valid_match = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
             if (is_valid_match) {
@@ -724,25 +696,23 @@ static void cmd_infer_task(void *arg) {
                 uint32_t infer_ms = (uint32_t)((esp_timer_get_time() - infer_start_us) / 1000);
                 ESP_LOGW(TAG, "==================================================");
                 ESP_LOGW(TAG, ">>> [LOCAL COMMAND SUCCESS - SLICE %s (ASYNC)]: '%s' (Confidence: %.1f%%, %lums) <<<",
-                         best_valid_slice_name, best_valid_lbl, best_valid_conf * 100.0f, (unsigned long)infer_ms);
+                         slice_names[votes.best_slice], accepted, votes.confidence * 100.0f, (unsigned long)infer_ms);
                 ESP_LOGW(TAG, "==================================================");
-                dispatch_local_mesh_command(best_valid_lbl);
-                ui_display_notify_command_executed(best_valid_lbl, (int)infer_ms);
+                dispatch_local_mesh_command(accepted);
+                ui_display_notify_command_executed(accepted, (int)infer_ms);
                 s_cloud_speaking_notified = false;
                 ai_cloud_cancel_turn();
             } else {
-                ESP_LOGW(TAG, ">>> [MODEL 2 STALE RESULT] Turn đã bị hủy trước khi khớp lệnh '%s' -> Bỏ qua! <<<", best_valid_lbl);
+                ESP_LOGW(TAG, ">>> [MODEL 2 STALE RESULT] Turn đã bị hủy trước khi khớp lệnh '%s' -> Bỏ qua! <<<", accepted);
             }
             continue;
         }
 
         // Nếu Model 2 khớp lệnh đơn gọn gàng (>= 65%) nhưng thiết bị chưa ghép nối hoặc đang Offline:
         // Không gửi raw audio lên Cloud (tránh STT nghe nhầm "bật đèn" thành "But then"), báo trực tiếp ngữ cảnh rõ ràng.
-        const char *unmet_lbl = best_valid_lbl ? best_valid_lbl : best_unavail_lbl;
-        float unmet_conf = best_valid_lbl ? best_valid_conf : best_unavail_conf;
-        if (unmet_lbl != NULL && tail_active_chunks == 0 && speech_span_chunks <= 16) {
-            bool unmet_reg = is_command_device_enabled(unmet_lbl);
-            cmd_infer_finalize_unmet_command(local_turn_id, unmet_lbl, unmet_conf, unmet_reg);
+        if (accepted && tail_active_chunks == 0 && speech_span_chunks <= 16) {
+            cmd_infer_finalize_unmet_command(local_turn_id, accepted, votes.confidence,
+                                             is_command_device_enabled(accepted));
             continue;
         }
 

@@ -24,8 +24,8 @@
 
 static const char *TAG = "ui_display";
 
-#define UI_BACKLIGHT_NORMAL 50
-#define UI_BACKLIGHT_IDLE   20
+#define UI_BACKLIGHT_NORMAL 40
+#define UI_BACKLIGHT_IDLE   10
 
 static SemaphoreHandle_t s_gui_mutex = NULL;
 static QueueHandle_t s_ui_event_queue = NULL;

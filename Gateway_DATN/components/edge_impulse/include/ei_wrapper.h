@@ -40,8 +40,17 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 #define EI_COMMAND_MARGIN_UNKNOWN          0.20f   // Cách biệt tối thiểu giữa lệnh và unknown (20.0%)
 
 bool ei_command_init(void);
-bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples,
-                         float *out_confidence, const char **out_label);
+typedef struct {
+    const char *label;
+    float confidence;
+    // Strongest device command, even when unknown/noise wins.
+    const char *command;
+    float command_score;
+    bool matched;
+} ei_command_result_t;
+
+// Returns false only for invalid input or inference failure.
+bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, ei_command_result_t *out);
 
 #ifdef __cplusplus
 }

@@ -142,6 +142,7 @@ struct WakeEvidence {
     WakeContext context{};
     uint64_t cluster_start{}, cluster_end{}, pair_end{}, strong_slice{};
     float close_support{};
+    float suffix_score{}; // valid only while the last active subframe is unchanged
     static constexpr unsigned slice_frames = EI_WAKEWORD_SLICE_SAMPLES / EI_WAKEWORD_SUBFRAME_SAMPLES;
 
     static constexpr unsigned normal_limit = 18; // active 62.5 ms frames
@@ -151,7 +152,11 @@ struct WakeEvidence {
     static constexpr int max_gap = 34;    // 510 ms
     static constexpr int stride = 240;
     static constexpr int width = (EI_WAKEWORD_NN_MFCC_FRAMES - 1) * stride + 320;
-    // Two different MFCC windows are mandatory, including for early wake.
+    // Allow one 62.5 ms bin for endpoint uncertainty. Start scoring at
+    // 500 ms, but require a longer span before acting on any score.
+    static constexpr int min_eval_span = 8;
+    static constexpr int min_word_span = min_eval_span + 1;
+    // Early wake and close-window support still require distinct inputs.
     static constexpr int min_support_shift = 2; // 30 ms, endpoint support only
     static constexpr float early_mean = .95f;
     static constexpr float early_similarity = .05f;
@@ -186,6 +191,7 @@ struct WakeEvidence {
             // Later, first_run rises even in silence as the buffer slides.
             if (first_run >= 8) decision = WakeDecision::Rejected;
         }
+        if (cluster_end != last) suffix_score = 0;
         cluster_end = last;
         const bool slow = context != WakeContext::Conversation && best_pair > 0 && !negatives;
         if (active >= (slow ? slow_limit : normal_limit))
@@ -198,8 +204,9 @@ struct WakeEvidence {
     // available shift for corroboration; never count an identical view.
     static constexpr int support_shift(int span) {
         const int slack = width - span * EI_WAKEWORD_SUBFRAME_SAMPLES;
-        if (slack >= min_shift * stride || slack + EI_WAKEWORD_SUBFRAME_SAMPLES < min_support_shift * stride) return min_shift;
+        if (slack + EI_WAKEWORD_SUBFRAME_SAMPLES < min_support_shift * stride) return min_shift;
         const int half = (slack + 2 * stride - 1) / (2 * stride);
+        if (half >= min_shift) return min_shift;
         return half < min_support_shift ? min_support_shift : half;
     }
 
@@ -267,22 +274,76 @@ struct WakeEvidence {
         return start <= end - span * sub + (confirm ? sub : sub / 2) && start + width >= end - sub / 2;
     }
 
-    constexpr bool reliable_anchor(const WakeWindow &a, int span) const {
-        return a.cherry >= guarded_mean && a.similar <= sim_persist && covers_word(a.frame, span);
+    // A run may grow by one VAD bin after the first good inference.
+    // Such a view can nominate a candidate, never verify the suffix.
+    constexpr bool reliable_anchor(const WakeWindow &a, const WakeEndpoint &end) const {
+        if (!end.settled || context == WakeContext::Conversation || end.active < early_min_frames)
+            return false;
+        const bool complete = covers_word(a.frame, end.span);
+        const bool clear = a.cherry >= early_mean && a.similar <= early_similarity;
+        const bool clean_end = end.faded && !negatives;
+        if (complete && context == WakeContext::Quiet)
+            return clear || (clean_end && a.cherry >= guarded_mean && a.similar <= sim_persist);
+
+        if (!clear || !clean_end) return false;
+        constexpr int sub = EI_WAKEWORD_SUBFRAME_SAMPLES;
+        const int64_t tail = (int64_t)cluster_end * sub - (a.frame * stride + width);
+        return complete || (tail > sub / 2 && tail <= sub + sub / 2);
     }
 
-    // Replace a duplicate or clipped final window, never run a second NN
-    // in the same slice. Prefer the normal selection when it fits.
+    // For a near-window-length word, minimise the larger of the two edge
+    // losses. Retain a normal independent view whenever it covers the word.
     constexpr int confirm_offset(int64_t base, int offset, int valid, const WakeEndpoint &end) const {
         const int shift = support_shift(end.span);
-        if (!end.settled || context != WakeContext::Quiet || view_count != 1 ||
-            shift == min_shift || !reliable_anchor(views[0], end.span)) return -1;
-        const int64_t target = views[0].frame + shift;
-        if (base + offset >= target && covers_word(base + offset, end.span)) return -1;
-        const int64_t frame = target > base + valid ? target : base + valid;
-        if (frame > base + EI_WAKEWORD_MAX_MFCC_OFFSET || frame - views[0].frame >= min_shift ||
+        if (view_count != 1 || !reliable_anchor(views[0], end)) return -1;
+        const int64_t anchor = views[0].frame;
+        if (base + offset >= anchor + min_shift && covers_word(base + offset, end.span)) return -1;
+
+        // Try the normal separation first, including for short words whose
+        // centred crop would repeat the preceding window after rounding.
+        const int64_t next = anchor + min_shift;
+        if (next >= base + valid && next <= base + EI_WAKEWORD_MAX_MFCC_OFFSET &&
+            covers_word(anchor, end.span) && covers_word(next, end.span)) return (int)(next - base);
+        if (shift == min_shift) return -1;
+
+        constexpr int sub = EI_WAKEWORD_SUBFRAME_SAMPLES;
+        const int64_t tail = (int64_t)cluster_end * sub;
+        const int64_t center = (2 * tail - end.span * sub - width + stride) / (2 * stride);
+        int64_t frame = center > anchor + shift ? center : anchor + shift;
+        if (frame < base + valid) frame = base + valid;
+        if (frame > base + EI_WAKEWORD_MAX_MFCC_OFFSET) frame = base + EI_WAKEWORD_MAX_MFCC_OFFSET;
+        if (frame < anchor + shift || frame >= anchor + min_shift ||
             !covers_word(frame, end.span, true)) return -1;
         return (int)(frame - base);
+    }
+
+    // A word slightly longer than the NN input cannot fit in two complete
+    // crops. Verify the missing tail while it is still in MFCC history.
+    // This crop is never an ordinary vote and cannot trigger early.
+    constexpr bool needs_suffix(int64_t frame, const WakeEndpoint &end) const {
+        if (context != WakeContext::Quiet || view_count != 1 || suffix_score ||
+            end.active < early_min_frames || end.active >= normal_limit) return false;
+        const auto &a = views[0];
+        if (a.cherry < early_mean || a.similar > early_similarity ||
+            frame - a.frame < min_shift) return false;
+        constexpr int sub = EI_WAKEWORD_SUBFRAME_SAMPLES;
+        const int64_t tail = (int64_t)cluster_end * sub;
+        const int64_t onset = tail - end.span * sub;
+        const int64_t start = frame * stride;
+        // Keep the onset in the first view and the end in the second.
+        // Limit the missing audio on either side to two bins plus rounding.
+        constexpr int tolerance = 2 * sub + sub / 2;
+        const int64_t missing = tail - (a.frame * stride + width);
+        return end.span * sub > width + sub && a.frame * stride <= onset + sub / 2 &&
+               missing > 0 && missing <= tolerance && start <= onset + tolerance &&
+               start + width >= tail;
+    }
+
+    constexpr void verify_suffix(const WakeWindow &w) {
+        const auto &a = views[0];
+        const float score = pair_score(a, w);
+        if (w.cherry >= strong && w.similar <= early_similarity && score >= early_mean)
+            suffix_score = score;
     }
 
     constexpr void add_view(const WakeWindow &w, uint64_t now) {
@@ -312,22 +373,45 @@ struct WakeEvidence {
     constexpr float endpoint_support(const WakeEndpoint &end) const {
         const int span = end.span;
         const int shift = support_shift(span);
-        if (context != WakeContext::Quiet || shift == min_shift) return 0;
+        if (shift == min_shift) return 0;
         float best = 0;
         for (int j = 1; j < view_count; ++j) {
             const auto &b = views[j];
-            if (b.cherry < early_mean || b.similar > early_similarity || !covers_word(b.frame, span, true)) continue;
+            if (!covers_word(b.frame, span, true)) continue;
+            const bool clear_end = b.cherry >= early_mean && b.similar <= early_similarity;
+            const bool clean_pair = context == WakeContext::Quiet && end.faded && !negatives &&
+                                    b.cherry >= guarded_mean && b.similar <= sim_persist &&
+                                    covers_word(b.frame, span);
+            if (!clear_end && !clean_pair) continue;
             for (int i = 0; i < j; ++i) {
                 const auto &a = views[i];
                 const int64_t gap = b.frame - a.frame;
-                if (gap < shift || gap >= min_shift || !reliable_anchor(a, span)) continue;
+                if (gap < shift || gap >= min_shift || !reliable_anchor(a, end)) continue;
+                // Allow either view to be the stronger one only when both
+                // contain the whole word and the energy has returned to rest.
+                if (!clear_end && (a.cherry < early_mean || a.similar > early_similarity ||
+                                   !covers_word(a.frame, span))) continue;
+                // At least one view must cover both boundaries within half a bin.
+                if (!covers_word(a.frame, span) && !covers_word(b.frame, span)) continue;
                 const float score = (a.cherry + b.cherry) * .5f;
-                const bool clear = a.cherry >= early_mean && a.similar <= early_similarity;
-                // With a weaker anchor require independent energy decay
-                // as well as the pause, and no competing similar view.
-                if (!clear && (!end.faded || negatives)) continue;
                 if (score > best) best = score;
             }
+        }
+        return best;
+    }
+
+    // Recheck stored windows against the FINAL voice boundaries. A high
+    // score on a prefix expires if later speech extends beyond its window.
+    // Only a quiet, unopposed word with both endpoint signals can stand alone.
+    constexpr float complete_score(const WakeEndpoint &end) const {
+        if (!end.settled || !end.faded || negatives || context != WakeContext::Quiet ||
+            end.active < min_eval_span || end.span < min_word_span) return 0;
+        float best = 0;
+        for (int i = 0; i < view_count; ++i) {
+            const auto &v = views[i];
+            if (v.cherry >= early_mean && v.similar <= early_similarity &&
+                v.cherry > best && covers_word(v.frame, end.span))
+                best = v.cherry;
         }
         return best;
     }
@@ -338,7 +422,7 @@ struct WakeEvidence {
             if (is_contrary(w, end)) {
                 // A complete conflicting suffix invalidates prior prefix votes.
                 // A later genuine pair can still replace an ambiguous first view.
-                best_pair = strong_pair = 0;
+                best_pair = strong_pair = suffix_score = 0;
                 view_count = 0;
                 if (!negatives || w.frame >= last_negative + min_shift) {
                     last_negative = w.frame;
@@ -351,6 +435,8 @@ struct WakeEvidence {
             }
         }
 
+        if (end.span < min_word_span) return decision;
+
         // The early path expires after one slice. Expiry alone never wakes
         // the device: continued speech must pass the normal endpoint rules.
         if (!end.settled) {
@@ -362,6 +448,9 @@ struct WakeEvidence {
         }
 
         close_support = endpoint_support(end);
+        const float complete = complete_score(end);
+        if (complete > close_support) close_support = complete;
+        if (end.faded && suffix_score > close_support) close_support = suffix_score;
         const bool recent = best_pair && cluster_end <= pair_end + slice_frames;
         if (context == WakeContext::Conversation) {
             if (recent && strong_pair && !negatives) decision = WakeDecision::Accepted;
