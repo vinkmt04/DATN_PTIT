@@ -24,6 +24,8 @@ extern "C" {
 
 bool ei_wakeword_init(void);
 void ei_wakeword_reset(void);
+// Call once per 1000-sample subframe, in capture order, before process_slice.
+int ei_wakeword_vad_gain(int rms);
 size_t ei_wakeword_get_slice_size(void);
 bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
                                int ambient_rms, uint8_t sub_webrtc_mask,

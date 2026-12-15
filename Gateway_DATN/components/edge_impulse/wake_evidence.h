@@ -129,6 +129,25 @@ struct WakeRun {
     WakeContext context{};
     WakeHistory history{};
     WakeFloor floor{};
+    uint8_t quiet_bins{}, assist_left{};
+
+    // WebRTC only. Arm after 500 ms at the quiet floor. A continuous
+    // background cannot keep renewing the gain during a voice run.
+    constexpr int vad_gain(int rms) {
+        constexpr int baseline = 3, maximum = 6;
+        constexpr unsigned arm_bins = 8;
+        if (rms <= 24) {
+            if (quiet_bins < arm_bins) ++quiet_bins;
+        } else {
+            quiet_bins = 0;
+        }
+        if (quiet_bins == arm_bins) assist_left = EI_WAKEWORD_WINDOW_SUBFRAMES + 1;
+        else if (assist_left) --assist_left;
+        if (!assist_left || rms < 36) return baseline;
+        // Aim for RMS 600 on weak frames. Never attenuate normal speech.
+        const int gain = 600 / rms;
+        return gain < baseline ? baseline : (gain > maximum ? maximum : gain);
+    }
 
     constexpr uint16_t feed(bool vad, int rms, int ambient) {
         const int background = floor.update(rms, ambient);
@@ -155,6 +174,7 @@ struct WakeEvidence {
     WakeDecision decision{};
     // Cache the exact last inference, separately from the representative vote.
     WakeScores scores{};
+    WakeWindow prior_anchor{}; // never eligible as a standalone or early vote
     int64_t last_negative{};
     unsigned negatives{};
     WakeContext context{};
@@ -238,16 +258,16 @@ struct WakeEvidence {
         if (lo >= upper) return upper; // newest audio, or too long: preserve suffix
         int hi = onset >= upper * stride ? upper : (int)(onset / stride);
         if (hi <= lo) return lo;
-        // A high score can come from the prefix. Even after a pair,
-        // leave room for a second view of the suffix. Once the last
-        // useful view is far enough away, reserve room for the next one.
+        // After a candidate, seek the full separation for confirmation.
+        // Otherwise split the shift around the centre so the first crop
+        // doesn't spend the entire margin on leading silence.
         const int shift = scores.frame + min_shift <= base + hi
             ? min_shift : support_shift(last - first + 1);
         const int64_t next = scores.frame + shift - base;
         if (scores.cherry >= partner_min && next > lo && next <= hi) {
             lo = (int)next;
         } else if (hi - lo >= shift) {
-            hi -= shift;
+            hi -= shift / 2;
         }
         const int center = (int)((onset + end - width + stride) / (2 * stride));
         return center < lo ? lo : (center > hi ? hi : center);
@@ -276,19 +296,21 @@ struct WakeEvidence {
         return mean;
     }
 
-    // Store eligible views only. Each new view is compared once against
-    // earlier views. An identical MFCC frame never supplies a second vote.
+    // An identical MFCC frame never supplies a second vote.
     static constexpr int max_views = 6;
     WakeWindow views[max_views]{};
     int view_count{};
 
-    // Keep the suffix in both views. Only the confirming view may trade
-    // up to one VAD bin at the onset for a different MFCC alignment.
+    // The last active VAD bin marks an interval, not the exact end of
+    // speech. Require the window to reach that bin. Keep the tighter
+    // onset bound for the anchor so a late crop cannot stand alone.
     constexpr bool covers_word(int64_t frame, int span, bool confirm = false) const {
         constexpr int sub = EI_WAKEWORD_SUBFRAME_SAMPLES;
         const int64_t end = (int64_t)cluster_end * sub;
         const int64_t start = frame * stride;
-        return start <= end - span * sub + (confirm ? sub : sub / 2) && start + width >= end - sub / 2;
+        const int64_t last_bin_start = end - sub;
+        return start <= end - span * sub + (confirm ? sub : sub / 2) &&
+               start + width >= last_bin_start;
     }
 
     // A run may grow by one VAD bin after the first good inference.
@@ -374,7 +396,7 @@ struct WakeEvidence {
         if (w.cherry > peak) peak = w.cherry;
     }
 
-    // At most 15 comparisons. Age each pair by the audio it actually
+    // Age each pair by the audio it actually
     // covers. A weak later pair cannot renew an expired strong one.
     constexpr void refresh_pairs(uint64_t end_frame) {
         best_pair = strong_pair = 0;
@@ -414,7 +436,7 @@ struct WakeEvidence {
                 // contain the whole word and the energy has returned to rest.
                 if (!clear_end && (a.cherry < early_mean || a.similar > early_similarity ||
                                    !covers_word(a.frame, span))) continue;
-                // At least one view must cover both boundaries within half a bin.
+                // At least one view must satisfy the stricter onset bound.
                 if (!covers_word(a.frame, span) && !covers_word(b.frame, span)) continue;
                 const float score = (a.cherry + b.cherry) * .5f;
                 if (score > best) best = score;
@@ -427,14 +449,20 @@ struct WakeEvidence {
     // score on a prefix expires if later speech extends beyond its window.
     // A conflicting prefix requires confirmation from a distinct window.
     constexpr float complete_score(const WakeEndpoint &end) const {
-        if (!end.settled || !end.faded || negatives || context != WakeContext::Quiet ||
+        if (!end.settled || !end.faded || context != WakeContext::Quiet ||
             end.active < min_eval_span || end.energy_span < min_word_span) return 0;
+        if (negatives && !prior_anchor.full) return 0;
         float best = 0;
         for (int i = 0; i < view_count; ++i) {
             const auto &v = views[i];
-            if (v.cherry >= early_mean && v.similar <= early_similarity &&
-                v.cherry > best && covers_word(v.frame, end.span))
+            if (v.similar > early_similarity || !covers_word(v.frame, end.span)) continue;
+            if (negatives) {
+                if (v.frame <= last_negative || v.cherry < strong) continue;
+                const float score = pair_score(prior_anchor, v);
+                if (score >= guarded_mean && score > best) best = score;
+            } else if (v.cherry >= early_mean && v.cherry > best) {
                 best = v.cherry;
+            }
         }
         return best;
     }
@@ -443,9 +471,18 @@ struct WakeEvidence {
         if (decision != WakeDecision::Pending) return decision;
         if (w.full && !w.clipped) {
             if (is_contrary(w, end)) {
-                // A complete conflicting suffix invalidates prior prefix votes.
-                // A later genuine pair can still replace an ambiguous first view.
-                best_pair = strong_pair = suffix_score = 0;
+                // Invalidate every active vote. Keep at most one quiet
+                // onset for endpoint verification after a single conflict.
+                prior_anchor = {};
+                if (!negatives && !end.settled && context == WakeContext::Quiet) {
+                    for (int i = 0; i < view_count; ++i) {
+                        const auto &v = views[i];
+                        if (v.frame < w.frame && v.cherry >= guarded_mean &&
+                            v.similar <= sim_persist && v.cherry > prior_anchor.cherry)
+                            prior_anchor = v;
+                    }
+                }
+                peak = best_pair = strong_pair = suffix_score = close_support = 0;
                 view_count = 0;
                 if (!negatives || w.frame >= last_negative + min_shift) {
                     last_negative = w.frame;

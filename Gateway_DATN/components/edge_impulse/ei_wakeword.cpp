@@ -102,6 +102,10 @@ bool ei_wakeword_init(void) {
     return true;
 }
 
+int ei_wakeword_vad_gain(int rms) {
+    return s_voice_run.vad_gain(rms);
+}
+
 size_t ei_wakeword_get_slice_size(void) {
     return EI_WAKEWORD_SLICE_SAMPLES;
 }

@@ -460,6 +460,11 @@ bool audio_vad_raw_webrtc_chunk(const int16_t *buffer, size_t num_samples) {
 }
 
 bool audio_vad_instant_webrtc_chunk(const int16_t *buffer, size_t num_samples) {
+    return audio_vad_instant_with_gain(buffer, num_samples, 3);
+}
+
+bool audio_vad_instant_with_gain(const int16_t *buffer, size_t num_samples, int gain) {
+    if (gain < 1 || gain > 6) return false;
     if (!s_vad_inst || !buffer || num_samples == 0) return false;
     const size_t frame_len = 480; // 30ms @ 16kHz
     int16_t vad_frame[480];
@@ -467,7 +472,7 @@ bool audio_vad_instant_webrtc_chunk(const int16_t *buffer, size_t num_samples) {
     bool speech = false;
     for (size_t offset = 0; offset + frame_len <= num_samples; offset += frame_len) {
         for (size_t i = 0; i < frame_len; i++) {
-            int32_t scaled = (int32_t)buffer[offset + i] * 3;
+            int32_t scaled = (int32_t)buffer[offset + i] * gain;
             if (scaled > 32767) scaled = 32767;
             else if (scaled < -32767) scaled = -32767;
             vad_frame[i] = (int16_t)scaled;
