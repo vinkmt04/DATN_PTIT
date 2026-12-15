@@ -322,8 +322,20 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 
     const int local_floor = s_voice_run.floor.level > ambient_rms ? s_voice_run.floor.level : ambient_rms;
     const int run_span = (int)(s_evidence.cluster_end - s_evidence.cluster_start + 1);
-    const WakeEndpoint endpoint{run_span, end_ongoing, WakeEvidence::ended(ext_last),
-                                s_voice_run.history.fading(local_floor, EI_WAKEWORD_HISTORY_SUBFRAMES - ext_first)};
+    const unsigned tail_age = EI_WAKEWORD_HISTORY_SUBFRAMES - 1 - ext_last;
+    const WakeEndpoint endpoint{
+        run_span, end_ongoing, WakeEvidence::ended(ext_last),
+        s_voice_run.history.fading(local_floor, EI_WAKEWORD_HISTORY_SUBFRAMES - ext_first),
+        (int)s_voice_run.history.energy_span(tail_age, run_span)
+    };
+    // Wait for the endpoint before ruling out short speech. Once it has
+    // settled, sliding the same word again cannot add another syllable.
+    if (endpoint.settled && endpoint.energy_span < WakeEvidence::min_word_span) {
+        s_evidence.decision = WakeDecision::Rejected;
+        if (s_evidence.view_count)
+            ESP_LOGI(TAG, "[WAKE_REJECT] short span=%d energy_span=%d", run_span, endpoint.energy_span);
+        return false;
+    }
     const int64_t frame_base = (int64_t)(s_cont_features_written / EI_WAKEWORD_NUM_CEPSTRAL)
                                - EI_WAKEWORD_EXT_MFCC_FRAMES;
     const int64_t origin = ((int64_t)s_subframes_seen - EI_WAKEWORD_HISTORY_SUBFRAMES)

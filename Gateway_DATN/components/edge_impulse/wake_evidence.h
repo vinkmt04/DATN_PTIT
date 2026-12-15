@@ -15,6 +15,7 @@ struct WakeEndpoint {
     int span;              // 62.5 ms frames, including gaps between syllables
     unsigned active;
     bool settled, faded;
+    int energy_span = span; // exclude low-energy edges, retain internal pauses
 };
 
 struct WakeScores {
@@ -80,6 +81,23 @@ struct WakeHistory {
     static constexpr unsigned pause = 3;   // 187.5 ms between runs
     static constexpr unsigned reset_gap = 16; // 1 s of quiet clears prior conversation
 
+    // VAD hangover can extend a short prefix. Trim only the edges below
+    // -20 dB relative to this run's RMS peak, irrespective of mic gain.
+    constexpr unsigned energy_span(unsigned age, unsigned span) const {
+        if (age >= used || span > used - age) return 0;
+        const auto rms = [this, age](unsigned i) {
+            return data[(next + capacity - 1 - age - i) % capacity].rms;
+        };
+        int peak = 0;
+        for (unsigned i = 0; i < span; ++i)
+            if (rms(i) > peak) peak = rms(i);
+        if (!peak) return 0;
+        unsigned first = 0, stop = span;
+        while (first < stop && rms(first) * 10 < peak) ++first;
+        while (stop > first && rms(stop - 1) * 10 < peak) --stop;
+        return stop - first;
+    }
+
     constexpr WakeContext classify(unsigned quiet, int ambient) const {
         unsigned voiced = 0, vad = 0;
         int low = INT16_MAX, high = 0;
@@ -140,10 +158,9 @@ struct WakeEvidence {
     int64_t last_negative{};
     unsigned negatives{};
     WakeContext context{};
-    uint64_t cluster_start{}, cluster_end{}, pair_end{}, strong_slice{};
+    uint64_t cluster_start{}, cluster_end{};
     float close_support{};
     float suffix_score{}; // valid only while the last active subframe is unchanged
-    static constexpr unsigned slice_frames = EI_WAKEWORD_SLICE_SAMPLES / EI_WAKEWORD_SUBFRAME_SAMPLES;
 
     static constexpr unsigned normal_limit = 18; // active 62.5 ms frames
     static constexpr unsigned slow_limit = 22;
@@ -346,28 +363,34 @@ struct WakeEvidence {
             suffix_score = score;
     }
 
-    constexpr void add_view(const WakeWindow &w, uint64_t now) {
+    constexpr void add_view(const WakeWindow &w) {
         for (int i = 0; i < view_count; ++i)
             if (views[i].frame == w.frame) return;
-        for (int i = 0; i < view_count; ++i) {
-            const auto &a = views[i];
-            const float score = pair_score(a, w);
-            if (score > 0) {
-                if (score > best_pair) best_pair = score;
-                pair_end = cluster_end;
-            }
-            if (a.similar > early_similarity || w.similar > early_similarity) continue;
-            if (score >= early_mean && a.cherry >= strong && w.cherry >= strong) {
-                if (score > strong_pair) strong_pair = score;
-                strong_slice = now;
-            }
-        }
         if (view_count == max_views) {
             for (int i = 1; i < max_views; ++i) views[i - 1] = views[i];
             --view_count;
         }
         views[view_count++] = w;
         if (w.cherry > peak) peak = w.cherry;
+    }
+
+    // At most 15 comparisons. Age each pair by the audio it actually
+    // covers. A weak later pair cannot renew an expired strong one.
+    constexpr void refresh_pairs(uint64_t end_frame) {
+        best_pair = strong_pair = 0;
+        const int64_t end = (int64_t)end_frame * EI_WAKEWORD_SUBFRAME_SAMPLES;
+        for (int j = 1; j < view_count; ++j) {
+            const auto &b = views[j];
+            if (end - (b.frame * stride + width) > EI_WAKEWORD_SLICE_SAMPLES + stride) continue;
+            for (int i = 0; i < j; ++i) {
+                const auto &a = views[i];
+                const float score = pair_score(a, b);
+                if (score > best_pair) best_pair = score;
+                if (score >= early_mean && a.cherry >= strong && b.cherry >= strong &&
+                    a.similar <= early_similarity && b.similar <= early_similarity &&
+                    score > strong_pair) strong_pair = score;
+            }
+        }
     }
 
     constexpr float endpoint_support(const WakeEndpoint &end) const {
@@ -402,10 +425,10 @@ struct WakeEvidence {
 
     // Recheck stored windows against the FINAL voice boundaries. A high
     // score on a prefix expires if later speech extends beyond its window.
-    // Only a quiet, unopposed word with both endpoint signals can stand alone.
+    // A conflicting prefix requires confirmation from a distinct window.
     constexpr float complete_score(const WakeEndpoint &end) const {
         if (!end.settled || !end.faded || negatives || context != WakeContext::Quiet ||
-            end.active < min_eval_span || end.span < min_word_span) return 0;
+            end.active < min_eval_span || end.energy_span < min_word_span) return 0;
         float best = 0;
         for (int i = 0; i < view_count; ++i) {
             const auto &v = views[i];
@@ -431,18 +454,19 @@ struct WakeEvidence {
                 if (end.settled || negatives >= block_after)
                     return decision = WakeDecision::Rejected;
             } else if (w.cherry >= partner_min && w.similar <= sim_view_max) {
-                add_view(w, now);
+                add_view(w);
             }
         }
 
-        if (end.span < min_word_span) return decision;
+        refresh_pairs(end.settled ? cluster_end : now);
+        if (end.energy_span < min_word_span) return decision;
 
         // The early path expires after one slice. Expiry alone never wakes
         // the device: continued speech must pass the normal endpoint rules.
         if (!end.settled) {
             if (end.faded && context == WakeContext::Quiet && !negatives &&
                 end.active >= early_min_frames && end.active < normal_limit &&
-                strong_pair && now - strong_slice <= slice_frames)
+                strong_pair)
                 decision = WakeDecision::Accepted;
             return decision;
         }
@@ -451,12 +475,11 @@ struct WakeEvidence {
         const float complete = complete_score(end);
         if (complete > close_support) close_support = complete;
         if (end.faded && suffix_score > close_support) close_support = suffix_score;
-        const bool recent = best_pair && cluster_end <= pair_end + slice_frames;
         if (context == WakeContext::Conversation) {
-            if (recent && strong_pair && !negatives) decision = WakeDecision::Accepted;
+            if (strong_pair && !negatives) decision = WakeDecision::Accepted;
         } else {
             const float required = negatives || context == WakeContext::Noisy ? guarded_mean : pair_mean;
-            if (close_support || (recent && best_pair >= required)) decision = WakeDecision::Accepted;
+            if (close_support || best_pair >= required) decision = WakeDecision::Accepted;
         }
         return decision;
     }
