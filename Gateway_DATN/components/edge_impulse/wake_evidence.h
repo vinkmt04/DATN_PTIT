@@ -71,11 +71,13 @@ struct WakeHistory {
             return data[(next + capacity - 1 - age) % capacity].rms;
         };
         const int tail = recent(0) > recent(1) ? recent(0) : recent(1);
-        if (tail > background * 2 + 12) return false;
         int peak = 0;
         for (unsigned age = 2; age < used && age < (unsigned)span; ++age)
             if (recent(age) > peak) peak = recent(age);
-        return peak >= 4 * tail && peak > background * 2 + 12;
+        const int floor_ceil = background * 2 + 12;
+        if (peak <= floor_ceil) return false;
+        if (tail <= floor_ceil) return peak >= 4 * tail;
+        return tail <= background * 4 + 24 && peak >= 6 * tail;
     }
 
     static constexpr unsigned pause = 3;   // 187.5 ms between runs
@@ -185,6 +187,7 @@ struct WakeEvidence {
     static constexpr unsigned normal_limit = 18; // active 62.5 ms frames
     static constexpr unsigned slow_limit = 22;
     static constexpr float guarded_mean = .85f;
+    static constexpr float noisy_mean = .80f;
     static constexpr int min_shift = 8;   // 120 ms: two views overlap 88%, still fit a ~0.88 s word
     static constexpr int max_gap = 34;    // 510 ms
     static constexpr int stride = 240;
@@ -501,7 +504,7 @@ struct WakeEvidence {
         // The early path expires after one slice. Expiry alone never wakes
         // the device: continued speech must pass the normal endpoint rules.
         if (!end.settled) {
-            if (end.faded && context == WakeContext::Quiet && !negatives &&
+            if (end.faded && !negatives &&
                 end.active >= early_min_frames && end.active < normal_limit &&
                 strong_pair)
                 decision = WakeDecision::Accepted;
@@ -513,9 +516,11 @@ struct WakeEvidence {
         if (complete > close_support) close_support = complete;
         if (end.faded && suffix_score > close_support) close_support = suffix_score;
         if (context == WakeContext::Conversation) {
-            if (strong_pair && !negatives) decision = WakeDecision::Accepted;
+            if (!negatives && (strong_pair || (end.faded && best_pair >= noisy_mean)))
+                decision = WakeDecision::Accepted;
         } else {
-            const float required = negatives || context == WakeContext::Noisy ? guarded_mean : pair_mean;
+            const float required = negatives ? guarded_mean
+                                             : (context == WakeContext::Noisy ? noisy_mean : pair_mean);
             if (close_support || best_pair >= required) decision = WakeDecision::Accepted;
         }
         return decision;

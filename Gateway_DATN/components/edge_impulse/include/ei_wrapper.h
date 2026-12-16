@@ -36,7 +36,7 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 // Nhãn: bat_cong_tac, bat_den, noise, tat_cong_tac, tat_den, unknown
 // ==========================================
 #define EI_COMMAND_WINDOW_SAMPLES          19200   // 1.2 giây @ 16kHz (Window size của Model 2)
-#define EI_COMMAND_BUFFER_SAMPLES          32640   // 1.5s speech + 480ms pre-roll + 60ms boundary
+#define EI_COMMAND_BUFFER_SAMPLES          24000   // 1.5 giây @ 16kHz (25 chunks * 60ms, chốt nhanh không treo theo phòng ồn)
 #define EI_COMMAND_SLICE2_OFFSET           4800    // Offset Lát cắt 2 (300ms @ 16kHz)
 #define EI_COMMAND_THRESHOLD               0.65f   // Ngưỡng tin cậy chấp nhận lệnh cục bộ (65.0%)
 #define EI_COMMAND_MARGIN_UNKNOWN          0.20f   // Cách biệt tối thiểu giữa lệnh và unknown (20.0%)

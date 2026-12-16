@@ -24,7 +24,6 @@ static const char *TAG = "ai_edge";
 #define STREAM_CHUNK_SAMPLES            960    // 60ms @ 16kHz
 #define PREROLL_CHUNKS 8
 #define CMD_CAPTURE_CHUNKS (EI_COMMAND_BUFFER_SAMPLES / STREAM_CHUNK_SAMPLES)
-#define CMD_LOCAL_SPEECH_SAMPLES 24000 // 1500ms from detected onset, excluding pre-roll
 #define VOICE_START_MIN_CHUNKS           3      // 180ms liên tục; pre-roll vẫn giữ đầu câu
 #define STREAM_SILENCE_TARGET           20     // 20 * 60ms = 1200ms im lặng sau lời nói cuối
 
@@ -342,42 +341,48 @@ static void cmd_infer_finalize_unmet_command(uint32_t local_turn_id, const char 
     }
 }
 
-// Evidence belongs to the utterance. Read device availability only after
-// resolving the label, so registry updates cannot split votes mid-turn.
+// Đồng thuận đa lát cắt cho Model 2:
+// Chỉ tính phiếu (và xung đột) khi một lệnh thực sự chiếm đa số (>= 50%) trên lát cắt đó;
+// yêu cầu tối thiểu 2 lát cùng ủng hộ 1 lệnh, đỉnh >= 85%, trung bình >= 75%.
 typedef struct {
     const char *label;
     const char *candidate;
-    int best_slice, support, strong_matches;
+    int best_slice;
+    int agree;
+    int strong_agree;
     float confidence;
-    bool conflict, strong_complete;
+    float sum_conf;
+    bool conflict;
 } cmd_votes_t;
 
-static void cmd_vote(cmd_votes_t *v, const ei_command_result_t *r, int slice, bool complete) {
-    // 35% is the residual mass at the 65% classification threshold.
-    // A competing command can be significant even if unknown wins.
-    if (r->command && r->command_score >= 1.0f - EI_COMMAND_THRESHOLD) {
-        if (v->candidate && strcmp(v->candidate, r->command) != 0) v->conflict = true;
-        else v->candidate = r->command;
-    }
+static void cmd_vote(cmd_votes_t *v, const ei_command_result_t *r, int slice) {
     if (v->conflict) return;
-    // A majority score may support a stronger view, never act on its own.
-    if (r->command && r->command_score >= 0.50f) ++v->support;
-    if (!r->matched) return;
-    if (complete && r->confidence >= 0.90f) ++v->strong_matches;
-    if (complete && r->confidence >= 0.95f) v->strong_complete = true;
-    if (r->confidence > v->confidence) {
-        v->confidence = r->confidence;
-        v->label = r->label;
-        v->best_slice = slice;
+    if (r->command && r->command_score >= 0.50f) {
+        if (v->candidate && strcmp(v->candidate, r->command) != 0) {
+            v->conflict = true;
+            return;
+        }
+        v->candidate = r->command;
+        ++v->agree;
+        v->sum_conf += r->command_score;
+        if (r->matched && r->confidence >= 0.85f) {
+            ++v->strong_agree;
+        }
+        if (r->matched && r->confidence > v->confidence) {
+            v->confidence = r->confidence;
+            v->label = r->label;
+            v->best_slice = slice;
+        }
     }
 }
 
 static bool cmd_confirmed(const cmd_votes_t *v) {
-    return !v->conflict && ((v->support >= 2 && v->confidence >= 0.85f) || v->strong_complete);
+    if (v->conflict || !v->label || v->agree < 2) return false;
+    return v->confidence >= 0.85f && (v->sum_conf / (float)v->agree) >= 0.75f;
 }
 
 static void cmd_infer_task(void *arg) {
-    ESP_LOGI(TAG, "Decoupled Command Inference Task Started on Core %d (Priority 4, 24KB PSRAM Stack).", xPortGetCoreID());
+    ESP_LOGI(TAG, "Decoupled Command Inference Task Started on Core %d (Priority 3, 24KB PSRAM Stack).", xPortGetCoreID());
 
     while (1) {
         uint32_t notify_bits = 0;
@@ -404,53 +409,172 @@ static void cmd_infer_task(void *arg) {
         int num_chunks = raw_samples / STREAM_CHUNK_SAMPLES;
         if (num_chunks > CMD_CAPTURE_CHUNKS) num_chunks = CMD_CAPTURE_CHUNKS;
 
-        // Locate the whole phrase, including pauses between syllables.
-        // The first consonant can be weaker than the WebRTC onset.
-        int peak = 0;
-        int rms[CMD_CAPTURE_CHUNKS];
+        // Bước 1: Tính RMS từng chunk 60ms & phát hiện câu nói dài liên tục
+        int chunk_rms[CMD_CAPTURE_CHUNKS] = {0};
+        int max_speech_rms = 0;
+        int webrtc_speech_chunks = 0;
         for (int k = 0; k < num_chunks; ++k) {
-            rms[k] = audio_vad_get_rms(s_cmd_infer_snapshot + k * STREAM_CHUNK_SAMPLES,
-                                       STREAM_CHUNK_SAMPLES);
-            if (rms[k] > peak) peak = rms[k];
+            chunk_rms[k] = audio_vad_get_rms(s_cmd_infer_snapshot + k * STREAM_CHUNK_SAMPLES,
+                                             STREAM_CHUNK_SAMPLES);
+            if (chunk_rms[k] > max_speech_rms) max_speech_rms = chunk_rms[k];
+            if (local_webrtc_flags[k]) ++webrtc_speech_chunks;
         }
-        int gate = ambient_noise * 16 / 10 + 15;
-        if (gate < peak * 18 / 100) gate = peak * 18 / 100;
-        int first = num_chunks, last = -1, voiced_chunks = 0, quiet = -1;
+
+        int user_voice_thresh = ambient_noise * 2 + 20;
+        int rel_peak_gate = (int)(max_speech_rms * 0.32f);
+        if (rel_peak_gate > user_voice_thresh) user_voice_thresh = rel_peak_gate;
+
+        int boundary_thresh = (int)(ambient_noise * 1.6f + 15.0f);
+        int b_rel_gate = (int)(max_speech_rms * 0.18f);
+        if (b_rel_gate > boundary_thresh) boundary_thresh = b_rel_gate;
+
+        int first_speech = -1, last_speech = -1;
+        int b_first = -1, b_last = -1;
+        int tail_active = 0, sil_gap = 0, b_sil_gap = 0;
+        bool main_closed = false, b_closed = false;
+
         for (int k = 0; k < num_chunks; ++k) {
-            if (rms[k] < gate) {
-                if (quiet < 0 || rms[k] < rms[quiet]) quiet = k;
-                continue;
+            if (chunk_rms[k] >= boundary_thresh) {
+                if (b_first < 0) b_first = k;
+                if (!b_closed) b_last = k;
+                b_sil_gap = 0;
+            } else if (b_first >= 0 && ++b_sil_gap >= 3) {
+                b_closed = true;
             }
-            if (first == num_chunks) first = k;
-            last = k;
-            if (local_webrtc_flags[k]) ++voiced_chunks;
+
+            if (chunk_rms[k] >= user_voice_thresh) {
+                if (first_speech < 0) first_speech = k;
+                if (!main_closed) last_speech = k;
+                sil_gap = 0;
+                if (k >= CMD_CAPTURE_CHUNKS - 5) ++tail_active;
+            } else if (first_speech >= 0 && ++sil_gap >= 3) {
+                main_closed = true;
+            }
         }
-        const int speech_span_chunks = last - first + 1;
-        const int voice_begin = first * STREAM_CHUNK_SAMPLES;
-        const int voice_end = (last + 1) * STREAM_CHUNK_SAMPLES;
-        const bool late_speech = voice_end > EI_COMMAND_WINDOW_SAMPLES;
-        const int win = EI_COMMAND_WINDOW_SAMPLES;
-        const int pad_limit = s_cmd_infer_centered_buf && quiet >= 0 ? 3200 : 0;
-        int lo = voice_end - win;
-        if (lo < -pad_limit) lo = -pad_limit;
-        int hi = voice_begin - STREAM_CHUNK_SAMPLES;
-        if (hi < 0) hi = 0;
-        if (hi > (int)raw_samples - win) hi = (int)raw_samples - win;
-        // Anchor to the onset, not to the size of the capture buffer.
-        // Nominal pre-roll minus the three onset frames, then +/-120 ms.
-        const int lead = PREROLL_CHUNKS - VOICE_START_MIN_CHUNKS;
-        const int leads[] = {lead, lead + 2, lead - 2};
-        int slice_offsets[3];
+
+        const int speech_span_chunks = (first_speech >= 0 && last_speech >= first_speech)
+                                       ? (last_speech - first_speech + 1) : 0;
+        const bool is_continuous_long_speech =
+            (num_chunks >= CMD_CAPTURE_CHUNKS) && !main_closed &&
+            (tail_active >= 3) && (webrtc_speech_chunks >= 6) &&
+            (chunk_rms[CMD_CAPTURE_CHUNKS - 2] >= user_voice_thresh) &&
+            (chunk_rms[CMD_CAPTURE_CHUNKS - 1] >= user_voice_thresh) &&
+            (speech_span_chunks >= 15);
+
+        if (is_continuous_long_speech) {
+            ESP_LOGI(TAG, ">>> [CONTINUOUS SPEECH (ASYNC)] Câu nói dài/liên tục (Span:%d, Tail:%d) -> Chuyển thẳng sang Gemini Live! <<<",
+                     speech_span_chunks, tail_active);
+            cmd_infer_finalize_cloud_turn(local_turn_id, false, NULL, 0.0f);
+            continue;
+        }
+
+        // Bước 2: Thu thập các chunk nền yên tĩnh để bù biên tự nhiên (Right-Pad & Left-Pad)
+        int quiet_chunks[CMD_CAPTURE_CHUNKS];
+        int quiet_count = 0;
+        int quiet_limit = ambient_noise * 2 + 25;
+        if (quiet_limit < 70) quiet_limit = 70;
+        for (int k = 0; k < num_chunks && quiet_count < CMD_CAPTURE_CHUNKS; ++k) {
+            if (chunk_rms[k] <= quiet_limit) quiet_chunks[quiet_count++] = k;
+        }
+
+        if (raw_samples < EI_COMMAND_BUFFER_SAMPLES && num_chunks > 0) {
+            size_t pad_pos = raw_samples;
+            int q_step = 0;
+            while (pad_pos < EI_COMMAND_BUFFER_SAMPLES) {
+                int qk = quiet_count > 0 ? quiet_chunks[q_step % quiet_count] : (num_chunks - 1);
+                const int16_t *bg = s_cmd_infer_snapshot + qk * STREAM_CHUNK_SAMPLES;
+                size_t to_copy = EI_COMMAND_BUFFER_SAMPLES - pad_pos;
+                if (to_copy > STREAM_CHUNK_SAMPLES) to_copy = STREAM_CHUNK_SAMPLES;
+                bool reverse = ((q_step & 1) == 1);
+                for (size_t idx = 0; idx < to_copy; ++idx) {
+                    size_t src_idx = reverse ? (STREAM_CHUNK_SAMPLES - 1 - idx) : idx;
+                    s_cmd_infer_snapshot[pad_pos + idx] = bg[src_idx];
+                }
+                pad_pos += to_copy;
+                ++q_step;
+            }
+        }
+
+        // Bước 3: Căn tâm bằng Trọng tâm năng lượng (Energy-Weighted Centroid) và tạo 3 lát cắt lệch ±120ms
+        int c_first = (b_first >= 0 && b_last >= b_first) ? b_first : first_speech;
+        int c_last = (b_first >= 0 && b_last >= b_first) ? b_last : last_speech;
+        int speech_center = 4800 + (EI_COMMAND_WINDOW_SAMPLES / 2);
+        if (c_first >= 0 && c_last >= c_first) {
+            int64_t ws = 0, tw = 0;
+            for (int k = c_first; k <= c_last; ++k) {
+                if (chunk_rms[k] >= boundary_thresh) {
+                    int w = chunk_rms[k] - boundary_thresh;
+                    if (w > 0) {
+                        ws += (int64_t)w * (k * STREAM_CHUNK_SAMPLES + STREAM_CHUNK_SAMPLES / 2);
+                        tw += w;
+                    }
+                }
+            }
+            if (tw > 0) {
+                speech_center = (int)(ws / tw);
+            } else {
+                speech_center = ((c_first * STREAM_CHUNK_SAMPLES) + ((c_last + 1) * STREAM_CHUNK_SAMPLES)) / 2;
+            }
+        }
+
+        const int MAX_OFFSET = EI_COMMAND_BUFFER_SAMPLES - EI_COMMAND_WINDOW_SAMPLES; // 4800
+        int desired_offset = speech_center - (EI_COMMAND_WINDOW_SAMPLES / 2);
+        const int16_t *slice_ptrs[3] = {NULL, NULL, NULL};
+        int slice_offsets[3] = {0, 0, 0};
+        int slice_pads[3] = {0, 0, 0};
         int count = 0;
-        if (first < PREROLL_CHUNKS && voiced_chunks >= VOICE_START_MIN_CHUNKS && lo <= hi) {
-            for (int i = 0; i < 3; ++i) {
-                int offset = voice_begin - leads[i] * STREAM_CHUNK_SAMPLES;
-                if (offset < lo) offset = lo;
-                if (offset > hi) offset = hi;
-                bool distinct = true;
-                for (int j = 0; j < count; ++j)
-                    if (abs(offset - slice_offsets[j]) < STREAM_CHUNK_SAMPLES) distinct = false;
-                if (distinct) slice_offsets[count++] = offset;
+
+        if (desired_offset < 0 && s_cmd_infer_centered_buf) {
+            int lp = -desired_offset;
+            if (lp > 2400) lp = 2400;
+            if (quiet_count > 0) {
+                int filled = 0, q_step = 0;
+                while (filled < lp) {
+                    const int16_t *bg = s_cmd_infer_snapshot + quiet_chunks[q_step % quiet_count] * STREAM_CHUNK_SAMPLES;
+                    int n = lp - filled;
+                    if (n > STREAM_CHUNK_SAMPLES) n = STREAM_CHUNK_SAMPLES;
+                    bool reverse = ((q_step & 1) == 1);
+                    for (int idx = 0; idx < n; ++idx) {
+                        s_cmd_infer_centered_buf[filled + idx] = bg[reverse ? (STREAM_CHUNK_SAMPLES - 1 - idx) : idx];
+                    }
+                    filled += n;
+                    ++q_step;
+                }
+            } else {
+                memset(s_cmd_infer_centered_buf, 0, (size_t)lp * sizeof(int16_t));
+            }
+            memcpy(s_cmd_infer_centered_buf + lp, s_cmd_infer_snapshot,
+                   (size_t)(EI_COMMAND_WINDOW_SAMPLES - lp) * sizeof(int16_t));
+
+            slice_ptrs[0] = s_cmd_infer_centered_buf;
+            slice_offsets[0] = -lp;
+            slice_pads[0] = lp;
+            slice_ptrs[1] = s_cmd_infer_snapshot;
+            slice_offsets[1] = 0;
+            slice_ptrs[2] = s_cmd_infer_snapshot + 1920;
+            slice_offsets[2] = 1920;
+            count = 3;
+        } else {
+            int s1 = desired_offset < 0 ? 0 : (desired_offset > MAX_OFFSET ? MAX_OFFSET : desired_offset);
+            int s2 = (s1 <= MAX_OFFSET / 2) ? (s1 + 1920) : (s1 - 1920);
+            if (s2 < 0) s2 = 0;
+            if (s2 > MAX_OFFSET) s2 = MAX_OFFSET;
+            int s3 = (s1 >= 1920) ? (s1 - 1920) : (s1 + 3840);
+            if (s3 < 0) s3 = 0;
+            if (s3 > MAX_OFFSET) s3 = MAX_OFFSET;
+            if (s3 == s2) {
+                s3 = s1 + 1920;
+                if (s3 > MAX_OFFSET) s3 = MAX_OFFSET;
+            }
+            slice_ptrs[count] = s_cmd_infer_snapshot + s1;
+            slice_offsets[count++] = s1;
+            if (s2 != s1) {
+                slice_ptrs[count] = s_cmd_infer_snapshot + s2;
+                slice_offsets[count++] = s2;
+            }
+            if (s3 != s1 && s3 != s2) {
+                slice_ptrs[count] = s_cmd_infer_snapshot + s3;
+                slice_offsets[count++] = s3;
             }
         }
 
@@ -470,49 +594,28 @@ static void cmd_infer_task(void *arg) {
                 failed = true;
                 break;
             }
-            const int offset = slice_offsets[s];
-            // Keep the first view at 1.2 s. For confirmations only, reproduce
-            // the 1 s training cut with 200 ms of zeros if the last voiced
-            // frame plus 30 ms of release fits. Never overwrite captured PCM.
-            const int short_len = 16000;
-            const bool short_view = s > 0 && s_cmd_infer_centered_buf &&
-                                    voice_end + STREAM_CHUNK_SAMPLES / 2 <= offset + short_len;
-            const int real_len = short_view ? short_len : win;
-            const int pad = offset < 0 ? -offset : 0;
-            const int16_t *window = s_cmd_infer_snapshot + (offset + pad);
-            if (pad || short_view) {
-                if (pad) {
-                    const int16_t *bg = s_cmd_infer_snapshot + quiet * STREAM_CHUNK_SAMPLES;
-                    for (int i = 0; i < pad; ++i)
-                        s_cmd_infer_centered_buf[i] = bg[i % STREAM_CHUNK_SAMPLES];
-                }
-                memcpy(s_cmd_infer_centered_buf + pad, window, (real_len - pad) * sizeof(int16_t));
-                if (short_view)
-                    memset(s_cmd_infer_centered_buf + real_len, 0, (win - real_len) * sizeof(int16_t));
-                window = s_cmd_infer_centered_buf;
-            }
             if (s > 0) {
                 // Nhường CPU 10ms giữa các lát cắt để nuôi Watchdog IDLE1
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
             ei_command_result_t result;
-            ESP_LOGI(TAG, "[CMD_SLICE] %d/%d offset=%d left_pad=%d input_ms=%d",
-                     s + 1, count, offset, pad, real_len / 16);
-            if (!ei_command_classify(window, EI_COMMAND_WINDOW_SAMPLES, &result)) {
+            ESP_LOGI(TAG, "[CMD_SLICE] %d/%d offset=%d left_pad=%d",
+                     s + 1, count, slice_offsets[s], slice_pads[s]);
+            if (!ei_command_classify(slice_ptrs[s], EI_COMMAND_WINDOW_SAMPLES, &result)) {
                 failed = true;
                 break;
             }
             last_conf = result.confidence;
             last_lbl = result.label;
-            const bool complete = !pad && !short_view;
-            cmd_vote(&votes, &result, s, complete);
+            cmd_vote(&votes, &result, s);
             if (votes.conflict) {
                 ESP_LOGW(TAG, "[SLICE CONFLICT] %s vs %s -> cloud", votes.candidate, result.command);
                 break;
             }
-            if (votes.strong_matches >= 2) break;
+            if (votes.strong_agree >= 2) break;
         }
 
+        const bool late_speech = (last_speech >= CMD_CAPTURE_CHUNKS - 2);
         const char *accepted = !failed && cmd_confirmed(&votes) ? votes.label : NULL;
         if (accepted && is_command_device_enabled(accepted) && is_command_device_online(accepted)) {
             taskENTER_CRITICAL(&s_infer_mux);
@@ -543,7 +646,7 @@ static void cmd_infer_task(void *arg) {
             continue;
         }
 
-        // Nếu Model 2 khớp lệnh đơn gọn gàng (>= 65%) nhưng thiết bị chưa ghép nối hoặc đang Offline:
+        // Nếu Model 2 khớp lệnh đơn gọn gàng nhưng thiết bị chưa ghép nối hoặc đang Offline:
         // Không gửi raw audio lên Cloud (tránh STT nghe nhầm "bật đèn" thành "But then"), báo trực tiếp ngữ cảnh rõ ràng.
         if (accepted && !late_speech && speech_span_chunks <= 16) {
             cmd_infer_finalize_unmet_command(local_turn_id, accepted, votes.confidence,
@@ -1044,13 +1147,10 @@ static void audio_recording_task(void *arg) {
                         cmd_elapsed_from_onset += bytes_read / sizeof(int16_t);
                     }
 
-                    // Never make endpoint detection depend on a local PCM allocation.
-                    // A missing pre-roll also means the local command would lack its onset.
+                    // Đánh thức Model 2 bất đồng bộ ngay khi đủ 1.5s (24.000 mẫu) HOẶC chốt sớm
+                    // khi đã đủ 1.2s (19.200 mẫu) và im lặng 300ms (5 chunks), không kẹt chờ im lặng dài trong phòng ồn.
                     const bool local_ready = cmd_audio_buffer && s_preroll_buffer;
-                    const bool too_long = has_voice &&
-                        (cmd_elapsed_from_onset > CMD_LOCAL_SPEECH_SAMPLES ||
-                         local_samples >= EI_COMMAND_BUFFER_SAMPLES);
-                    if (!cmd_inference_dispatched && command_speech_started && (!local_ready || too_long)) {
+                    if (!cmd_inference_dispatched && command_speech_started && !local_ready) {
                         cmd_inference_dispatched = true;
                         taskENTER_CRITICAL(&s_infer_mux);
                         if (s_edge_state != AI_EDGE_STATE_COMMAND_LISTENING || s_edge_turn_id != listening_turn) {
@@ -1062,20 +1162,19 @@ static void audio_recording_task(void *arg) {
                         bool worker_busy = s_cmd_infer_busy;
                         streaming_counter = 0;
                         taskEXIT_CRITICAL(&s_infer_mux);
-                        ESP_LOGI(TAG, "[LOCAL_BYPASS] %s", local_ready ? "capture limit" : "local capture unavailable");
+                        ESP_LOGI(TAG, "[LOCAL_BYPASS] local capture unavailable");
                         if (!worker_busy) cmd_infer_finalize_cloud_turn(cloud_turn, false, NULL, 0.0f);
                         break;
                     }
-                    const bool command_complete =
-                        s_endpointer.silence_counter >= s_endpointer.silence_target;
+                    const bool early_cmd_ready = (local_samples >= EI_COMMAND_WINDOW_SAMPLES) &&
+                                                 (!has_voice && s_endpointer.silence_counter >= 5);
                     if (!cmd_inference_dispatched && command_speech_started &&
-                        command_complete) {
+                        (local_samples >= EI_COMMAND_BUFFER_SAMPLES || early_cmd_ready)) {
                         cmd_inference_dispatched = true;
-                        ESP_LOGI(TAG, "[CMD_ENDPOINT] captured_ms=%u onset_ms=%u silence_ms=%d",
+                        ESP_LOGI(TAG, "[CMD_DISPATCH] captured_ms=%u onset_ms=%u silence_ms=%d early=%d",
                                  (unsigned)(local_samples / 16), (unsigned)(cmd_elapsed_from_onset / 16),
-                                 s_endpointer.silence_counter * 60);
+                                 s_endpointer.silence_counter * 60, early_cmd_ready ? 1 : 0);
 
-                        const bool can_classify = local_ready && local_samples >= STREAM_CHUNK_SAMPLES;
                         bool infer_currently_busy = false;
                         taskENTER_CRITICAL(&s_infer_mux);
                         if (s_edge_state != AI_EDGE_STATE_COMMAND_LISTENING || s_edge_turn_id != listening_turn) {
@@ -1083,13 +1182,13 @@ static void audio_recording_task(void *arg) {
                             break;
                         }
                         infer_currently_busy = s_cmd_infer_busy;
-                        if (infer_currently_busy || !can_classify) {
-                            s_edge_state = AI_EDGE_STATE_AI_RESPONDING;
+                        if (infer_currently_busy) {
+                            s_edge_state = AI_EDGE_STATE_STREAMING_SPEECH;
                             streaming_counter = 0;
                         }
                         taskEXIT_CRITICAL(&s_infer_mux);
 
-                        if (!infer_currently_busy && can_classify) {
+                        if (!infer_currently_busy) {
                             memset(s_cmd_infer_snapshot, 0, EI_COMMAND_BUFFER_SAMPLES * sizeof(int16_t));
                             memcpy(s_cmd_infer_snapshot, cmd_audio_buffer, local_samples * sizeof(int16_t));
                             taskENTER_CRITICAL(&s_infer_mux);
@@ -1102,12 +1201,15 @@ static void audio_recording_task(void *arg) {
                             s_cmd_infer_turn_id = s_edge_turn_id;
                             s_cmd_infer_noise_floor = (int)s_endpointer.noise_floor_ema;
                             s_cmd_infer_busy = true;
-                            s_edge_state = AI_EDGE_STATE_AI_RESPONDING;
+                            s_edge_state = AI_EDGE_STATE_STREAMING_SPEECH;
                             streaming_counter = 0;
                             taskEXIT_CRITICAL(&s_infer_mux);
                             xTaskNotify(s_cmd_infer_task_handle, CMD_INFER_EVT_START, eSetBits);
-                        } else if (!infer_currently_busy) {
-                            cmd_infer_finalize_cloud_turn(listening_turn, false, NULL, 0.0f);
+                        } else {
+                            ESP_LOGW(TAG, ">>> [MODEL 2 BUSY GUARD] cmd_infer_task đang bận -> Chuyển thẳng Cloud Stream! <<<");
+                            if (sys_core_is_wifi_connected() && s_turn_cloud_attached) {
+                                ai_cloud_commit_turn();
+                            }
                         }
                         break;
                     }
