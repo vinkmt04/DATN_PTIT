@@ -132,34 +132,48 @@ struct WakeRun {
     WakeHistory history{};
     WakeFloor floor{};
     uint8_t quiet_bins{}, assist_left{};
+    int background_rms{15}, run_peak{};
 
     // WebRTC only. Arm after 500 ms at the quiet floor. A continuous
     // background cannot keep renewing the gain during a voice run.
     constexpr int vad_gain(int rms) {
         constexpr int baseline = 3, maximum = 6;
         constexpr unsigned arm_bins = 8;
-        if (rms <= 24) {
+        // Use the previous slice's floor. Never arm on a loud background.
+        int quiet_limit = background_rms * 5 / 4;
+        if (quiet_limit < 24) quiet_limit = 24;
+        if (quiet_limit > 48) quiet_limit = 48;
+        if (rms <= quiet_limit) {
             if (quiet_bins < arm_bins) ++quiet_bins;
         } else {
             quiet_bins = 0;
         }
         if (quiet_bins == arm_bins) assist_left = EI_WAKEWORD_WINDOW_SUBFRAMES + 1;
         else if (assist_left) --assist_left;
-        if (!assist_left || rms < 36) return baseline;
+        if (!assist_left || rms < 36 || rms < background_rms * 145 / 100 + 12) return baseline;
         // Aim for RMS 600 on weak frames. Never attenuate normal speech.
         const int gain = 600 / rms;
         return gain < baseline ? baseline : (gain > maximum ? maximum : gain);
     }
 
-    constexpr uint16_t feed(bool vad, int rms, int ambient) {
+    constexpr uint16_t feed(bool vad, int rms, int ambient, bool trim_tail = false) {
         const int background = floor.update(rms, ambient);
+        background_rms = background;
         const int start = background * 165 / 100 + 12;
         // A weak tail can sustain voice for one frame, never indefinitely.
-        const int gate = count && !quiet && !weak_tail ? background * 145 / 100 + 10 : start;
+        int gate = count && !quiet && !weak_tail ? background * 145 / 100 + 10 : start;
+        // After a word-length run, discount reverberation using the same
+        // -20 dB boundary as energy_span, capped by fading's noise limit.
+        if (trim_tail && count) {
+            const int ceiling = background * 4 + 24;
+            const int tail = run_peak / 10 < ceiling ? run_peak / 10 : ceiling;
+            if (tail > gate) gate = tail;
+        }
         const bool active = vad && rms >= gate;
         if (active && !count) context = history.classify(quiet, ambient);
         history.push(rms, vad, active);
         if (active) {
+            if (!count || rms > run_peak) run_peak = rms;
             weak_tail = rms < start;
             quiet = 0;
             if (count < UINT16_MAX) ++count;
