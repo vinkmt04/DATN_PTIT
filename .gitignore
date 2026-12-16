@@ -4,3 +4,6 @@ report_assets/
 i2s_example/i2s_recorder_test/
 .build_thesis/
 DATN_MD6_local.pdf
+Gateway_DATN/components/thread_gateway/include/esp_ot_custom_config.h
+Gateway_DATN/dependencies.lock
+Gateway_DATN/sdkconfig.defaults

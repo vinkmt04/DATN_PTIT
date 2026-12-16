@@ -250,7 +250,7 @@ static void dispatch_local_mesh_command(const char *cmd_label) {
 }
 
 // Chốt lượt lên Cloud hoặc dọn dẹp Offline nguyên tử trong cùng 1 critical section với s_cmd_infer_busy = false
-static void cmd_infer_finalize_cloud_turn(uint32_t local_turn_id, bool log_hybrid, const char *last_lbl, float last_conf) {
+static void cmd_infer_finalize_cloud_turn(uint32_t local_turn_id, const char *reason) {
     bool wifi_ok = sys_core_is_wifi_connected();
     bool is_valid_turn = false;
     bool can_commit = false;
@@ -279,10 +279,8 @@ static void cmd_infer_finalize_cloud_turn(uint32_t local_turn_id, bool log_hybri
         return;
     }
 
-    if (log_hybrid) {
-        ESP_LOGI(TAG, ">>> [HYBRID ROUTING (ASYNC)] Model 2 không khớp / Offline ('%s': %.1f%%) -> Commit buffer sang Gemini Live! <<<",
-                 last_lbl ? last_lbl : "none", last_conf * 100.0f);
-    }
+    ESP_LOGI(TAG, "[HYBRID ROUTING] local=skipped reason=%s route=%s",
+             reason, can_commit ? "Gemini Live" : "offline");
 
     if (can_commit) {
         if (need_end_turn) ai_cloud_end_turn_buffered_auto();
@@ -341,44 +339,64 @@ static void cmd_infer_finalize_unmet_command(uint32_t local_turn_id, const char 
     }
 }
 
-// Đồng thuận đa lát cắt cho Model 2:
-// Chỉ tính phiếu (và xung đột) khi một lệnh thực sự chiếm đa số (>= 50%) trên lát cắt đó;
-// yêu cầu tối thiểu 2 lát cùng ủng hộ 1 lệnh, đỉnh >= 85%, trung bình >= 75%.
-typedef struct {
-    const char *label;
-    const char *candidate;
-    int best_slice;
-    int agree;
-    int strong_agree;
-    float confidence;
-    float sum_conf;
-    bool conflict;
-} cmd_votes_t;
+// Hai cửa sổ 1,2 s cùng chứa trọn vùng tiếng nói. Chỉ bù trái khi thiếu nền
+// trước lệnh, không đọc quá phần âm thanh đã thu hoặc nhân đôi một lát.
+static bool cmd_window_offsets(const int *rms, int chunks, int threshold, int first,
+                               int last, bool can_pad, int offsets[2]) {
+    if (first < 0 || last < first || last >= chunks) return false;
+    const int step = STREAM_CHUNK_SAMPLES;
+    const int win = EI_COMMAND_WINDOW_SAMPLES;
+    int lo = (last + 1) * step - win;
+    int hi = chunks * step - win;
+    if (hi > first * step) hi = first * step;
+    if (!can_pad && lo < 0) lo = 0;
+    if (hi - lo < step) return false;
 
-static void cmd_vote(cmd_votes_t *v, const ei_command_result_t *r, int slice) {
-    if (v->conflict) return;
-    if (r->command && r->command_score >= 0.50f) {
-        if (v->candidate && strcmp(v->candidate, r->command) != 0) {
-            v->conflict = true;
-            return;
-        }
-        v->candidate = r->command;
-        ++v->agree;
-        v->sum_conf += r->command_score;
-        if (r->matched && r->confidence >= 0.85f) {
-            ++v->strong_agree;
-        }
-        if (r->matched && r->confidence > v->confidence) {
-            v->confidence = r->confidence;
-            v->label = r->label;
-            v->best_slice = slice;
+    // Ưu tiên 60 ms đệm hai đầu khi đủ chỗ, giữ hai góc nhìn cách nhau 120 ms.
+    const int gap = hi - lo >= 2 * step ? 2 * step : step;
+    if (hi - lo >= gap + 2 * step) {
+        lo += step;
+        if (hi > (first - 1) * step) hi = (first - 1) * step;
+    }
+    int64_t weighted = 0, total = 0;
+    for (int k = first; k <= last; ++k) {
+        const int w = rms[k] - threshold;
+        if (w > 0) {
+            weighted += (int64_t)w * (k * step + step / 2);
+            total += w;
         }
     }
+    const int center = total ? (int)(weighted / total) : (first + last + 1) * step / 2;
+    int start = center - (win + gap) / 2;
+    if (start < lo) start = lo;
+    if (start > hi - gap) start = hi - gap;
+    offsets[0] = start;
+    offsets[1] = start + gap;
+    return true;
 }
 
-static bool cmd_confirmed(const cmd_votes_t *v) {
-    if (v->conflict || !v->label || v->agree < 2) return false;
-    return v->confidence >= 0.85f && (v->sum_conf / (float)v->agree) >= 0.75f;
+static void cmd_pad_left(int16_t *dst, const int16_t *src, int pad, const int *quiet, int n) {
+    if (!n) {
+        memset(dst, 0, pad * sizeof(*dst));
+    } else {
+        for (int i = 0; i < pad; ++i) {
+            const int block = i / STREAM_CHUNK_SAMPLES;
+            const int pos = i % STREAM_CHUNK_SAMPLES;
+            const int idx = (block & 1) ? STREAM_CHUNK_SAMPLES - 1 - pos : pos;
+            dst[i] = src[quiet[block % n] * STREAM_CHUNK_SAMPLES + idx];
+        }
+    }
+    memcpy(dst + pad, src, (EI_COMMAND_WINDOW_SAMPLES - pad) * sizeof(*dst));
+}
+
+// Hai lát chồng lấn: không dùng điểm cao của một lát để bù cho lát còn yếu.
+static const char *cmd_confirmed(const ei_command_result_t pair[2]) {
+    const float min_score = 0.85f;
+    for (int i = 0; i < 2; ++i) {
+        if (!pair[i].matched || !pair[i].label || !(pair[i].confidence >= min_score))
+            return NULL;
+    }
+    return strcmp(pair[0].label, pair[1].label) == 0 ? pair[0].label : NULL;
 }
 
 static void cmd_infer_task(void *arg) {
@@ -430,16 +448,13 @@ static void cmd_infer_task(void *arg) {
 
         int first_speech = -1, last_speech = -1;
         int b_first = -1, b_last = -1;
-        int tail_active = 0, sil_gap = 0, b_sil_gap = 0;
-        bool main_closed = false, b_closed = false;
+        int tail_active = 0, sil_gap = 0;
+        bool main_closed = false;
 
         for (int k = 0; k < num_chunks; ++k) {
             if (chunk_rms[k] >= boundary_thresh) {
                 if (b_first < 0) b_first = k;
-                if (!b_closed) b_last = k;
-                b_sil_gap = 0;
-            } else if (b_first >= 0 && ++b_sil_gap >= 3) {
-                b_closed = true;
+                b_last = k; // Giữ cả âm tiết sau khoảng nghỉ giữa hai từ.
             }
 
             if (chunk_rms[k] >= user_voice_thresh) {
@@ -464,124 +479,30 @@ static void cmd_infer_task(void *arg) {
         if (is_continuous_long_speech) {
             ESP_LOGI(TAG, ">>> [CONTINUOUS SPEECH (ASYNC)] Câu nói dài/liên tục (Span:%d, Tail:%d) -> Chuyển thẳng sang Gemini Live! <<<",
                      speech_span_chunks, tail_active);
-            cmd_infer_finalize_cloud_turn(local_turn_id, false, NULL, 0.0f);
+            cmd_infer_finalize_cloud_turn(local_turn_id, "continuous_speech");
             continue;
         }
 
-        // Bước 2: Thu thập các chunk nền yên tĩnh để bù biên tự nhiên (Right-Pad & Left-Pad)
+        int offsets[2];
+        if (!cmd_window_offsets(chunk_rms, num_chunks, boundary_thresh, b_first, b_last,
+                                s_cmd_infer_centered_buf != NULL, offsets)) {
+            cmd_infer_finalize_cloud_turn(local_turn_id, "no_complete_pair");
+            continue;
+        }
+
+        // Dùng nền yên tĩnh ngoài vùng lệnh để bù trái, không lặp lại âm tiết.
         int quiet_chunks[CMD_CAPTURE_CHUNKS];
         int quiet_count = 0;
         int quiet_limit = ambient_noise * 2 + 25;
         if (quiet_limit < 70) quiet_limit = 70;
-        for (int k = 0; k < num_chunks && quiet_count < CMD_CAPTURE_CHUNKS; ++k) {
-            if (chunk_rms[k] <= quiet_limit) quiet_chunks[quiet_count++] = k;
+        for (int k = 0; k < num_chunks; ++k) {
+            if ((k < b_first || k > b_last) && chunk_rms[k] <= quiet_limit)
+                quiet_chunks[quiet_count++] = k;
         }
 
-        if (raw_samples < EI_COMMAND_BUFFER_SAMPLES && num_chunks > 0) {
-            size_t pad_pos = raw_samples;
-            int q_step = 0;
-            while (pad_pos < EI_COMMAND_BUFFER_SAMPLES) {
-                int qk = quiet_count > 0 ? quiet_chunks[q_step % quiet_count] : (num_chunks - 1);
-                const int16_t *bg = s_cmd_infer_snapshot + qk * STREAM_CHUNK_SAMPLES;
-                size_t to_copy = EI_COMMAND_BUFFER_SAMPLES - pad_pos;
-                if (to_copy > STREAM_CHUNK_SAMPLES) to_copy = STREAM_CHUNK_SAMPLES;
-                bool reverse = ((q_step & 1) == 1);
-                for (size_t idx = 0; idx < to_copy; ++idx) {
-                    size_t src_idx = reverse ? (STREAM_CHUNK_SAMPLES - 1 - idx) : idx;
-                    s_cmd_infer_snapshot[pad_pos + idx] = bg[src_idx];
-                }
-                pad_pos += to_copy;
-                ++q_step;
-            }
-        }
-
-        // Bước 3: Căn tâm bằng Trọng tâm năng lượng (Energy-Weighted Centroid) và tạo 3 lát cắt lệch ±120ms
-        int c_first = (b_first >= 0 && b_last >= b_first) ? b_first : first_speech;
-        int c_last = (b_first >= 0 && b_last >= b_first) ? b_last : last_speech;
-        int speech_center = 4800 + (EI_COMMAND_WINDOW_SAMPLES / 2);
-        if (c_first >= 0 && c_last >= c_first) {
-            int64_t ws = 0, tw = 0;
-            for (int k = c_first; k <= c_last; ++k) {
-                if (chunk_rms[k] >= boundary_thresh) {
-                    int w = chunk_rms[k] - boundary_thresh;
-                    if (w > 0) {
-                        ws += (int64_t)w * (k * STREAM_CHUNK_SAMPLES + STREAM_CHUNK_SAMPLES / 2);
-                        tw += w;
-                    }
-                }
-            }
-            if (tw > 0) {
-                speech_center = (int)(ws / tw);
-            } else {
-                speech_center = ((c_first * STREAM_CHUNK_SAMPLES) + ((c_last + 1) * STREAM_CHUNK_SAMPLES)) / 2;
-            }
-        }
-
-        const int MAX_OFFSET = EI_COMMAND_BUFFER_SAMPLES - EI_COMMAND_WINDOW_SAMPLES; // 4800
-        int desired_offset = speech_center - (EI_COMMAND_WINDOW_SAMPLES / 2);
-        const int16_t *slice_ptrs[3] = {NULL, NULL, NULL};
-        int slice_offsets[3] = {0, 0, 0};
-        int slice_pads[3] = {0, 0, 0};
-        int count = 0;
-
-        if (desired_offset < 0 && s_cmd_infer_centered_buf) {
-            int lp = -desired_offset;
-            if (lp > 2400) lp = 2400;
-            if (quiet_count > 0) {
-                int filled = 0, q_step = 0;
-                while (filled < lp) {
-                    const int16_t *bg = s_cmd_infer_snapshot + quiet_chunks[q_step % quiet_count] * STREAM_CHUNK_SAMPLES;
-                    int n = lp - filled;
-                    if (n > STREAM_CHUNK_SAMPLES) n = STREAM_CHUNK_SAMPLES;
-                    bool reverse = ((q_step & 1) == 1);
-                    for (int idx = 0; idx < n; ++idx) {
-                        s_cmd_infer_centered_buf[filled + idx] = bg[reverse ? (STREAM_CHUNK_SAMPLES - 1 - idx) : idx];
-                    }
-                    filled += n;
-                    ++q_step;
-                }
-            } else {
-                memset(s_cmd_infer_centered_buf, 0, (size_t)lp * sizeof(int16_t));
-            }
-            memcpy(s_cmd_infer_centered_buf + lp, s_cmd_infer_snapshot,
-                   (size_t)(EI_COMMAND_WINDOW_SAMPLES - lp) * sizeof(int16_t));
-
-            slice_ptrs[0] = s_cmd_infer_centered_buf;
-            slice_offsets[0] = -lp;
-            slice_pads[0] = lp;
-            slice_ptrs[1] = s_cmd_infer_snapshot;
-            slice_offsets[1] = 0;
-            slice_ptrs[2] = s_cmd_infer_snapshot + 1920;
-            slice_offsets[2] = 1920;
-            count = 3;
-        } else {
-            int s1 = desired_offset < 0 ? 0 : (desired_offset > MAX_OFFSET ? MAX_OFFSET : desired_offset);
-            int s2 = (s1 <= MAX_OFFSET / 2) ? (s1 + 1920) : (s1 - 1920);
-            if (s2 < 0) s2 = 0;
-            if (s2 > MAX_OFFSET) s2 = MAX_OFFSET;
-            int s3 = (s1 >= 1920) ? (s1 - 1920) : (s1 + 3840);
-            if (s3 < 0) s3 = 0;
-            if (s3 > MAX_OFFSET) s3 = MAX_OFFSET;
-            if (s3 == s2) {
-                s3 = s1 + 1920;
-                if (s3 > MAX_OFFSET) s3 = MAX_OFFSET;
-            }
-            slice_ptrs[count] = s_cmd_infer_snapshot + s1;
-            slice_offsets[count++] = s1;
-            if (s2 != s1) {
-                slice_ptrs[count] = s_cmd_infer_snapshot + s2;
-                slice_offsets[count++] = s2;
-            }
-            if (s3 != s1 && s3 != s2) {
-                slice_ptrs[count] = s_cmd_infer_snapshot + s3;
-                slice_offsets[count++] = s3;
-            }
-        }
-
-        cmd_votes_t votes = {0};
+        const int count = 2;
+        ei_command_result_t pair[2] = {0};
         bool failed = false;
-        float last_conf = 0.0f;
-        const char *last_lbl = "unknown";
         int64_t infer_start_us = esp_timer_get_time();
 
         for (int s = 0; s < count; s++) {
@@ -598,25 +519,28 @@ static void cmd_infer_task(void *arg) {
                 // Nhường CPU 10ms giữa các lát cắt để nuôi Watchdog IDLE1
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
-            ei_command_result_t result;
-            ESP_LOGI(TAG, "[CMD_SLICE] %d/%d offset=%d left_pad=%d",
-                     s + 1, count, slice_offsets[s], slice_pads[s]);
-            if (!ei_command_classify(slice_ptrs[s], EI_COMMAND_WINDOW_SAMPLES, &result)) {
+            const int offset = offsets[s];
+            const int pad = offset < 0 ? -offset : 0;
+            const int16_t *slice = s_cmd_infer_snapshot;
+            if (pad > 0) {
+                cmd_pad_left(s_cmd_infer_centered_buf, slice, pad, quiet_chunks, quiet_count);
+                slice = s_cmd_infer_centered_buf;
+            } else {
+                slice += offset;
+            }
+            ESP_LOGI(TAG, "[CMD_SLICE] %d/%d offset=%d left_pad=%d speech_ms=[%d,%d)",
+                     s + 1, count, offset, pad, b_first * 60, (b_last + 1) * 60);
+            if (!ei_command_classify(slice, EI_COMMAND_WINDOW_SAMPLES, &pair[s])) {
                 failed = true;
                 break;
             }
-            last_conf = result.confidence;
-            last_lbl = result.label;
-            cmd_vote(&votes, &result, s);
-            if (votes.conflict) {
-                ESP_LOGW(TAG, "[SLICE CONFLICT] %s vs %s -> cloud", votes.candidate, result.command);
-                break;
-            }
-            if (votes.strong_agree >= 2) break;
         }
 
         const bool late_speech = (last_speech >= CMD_CAPTURE_CHUNKS - 2);
-        const char *accepted = !failed && cmd_confirmed(&votes) ? votes.label : NULL;
+        const char *accepted = failed ? NULL : cmd_confirmed(pair);
+        const bool conflict = !failed && pair[0].command && pair[1].command &&
+                              pair[0].command_score >= 0.50f && pair[1].command_score >= 0.50f &&
+                              strcmp(pair[0].command, pair[1].command) != 0;
         if (accepted && is_command_device_enabled(accepted) && is_command_device_online(accepted)) {
             taskENTER_CRITICAL(&s_infer_mux);
             bool is_valid_match = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
@@ -633,8 +557,8 @@ static void cmd_infer_task(void *arg) {
             if (is_valid_match) {
                 uint32_t infer_ms = (uint32_t)((esp_timer_get_time() - infer_start_us) / 1000);
                 ESP_LOGW(TAG, "==================================================");
-                ESP_LOGW(TAG, ">>> [LOCAL COMMAND SUCCESS - SLICE %d/%d (ASYNC)]: '%s' (Confidence: %.1f%%, %lums) <<<",
-                         votes.best_slice + 1, count, accepted, votes.confidence * 100.0f, (unsigned long)infer_ms);
+                ESP_LOGW(TAG, ">>> [LOCAL COMMAND SUCCESS] '%s' (%.1f%% / %.1f%%, %lums) <<<",
+                         accepted, pair[0].confidence * 100.0f, pair[1].confidence * 100.0f, (unsigned long)infer_ms);
                 ESP_LOGW(TAG, "==================================================");
                 dispatch_local_mesh_command(accepted);
                 ui_display_notify_command_executed(accepted, (int)infer_ms);
@@ -649,13 +573,16 @@ static void cmd_infer_task(void *arg) {
         // Nếu Model 2 khớp lệnh đơn gọn gàng nhưng thiết bị chưa ghép nối hoặc đang Offline:
         // Không gửi raw audio lên Cloud (tránh STT nghe nhầm "bật đèn" thành "But then"), báo trực tiếp ngữ cảnh rõ ràng.
         if (accepted && !late_speech && speech_span_chunks <= 16) {
-            cmd_infer_finalize_unmet_command(local_turn_id, accepted, votes.confidence,
+            cmd_infer_finalize_unmet_command(local_turn_id, accepted, fminf(pair[0].confidence, pair[1].confidence),
                                              is_command_device_enabled(accepted));
             continue;
         }
 
         // Các trường hợp câu hỏi mở / câu ghép nhiều lệnh -> Commit buffer audio sang Google Live API
-        cmd_infer_finalize_cloud_turn(local_turn_id, true, last_lbl, last_conf);
+        const char *reason = failed ? "inference_failed" :
+                             conflict ? "conflict" :
+                             accepted ? "device_unavailable" : "insufficient_consensus";
+        cmd_infer_finalize_cloud_turn(local_turn_id, reason);
     }
 }
 
@@ -1163,7 +1090,7 @@ static void audio_recording_task(void *arg) {
                         streaming_counter = 0;
                         taskEXIT_CRITICAL(&s_infer_mux);
                         ESP_LOGI(TAG, "[LOCAL_BYPASS] local capture unavailable");
-                        if (!worker_busy) cmd_infer_finalize_cloud_turn(cloud_turn, false, NULL, 0.0f);
+                        if (!worker_busy) cmd_infer_finalize_cloud_turn(cloud_turn, "capture_unavailable");
                         break;
                     }
                     const bool early_cmd_ready = (local_samples >= EI_COMMAND_WINDOW_SAMPLES) &&
