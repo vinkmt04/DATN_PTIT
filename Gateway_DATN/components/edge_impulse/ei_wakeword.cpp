@@ -245,6 +245,11 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     memmove(&s_subframes[0], &s_subframes[4], (EI_WAKEWORD_HISTORY_SUBFRAMES - 4) * sizeof(ww_subframe_t));
 
     s_subframes_seen += 4;
+    // A clean first view can locate a fading tail before the onset rolls out.
+    const bool verify_tail = s_evidence.view_count == 1 && !s_evidence.negatives &&
+                             s_evidence.context == WakeContext::Quiet &&
+                             s_evidence.scores.cherry >= WakeEvidence::early_mean &&
+                             s_evidence.scores.similar <= WakeEvidence::early_similarity;
     for (int sub = 0; sub < 4; sub++) {
         const int16_t *sub_ptr = &audio_chunk[sub * EI_WAKEWORD_SUBFRAME_SAMPLES];
         int16_t sub_rms = 0;
@@ -253,9 +258,11 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 
         const bool vad = (sub_webrtc_mask & (1U << sub)) != 0;
         const bool trim_tail = s_voice_run.count >= WakeEvidence::min_word_span &&
-                               s_evidence.best_pair >= WakeEvidence::strong &&
+                               (verify_tail || s_evidence.best_pair >= WakeEvidence::strong) &&
                                !s_evidence.negatives;
         const auto run = s_voice_run.feed(vad, sub_rms, ambient_rms, trim_tail);
+        if (verify_tail && s_voice_run.trimmed >= WakeHistory::pause)
+            s_evidence.require_pair = true;
         const int dst_idx = EI_WAKEWORD_HISTORY_SUBFRAMES - 4 + sub;
         s_subframes[dst_idx] = {sub_peak, run, s_voice_run.context};
     }

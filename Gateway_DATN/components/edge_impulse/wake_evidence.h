@@ -128,6 +128,7 @@ struct WakeRun {
     uint16_t count{};
     unsigned quiet{};
     bool weak_tail{};
+    uint8_t trimmed{};
     WakeContext context{};
     WakeHistory history{};
     WakeFloor floor{};
@@ -159,20 +160,26 @@ struct WakeRun {
     constexpr uint16_t feed(bool vad, int rms, int ambient, bool trim_tail = false) {
         const int background = floor.update(rms, ambient);
         background_rms = background;
+        // Keep soft syllables of an existing quiet-room run above the hold
+        // gate until normal speech reaches the VAD target (RMS 600 at x3).
+        const bool weak_voice = count && context == WakeContext::Quiet &&
+                                background <= 38 && run_peak < 200;
         const int start = background * 165 / 100 + 12;
-        // A weak tail can sustain voice for one frame, never indefinitely.
-        int gate = count && !quiet && !weak_tail ? background * 145 / 100 + 10 : start;
+        const int hold = background * 145 / 100 + 10;
+        int gate = weak_voice || (count && !quiet && !weak_tail) ? hold : start;
         // After a word-length run, discount reverberation using the same
         // -20 dB boundary as energy_span, capped by fading's noise limit.
         if (trim_tail && count) {
             const int ceiling = background * 4 + 24;
             const int tail = run_peak / 10 < ceiling ? run_peak / 10 : ceiling;
+            if (vad && rms >= gate && rms < tail) ++trimmed;
             if (tail > gate) gate = tail;
         }
         const bool active = vad && rms >= gate;
         if (active && !count) context = history.classify(quiet, ambient);
         history.push(rms, vad, active);
         if (active) {
+            trimmed = 0;
             if (!count || rms > run_peak) run_peak = rms;
             weak_tail = rms < start;
             quiet = 0;
@@ -187,6 +194,7 @@ struct WakeRun {
 
 struct WakeEvidence {
     float peak{}, best_pair{}, strong_pair{};
+    bool require_pair{};
     WakeDecision decision{};
     // Cache the exact last inference, separately from the representative vote.
     WakeScores scores{};
@@ -526,7 +534,8 @@ struct WakeEvidence {
         }
 
         close_support = endpoint_support(end);
-        const float complete = complete_score(end);
+        // A pause inferred entirely from echo cannot verify its own anchor.
+        const float complete = require_pair ? 0 : complete_score(end);
         if (complete > close_support) close_support = complete;
         if (end.faded && suffix_score > close_support) close_support = suffix_score;
         if (context == WakeContext::Conversation) {
