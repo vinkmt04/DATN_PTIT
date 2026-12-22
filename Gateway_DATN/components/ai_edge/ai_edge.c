@@ -339,12 +339,9 @@ static void cmd_infer_finalize_unmet_command(uint32_t local_turn_id, const char 
     }
 }
 
-// Hai cửa sổ 1,2 s chứa trọn vùng tiếng nói [first..last] (không ép trượt khi câu dài quá 1,2 s),
-// đặt đối xứng sát quanh tâm năng lượng (cách nhau 1 bước = 60 ms -> ±30 ms quanh tâm, tránh đẩy
-// một cửa sổ ra biên ±120 ms nơi CNN sụt độ tin cậy), giữ tối thiểu 2 chunks (120 ms) đệm trước first
-// để bảo toàn phụ âm vô thanh đầu từ ("tắt", "bật").
-static bool cmd_window_offsets(const int *rms, int chunks, int threshold, int first,
-                               int last, bool can_pad, int offsets[2]) {
+// Căn theo hai biên tiếng nói để âm tiết lớn không kéo lệch cửa sổ.
+// Giữ khoảng đệm đầu câu khi có thể và đủ chỗ trượt ít nhất một chunk.
+static bool cmd_window_offsets(int chunks, int first, int last, bool can_pad, int offsets[2]) {
     if (first < 0 || last < first || last >= chunks) return false;
     const int step = STREAM_CHUNK_SAMPLES;
     const int win = EI_COMMAND_WINDOW_SAMPLES;
@@ -360,18 +357,9 @@ static bool cmd_window_offsets(const int *rms, int chunks, int threshold, int fi
     if (tail_need > lo) lo = tail_need;
     if (hi - lo < step) return false;
 
-    int64_t weighted = 0, total = 0;
-    for (int k = first; k <= last; ++k) {
-        const int w = rms[k] - threshold;
-        if (w > 0) {
-            weighted += (int64_t)w * (k * step + step / 2);
-            total += w;
-        }
-    }
-    const int center = total ? (int)(weighted / total) : ((first + last + 1) * step / 2);
-    const int desired = center - (win / 2);
-
-    const int gap = step;
+    const int center = (first + last + 1) * step / 2;
+    const int desired = center - win / 2;
+    const int gap = 2 * step / 3;  // 40 ms
     int start = desired - (gap / 2);
     if (start < lo) start = lo;
     if (start > hi - gap) start = hi - gap;
@@ -394,20 +382,21 @@ static void cmd_pad_left(int16_t *dst, const int16_t *src, int pad, const int *q
     memcpy(dst + pad, src, (EI_COMMAND_WINDOW_SAMPLES - pad) * sizeof(*dst));
 }
 
-// Luật chốt 2 cửa sổ tối ưu đã kiểm định A/B (Asymmetric Pair + Ultra-Strict Single, chống đảo lệnh):
-// - Chặn cứng khi 2 cửa sổ nghiêng về 2 lệnh khác nhau (>= 35%).
-// - TH1 (Đồng thuận 2 cửa sổ): Cả 2 cùng khớp 1 lệnh, mỗi cửa cách biệt lệnh nhì >= 25%, và
-//        (mỗi cửa >= 65% & trung bình >= 78%) HOẶC (1 cửa >= 88% & cửa kia >= 55%).
-// - TH2 (1 cửa cực chắc): 1 cửa >= 94% (cách unknown/noise >= 30%, lệnh phụ < 15%) và cửa còn lại
-//        không có lệnh đối nghịch >= 25% đồng thời vẫn giữ >= 35% cho cùng lệnh (unknown < 80%).
-static const char *cmd_confirmed(const ei_command_result_t pair[2], bool *out_conflict) {
-    if (out_conflict) *out_conflict = false;
+// Chỉ báo conflict khi hai cửa sổ chọn hai lệnh khác nhau.
+static const char *cmd_confirmed(const ei_command_result_t pair[2], const char **reason) {
+    *reason = "insufficient_consensus";
     const ei_command_result_t *a = &pair[0];
     const ei_command_result_t *b = &pair[1];
 
     if (a->command && b->command && strcmp(a->command, b->command) != 0 &&
         a->command_score >= 0.35f && b->command_score >= 0.35f) {
-        if (out_conflict) *out_conflict = true;
+        *reason = "conflict";
+        return NULL;
+    }
+
+    // Hai cửa sổ chồng lấn mạnh. Từ chối nếu điểm lệnh thứ hai trung bình >= 20%.
+    if ((a->runner_up_cmd_score + b->runner_up_cmd_score) * 0.5f >= 0.20f) {
+        *reason = "ambiguous_commands";
         return NULL;
     }
 
@@ -424,25 +413,19 @@ static const char *cmd_confirmed(const ei_command_result_t pair[2], bool *out_co
         }
     }
 
-    for (int i = 0; i < 2; ++i) {
-        const ei_command_result_t *hi = &pair[i];
-        const ei_command_result_t *lo = &pair[1 - i];
-        if (!hi->matched || !hi->label || hi->confidence < 0.94f) continue;
-        if ((hi->confidence - hi->unknown_score) < 0.30f || (hi->confidence - hi->noise_score) < 0.30f) continue;
-        if (hi->runner_up_cmd_score >= 0.15f) continue;
-
-        const bool lo_same_top_cmd = (lo->command && strcmp(lo->command, hi->label) == 0);
-        const float lo_other_cmd = lo_same_top_cmd ? lo->runner_up_cmd_score : lo->command_score;
-        if (lo_other_cmd >= 0.25f) {
-            if (out_conflict) *out_conflict = true;
-            return NULL;
-        }
-        const float lo_same_score = lo_same_top_cmd ? lo->command_score : 0.0f;
-        if (lo_same_score >= 0.35f && lo->unknown_score < 0.80f) {
-            return hi->label;
-        }
+    // A strong match still needs the same command in the other window.
+    // Compare its lead over the competing command, not the competitor alone.
+    const ei_command_result_t *hi = a->confidence >= b->confidence ? a : b;
+    const ei_command_result_t *lo = hi == a ? b : a;
+    if (!hi->matched || hi->confidence < 0.94f || !hi->label || !lo->command ||
+        strcmp(hi->label, lo->command) != 0 || lo->command_score < 0.35f) {
+        return NULL;
     }
-    return NULL;
+    if (lo->command_score - lo->runner_up_cmd_score < 0.15f) {
+        *reason = "ambiguous_commands";
+        return NULL;
+    }
+    return hi->label;
 }
 
 static void cmd_infer_task(void *arg) {
@@ -569,7 +552,7 @@ static void cmd_infer_task(void *arg) {
         }
 
         int offsets[2];
-        if (!cmd_window_offsets(chunk_rms, num_chunks, boundary_thresh, b_first, b_last,
+        if (!cmd_window_offsets(num_chunks, b_first, b_last,
                                 s_cmd_infer_centered_buf != NULL, offsets)) {
             cmd_infer_finalize_cloud_turn(local_turn_id, "no_complete_pair");
             continue;
@@ -611,9 +594,9 @@ static void cmd_infer_task(void *arg) {
             }
         }
 
-        bool conflict = false;
+        const char *reason = "inference_failed";
         const bool late_speech = (last_speech >= CMD_CAPTURE_CHUNKS - 2);
-        const char *accepted = failed ? NULL : cmd_confirmed(pair, &conflict);
+        const char *accepted = failed ? NULL : cmd_confirmed(pair, &reason);
         if (accepted && is_command_device_enabled(accepted) && is_command_device_online(accepted)) {
             taskENTER_CRITICAL(&s_infer_mux);
             bool is_valid_match = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
@@ -652,10 +635,7 @@ static void cmd_infer_task(void *arg) {
         }
 
         // Các trường hợp câu hỏi mở / câu ghép nhiều lệnh -> Commit buffer audio sang Google Live API
-        const char *reason = failed ? "inference_failed" :
-                             conflict ? "conflict" :
-                             accepted ? "device_unavailable" : "insufficient_consensus";
-        cmd_infer_finalize_cloud_turn(local_turn_id, reason);
+        cmd_infer_finalize_cloud_turn(local_turn_id, accepted ? "device_unavailable" : reason);
     }
 }
 
