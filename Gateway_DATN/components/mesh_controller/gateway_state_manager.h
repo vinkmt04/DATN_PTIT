@@ -14,6 +14,7 @@ extern "C" {
 #define GATEWAY_ENABLE_DIMMER   1   // 1: Đèn Dimming (0-100%), 0: Chưa kết nối/Tắt
 #define GATEWAY_ENABLE_RELAY    1   // 1: Công tắc Relay 1 kênh, 0: Chưa kết nối/Tắt
 #define GATEWAY_ENABLE_DHT11    1   // 1: Cảm biến DHT11 (Nhiệt độ/Độ ẩm), 0: Chưa kết nối/Tắt
+#define GATEWAY_DEFAULT_SPEAKER_VOLUME 80  // Âm lượng loa mặc định (0-100%, 100% = x2.5)
 
 typedef struct {
     // Trạng thái đã đăng ký / ghép nối trong hệ thống (Persisted in NVS)
@@ -42,6 +43,9 @@ typedef struct {
 
     // Tùy chọn phản hồi giọng nói khi thực thi lệnh thành công (false = Im lặng mặc định, true = Đọc xác nhận)
     bool tool_voice_feedback;
+
+    // Âm lượng loa phần mềm (0 - 100%, trong đó 100% = x2.5, Persisted in NVS)
+    uint8_t speaker_volume;
 } gateway_device_state_t;
 
 // Kiểu callback thông báo thay đổi trạng thái (dùng cho ThingsBoard Telemetry & Gemini Prompt & UI Display)
@@ -91,6 +95,10 @@ void gateway_state_set_sensor(float temperature, float humidity);
 // Bật / tắt phản hồi giọng nói khi điều khiển thiết bị qua trợ lý ảo (Persisted in NVS)
 bool gateway_state_get_tool_voice_feedback(void);
 void gateway_state_set_tool_voice_feedback(bool enabled);
+
+// Đọc / đặt mức âm lượng loa hệ thống (0 - 100%, Persisted in NVS)
+uint8_t gateway_state_get_speaker_volume(void);
+void gateway_state_set_speaker_volume(uint8_t volume_pct);
 
 // Đăng ký callback theo dõi sự kiện thay đổi trạng thái
 void gateway_state_register_callback(gateway_state_change_cb_t cb);

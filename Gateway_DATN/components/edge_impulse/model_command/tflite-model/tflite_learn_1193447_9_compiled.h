@@ -28,7 +28,7 @@
  * either express or implied. See the License for the specific language governing
  * permissions, disclaimers and limitations under the License.
  */
-// Generated on: 16.12.2026 09:22:57
+// Generated on: 22.12.2026 15:26:54
 
 #ifndef tflite_learn_1193447_9_GEN_H
 #define tflite_learn_1193447_9_GEN_H
@@ -57,7 +57,6 @@ inline size_t tflite_learn_1193447_9_inputs() {
 inline size_t tflite_learn_1193447_9_outputs() {
   return 1;
 }
-
 
 } // namespace ModelCommand
 

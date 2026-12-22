@@ -8,8 +8,14 @@
 extern "C" {
 #endif
 
+#define AUDIO_HAL_DEFAULT_VOLUME_PCT 80
+
 // Khởi tạo I2S cho cả Microphone và Speaker
 void audio_hal_init(void);
+
+// Đặt / lấy mức âm lượng loa phần mềm (0..100%, trong đó 100% tương ứng khuếch đại số x2.5)
+void audio_hal_set_volume(uint8_t volume_pct);
+uint8_t audio_hal_get_volume(void);
 
 // Đọc dữ liệu từ Microphone (blocking)
 // Trả về số byte thực tế đã đọc

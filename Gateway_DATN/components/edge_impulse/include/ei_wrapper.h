@@ -38,8 +38,8 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 #define EI_COMMAND_WINDOW_SAMPLES          19200   // 1.2 giây @ 16kHz (Window size của Model 2)
 #define EI_COMMAND_BUFFER_SAMPLES          24000   // 1.5 giây @ 16kHz (25 chunks * 60ms, chốt nhanh không treo theo phòng ồn)
 #define EI_COMMAND_SLICE2_OFFSET           4800    // Offset Lát cắt 2 (300ms @ 16kHz)
-#define EI_COMMAND_THRESHOLD               0.65f   // Ngưỡng tin cậy chấp nhận lệnh cục bộ (65.0%)
-#define EI_COMMAND_MARGIN_UNKNOWN          0.20f   // Cách biệt tối thiểu giữa lệnh và unknown (20.0%)
+#define EI_COMMAND_THRESHOLD               0.55f   // Ngưỡng cơ sở mỗi cửa sổ ứng viên (chốt cặp trong cmd_confirmed)
+#define EI_COMMAND_MARGIN_UNKNOWN          0.18f   // Cách biệt cơ sở so với unknown/noise
 
 bool ei_command_init(void);
 typedef struct {
@@ -48,6 +48,9 @@ typedef struct {
     // Strongest device command, even when unknown/noise wins.
     const char *command;
     float command_score;
+    float runner_up_cmd_score;
+    float unknown_score;
+    float noise_score;
     bool matched;
 } ei_command_result_t;
 

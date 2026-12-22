@@ -18,6 +18,7 @@ static const char *TAG = "gateway_state";
 #define NVS_KEY_REG_SENSOR  "reg_sensor"
 #define NVS_KEY_LAST_BRI    "last_bri"
 #define NVS_KEY_TOOL_VFB    "tool_vfb"
+#define NVS_KEY_SPK_VOL     "spk_vol"
 
 static gateway_device_state_t s_device_state = {
     .relay_registered = false,
@@ -35,6 +36,7 @@ static gateway_device_state_t s_device_state = {
     .humidity = 0.0f,
     .sensor_valid = false,
     .tool_voice_feedback = false,
+    .speaker_volume = GATEWAY_DEFAULT_SPEAKER_VOLUME,
 };
 
 static SemaphoreHandle_t s_state_mutex = NULL;
@@ -120,6 +122,43 @@ static bool load_tool_voice_feedback_nvs(void) {
     return (val != 0);
 }
 
+static void save_speaker_volume_nvs_internal(uint8_t vol) {
+    if (vol > 100) vol = 100;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_STATE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, NVS_KEY_SPK_VOL, vol);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void save_speaker_volume_deferred(void *pvParameter1, uint32_t ulParameter2) {
+    (void)ulParameter2;
+    uint8_t vol = (uint8_t)(uintptr_t)pvParameter1;
+    save_speaker_volume_nvs_internal(vol);
+}
+
+static void save_speaker_volume_nvs(uint8_t vol) {
+    if (vol > 100) vol = 100;
+    if (esp_ptr_external_ram(&vol)) {
+        xTimerPendFunctionCall(save_speaker_volume_deferred, (void *)(uintptr_t)vol, 0, pdMS_TO_TICKS(100));
+    } else {
+        save_speaker_volume_nvs_internal(vol);
+    }
+}
+
+static uint8_t load_speaker_volume_nvs(void) {
+    nvs_handle_t h;
+    uint8_t vol = GATEWAY_DEFAULT_SPEAKER_VOLUME;
+    if (nvs_open(NVS_NS_STATE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, NVS_KEY_SPK_VOL, &vol) != ESP_OK || vol > 100) {
+            vol = GATEWAY_DEFAULT_SPEAKER_VOLUME;
+        }
+        nvs_close(h);
+    }
+    return vol;
+}
+
 void gateway_state_manager_init(void) {
     if (s_state_mutex == NULL) {
         s_state_mutex = xSemaphoreCreateMutex();
@@ -131,6 +170,7 @@ void gateway_state_manager_init(void) {
 
     uint8_t last_bri = load_last_brightness_nvs();
     bool tool_vfb = load_tool_voice_feedback_nvs();
+    uint8_t spk_vol = load_speaker_volume_nvs();
 
     if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         s_device_state.relay_registered = reg_r;
@@ -145,11 +185,12 @@ void gateway_state_manager_init(void) {
 
         s_device_state.dimmer_last_brightness = last_bri;
         s_device_state.tool_voice_feedback = tool_vfb;
+        s_device_state.speaker_volume = spk_vol;
         xSemaphoreGive(s_state_mutex);
     }
 
-    ESP_LOGI(TAG, "Gateway State Manager initialized (Registered Nodes: Relay=%d, Dimmer=%d, Sensor=%d, LastBri=%u%%, VoiceFB=%d)",
-             reg_r, reg_d, reg_s, last_bri, tool_vfb);
+    ESP_LOGI(TAG, "Gateway State Manager initialized (Registered Nodes: Relay=%d, Dimmer=%d, Sensor=%d, LastBri=%u%%, VoiceFB=%d, SpkVol=%u%%)",
+             reg_r, reg_d, reg_s, last_bri, tool_vfb, spk_vol);
 }
 
 uint8_t gateway_state_get_registered_node_count(void) {
@@ -453,6 +494,40 @@ void gateway_state_set_tool_voice_feedback(bool enabled) {
     if (changed) {
         save_tool_voice_feedback_nvs(enabled);
         ESP_LOGI(TAG, "Tool Voice Feedback setting updated: %s", enabled ? "ON (No-Mute)" : "OFF (Silent)");
+        notify_state_changed(&copy);
+    }
+}
+
+uint8_t gateway_state_get_speaker_volume(void) {
+    uint8_t vol = GATEWAY_DEFAULT_SPEAKER_VOLUME;
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
+        vol = s_device_state.speaker_volume;
+        xSemaphoreGive(s_state_mutex);
+    } else {
+        ESP_LOGW(TAG, "gateway_state_get_speaker_volume mutex timeout");
+    }
+    return vol;
+}
+
+void gateway_state_set_speaker_volume(uint8_t volume_pct) {
+    if (volume_pct > 100) volume_pct = 100;
+    bool changed = false;
+    gateway_device_state_t copy;
+
+    if (s_state_mutex && xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
+        if (s_device_state.speaker_volume != volume_pct) {
+            changed = true;
+            s_device_state.speaker_volume = volume_pct;
+        }
+        memcpy(&copy, &s_device_state, sizeof(gateway_device_state_t));
+        xSemaphoreGive(s_state_mutex);
+    } else {
+        ESP_LOGW(TAG, "gateway_state_set_speaker_volume mutex timeout");
+    }
+
+    if (changed) {
+        save_speaker_volume_nvs(volume_pct);
+        ESP_LOGI(TAG, "Speaker volume persisted: %u%%", (unsigned)volume_pct);
         notify_state_changed(&copy);
     }
 }

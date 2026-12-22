@@ -77,7 +77,7 @@ struct WakeHistory {
         const int floor_ceil = background * 2 + 12;
         if (peak <= floor_ceil) return false;
         if (tail <= floor_ceil) return peak >= 4 * tail;
-        return tail <= background * 4 + 24 && peak >= 6 * tail;
+        return tail <= background * 4 + 32 && peak >= 4 * tail;
     }
 
     static constexpr unsigned pause = 3;   // 187.5 ms between runs
@@ -167,11 +167,12 @@ struct WakeRun {
         const int start = background * 165 / 100 + 12;
         const int hold = background * 145 / 100 + 10;
         int gate = weak_voice || (count && !quiet && !weak_tail) ? hold : start;
-        // After a word-length run, discount reverberation using the same
-        // -20 dB boundary as energy_span, capped by fading's noise limit.
+        // After a word-length run with clean wake evidence, discount low-energy
+        // room reverb / 5V rail tail (-14 dB relative to run_peak, capped by noise ceiling)
+        // while real continued speech stays above tail/ceiling and extends the run.
         if (trim_tail && count) {
-            const int ceiling = background * 4 + 24;
-            const int tail = run_peak / 10 < ceiling ? run_peak / 10 : ceiling;
+            const int ceiling = background * 4 + 28;
+            const int tail = run_peak / 5 < ceiling ? run_peak / 5 : ceiling;
             if (vad && rms >= gate && rms < tail) ++trimmed;
             if (tail > gate) gate = tail;
         }
@@ -255,7 +256,7 @@ struct WakeEvidence {
         }
         if (cluster_end != last) suffix_score = 0;
         cluster_end = last;
-        const bool slow = context != WakeContext::Conversation && best_pair > 0 && !negatives;
+        const bool slow = (best_pair >= noisy_mean || (context != WakeContext::Conversation && best_pair > 0)) && !negatives;
         if (active >= (slow ? slow_limit : normal_limit))
             decision = WakeDecision::Rejected;
         return decision;

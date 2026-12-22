@@ -2,6 +2,7 @@
 #include "ui_theme.h"
 #include "ui_display.h"
 #include "ui_voice_overlay.h"
+#include "audio_hal.h"
 #include "mesh_controller.h"
 #include "thread_commissioner.h"
 #include "thread_gateway.h"
@@ -65,6 +66,9 @@ static lv_obj_t *s_lbl_sys_wifi = NULL;
 static lv_obj_t *s_lbl_sys_ip = NULL;
 static lv_obj_t *s_lbl_sys_cloud = NULL;
 static lv_obj_t *s_lbl_sys_mesh = NULL;
+static lv_obj_t *s_icon_vol = NULL;
+static lv_obj_t *s_slider_vol = NULL;
+static lv_obj_t *s_lbl_vol_val = NULL;
 static lv_obj_t *s_sw_tool_vfb = NULL;
 
 // Commissioning Modal Widgets (Phê duyệt thiết bị vào mạng)
@@ -114,6 +118,9 @@ static bool s_sensor_valid_local = false;
 static bool s_suppress_events = false;
 static bool s_is_dragging_slider = false;
 static int32_t s_dimmer_value_on_press = 0;
+static bool s_is_dragging_vol_slider = false;
+static uint8_t s_vol_local = GATEWAY_DEFAULT_SPEAKER_VOLUME;
+static uint8_t s_vol_before_mute = GATEWAY_DEFAULT_SPEAKER_VOLUME;
 // =============================================================================
 // CẬP NHẬT GIAO DIỆN TRỰC QUAN THIẾT BỊ
 // =============================================================================
@@ -919,6 +926,109 @@ static void sw_tool_vfb_event_cb(lv_event_t *e) {
     gateway_state_set_tool_voice_feedback(checked);
 }
 
+static void update_volume_ui(uint8_t vol_pct) {
+    if (vol_pct > 100) vol_pct = 100;
+    s_vol_local = vol_pct;
+    if (vol_pct > 0) {
+        s_vol_before_mute = vol_pct;
+    }
+
+    if (s_slider_vol && !s_is_dragging_vol_slider) {
+        if (lv_slider_get_value(s_slider_vol) != (int32_t)vol_pct) {
+            bool prev_suppress = s_suppress_events;
+            s_suppress_events = true;
+            lv_slider_set_value(s_slider_vol, vol_pct, LV_ANIM_OFF);
+            s_suppress_events = prev_suppress;
+        }
+    }
+
+    lv_color_t active_col = (vol_pct > 0) ? UI_COLOR_ACCENT_BLUE : UI_COLOR_TEXT_MUTED;
+
+    if (s_icon_vol) {
+        const char *sym = (vol_pct == 0) ? LV_SYMBOL_MUTE
+                        : (vol_pct <= 50 ? LV_SYMBOL_VOLUME_MID : LV_SYMBOL_VOLUME_MAX);
+        lv_label_set_text(s_icon_vol, sym);
+        lv_obj_set_style_text_color(s_icon_vol, active_col, 0);
+    }
+
+    if (s_lbl_vol_val) {
+        char buf[12];
+        snprintf(buf, sizeof(buf), "%u%%", (unsigned)vol_pct);
+        lv_label_set_text(s_lbl_vol_val, buf);
+        lv_obj_set_style_text_color(s_lbl_vol_val, active_col, 0);
+    }
+
+    if (s_slider_vol) {
+        lv_obj_set_style_bg_color(s_slider_vol, active_col, LV_PART_INDICATOR);
+        lv_obj_set_style_border_color(s_slider_vol, active_col, LV_PART_KNOB);
+    }
+}
+
+static void btn_vol_mute_event_cb(lv_event_t *e) {
+    (void)e;
+    static int64_t s_last_mute_us = 0;
+    if (s_suppress_events || !ui_btn_debounce_ready(&s_last_mute_us, 250000LL)) {
+        return;
+    }
+    uint8_t target = (s_vol_local > 0)
+                   ? 0
+                   : (s_vol_before_mute > 0 ? s_vol_before_mute : GATEWAY_DEFAULT_SPEAKER_VOLUME);
+    ESP_LOGI(TAG, "Touch UI: %s loa -> %u%%", target == 0 ? "Tắt tiếng" : "Bật tiếng", (unsigned)target);
+    update_volume_ui(target);
+    audio_hal_set_volume(target);
+    gateway_state_set_speaker_volume(target);
+}
+
+static void vol_slider_event_cb(lv_event_t *e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_obj_t *slider = lv_event_get_target(e);
+
+    if (code == LV_EVENT_HIT_TEST) {
+        lv_hit_test_info_t *info = lv_event_get_param(e);
+        if (info && !info->res) {
+            lv_area_t a;
+            lv_obj_get_coords(slider, &a);
+            a.x1 -= 8;
+            a.x2 += 8;
+            a.y1 -= 8;
+            a.y2 += 8;
+            info->res = _lv_area_is_point_on(&a, info->point, 0);
+        }
+        return;
+    }
+
+    if (s_suppress_events) return;
+
+    if (code == LV_EVENT_PRESS_LOST) {
+        if (s_is_dragging_vol_slider) {
+            s_is_dragging_vol_slider = false;
+            uint8_t saved = gateway_state_get_speaker_volume();
+            update_volume_ui(saved);
+            audio_hal_set_volume(saved);
+        }
+        return;
+    }
+
+    int32_t raw_val = lv_slider_get_value(slider);
+    if (raw_val < 0) raw_val = 0;
+    if (raw_val > 100) raw_val = 100;
+    uint8_t val = (uint8_t)raw_val;
+
+    if (code == LV_EVENT_PRESSED) {
+        s_is_dragging_vol_slider = true;
+    } else if (code == LV_EVENT_VALUE_CHANGED) {
+        s_is_dragging_vol_slider = true;
+        update_volume_ui(val);
+        audio_hal_set_volume(val);
+    } else if (code == LV_EVENT_RELEASED && s_is_dragging_vol_slider) {
+        s_is_dragging_vol_slider = false;
+        update_volume_ui(val);
+        audio_hal_set_volume(val);
+        gateway_state_set_speaker_volume(val);
+        ESP_LOGI(TAG, "Touch UI: Âm lượng loa -> %u%% (x%.2f)", (unsigned)val, (val * 2.5f) / 100.0f);
+    }
+}
+
 static void btn_ai_wake_event_cb(lv_event_t *e) {
     (void)e;
     static int64_t s_last_ai_btn_us = 0;
@@ -1096,7 +1206,7 @@ lv_obj_t* ui_screen_dashboard_init(void) {
 
     lv_obj_set_style_pad_all(s_tab_devices, 6, 0);
     lv_obj_set_style_pad_all(tab_env, 6, 0);
-    lv_obj_set_style_pad_all(tab_system, 6, 0);
+    lv_obj_set_style_pad_all(tab_system, 5, 0);
 
     // -------------------------------------------------------------------------
     // TAB 1: THIẾT BỊ
@@ -1372,59 +1482,128 @@ lv_obj_t* ui_screen_dashboard_init(void) {
     // TAB 3: HỆ THỐNG
     // -------------------------------------------------------------------------
     lv_obj_t *card_sys = lv_obj_create(tab_system);
-    lv_obj_set_size(card_sys, 302, 154);
+    lv_obj_set_size(card_sys, 304, 154);
     lv_obj_align(card_sys, LV_ALIGN_CENTER, 0, 0);
     lv_obj_set_style_bg_color(card_sys, UI_COLOR_CARD_BG, 0);
     lv_obj_set_style_border_color(card_sys, UI_COLOR_CARD_BORDER, 0);
     lv_obj_set_style_border_width(card_sys, 1, 0);
     lv_obj_set_style_radius(card_sys, UI_RADIUS_CARD, 0);
-    lv_obj_set_style_pad_all(card_sys, 7, 0);
+    lv_obj_set_style_pad_top(card_sys, 5, 0);
+    lv_obj_set_style_pad_bottom(card_sys, 5, 0);
+    lv_obj_set_style_pad_left(card_sys, 9, 0);
+    lv_obj_set_style_pad_right(card_sys, 9, 0);
     lv_obj_clear_flag(card_sys, LV_OBJ_FLAG_SCROLLABLE);
 
+    // Nhóm 1: Trạng thái kết nối (3 dòng gọn gàng, IP và Mạng chung hàng)
     s_lbl_sys_wifi = lv_label_create(card_sys);
-    lv_obj_set_width(s_lbl_sys_wifi, 280);
+    lv_obj_set_width(s_lbl_sys_wifi, 284);
     lv_label_set_long_mode(s_lbl_sys_wifi, LV_LABEL_LONG_DOT);
-    lv_obj_align(s_lbl_sys_wifi, LV_ALIGN_TOP_LEFT, 4, 0);
+    lv_obj_align(s_lbl_sys_wifi, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_set_style_text_font(s_lbl_sys_wifi, &ui_font_vn_14, 0);
     lv_obj_set_style_text_color(s_lbl_sys_wifi, UI_COLOR_ACCENT_RED, 0);
     lv_label_set_text(s_lbl_sys_wifi, "Wi-Fi: Ngoại tuyến");
 
     s_lbl_sys_ip = lv_label_create(card_sys);
-    lv_obj_align(s_lbl_sys_ip, LV_ALIGN_TOP_LEFT, 4, 19);
+    lv_obj_set_width(s_lbl_sys_ip, 182);
+    lv_label_set_long_mode(s_lbl_sys_ip, LV_LABEL_LONG_DOT);
+    lv_obj_align(s_lbl_sys_ip, LV_ALIGN_TOP_LEFT, 0, 17);
     lv_obj_set_style_text_font(s_lbl_sys_ip, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(s_lbl_sys_ip, UI_COLOR_TEXT_MAIN, 0);
     lv_label_set_text(s_lbl_sys_ip, "IP: 192.168.?.?");
 
+    s_lbl_sys_mesh = lv_label_create(card_sys);
+    lv_obj_align(s_lbl_sys_mesh, LV_ALIGN_TOP_RIGHT, 0, 17);
+    lv_obj_set_style_text_font(s_lbl_sys_mesh, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(s_lbl_sys_mesh, UI_COLOR_TEXT_MUTED, 0);
+    lv_label_set_text(s_lbl_sys_mesh, "Mạng: 0/0");
+
     s_lbl_sys_cloud = lv_label_create(card_sys);
-    lv_obj_align(s_lbl_sys_cloud, LV_ALIGN_TOP_LEFT, 4, 38);
+    lv_obj_set_width(s_lbl_sys_cloud, 284);
+    lv_label_set_long_mode(s_lbl_sys_cloud, LV_LABEL_LONG_DOT);
+    lv_obj_align(s_lbl_sys_cloud, LV_ALIGN_TOP_LEFT, 0, 34);
     lv_obj_set_style_text_font(s_lbl_sys_cloud, &ui_font_vn_14, 0);
     lv_label_set_text(s_lbl_sys_cloud, "ThingsBoard: Ngoại tuyến");
 
-    s_lbl_sys_mesh = lv_label_create(card_sys);
-    lv_obj_align(s_lbl_sys_mesh, LV_ALIGN_TOP_LEFT, 4, 57);
-    lv_obj_set_style_text_font(s_lbl_sys_mesh, &ui_font_vn_14, 0);
-    lv_label_set_text(s_lbl_sys_mesh, "Mạng Thread: 0 nút");
+    // Đường kẻ mảnh phân tách vùng thông tin và vùng điều khiển
+    lv_obj_t *sep_sys = lv_obj_create(card_sys);
+    lv_obj_set_size(sep_sys, 284, 1);
+    lv_obj_align(sep_sys, LV_ALIGN_TOP_LEFT, 0, 53);
+    lv_obj_set_style_bg_color(sep_sys, UI_COLOR_CARD_BORDER, 0);
+    lv_obj_set_style_bg_opa(sep_sys, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(sep_sys, 0, 0);
+    lv_obj_set_style_pad_all(sep_sys, 0, 0);
+    lv_obj_clear_flag(sep_sys, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(sep_sys, LV_OBJ_FLAG_CLICKABLE);
 
+    // Nhóm 2: Âm lượng loa (0 - 100%, 100% = x2.5) - Chạm biểu tượng loa để Tắt/Bật tiếng nhanh
+    lv_obj_t *btn_vol_mute = lv_obj_create(card_sys);
+    lv_obj_set_size(btn_vol_mute, 24, 24);
+    lv_obj_align(btn_vol_mute, LV_ALIGN_TOP_LEFT, -3, 56);
+    lv_obj_set_style_bg_opa(btn_vol_mute, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(btn_vol_mute, 0, 0);
+    lv_obj_set_style_pad_all(btn_vol_mute, 0, 0);
+    lv_obj_clear_flag(btn_vol_mute, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(btn_vol_mute, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(btn_vol_mute, 4);
+    lv_obj_add_event_cb(btn_vol_mute, btn_vol_mute_event_cb, LV_EVENT_CLICKED, NULL);
+
+    s_icon_vol = lv_label_create(btn_vol_mute);
+    lv_obj_center(s_icon_vol);
+    lv_obj_set_style_text_font(s_icon_vol, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_icon_vol, UI_COLOR_ACCENT_BLUE, 0);
+    lv_label_set_text(s_icon_vol, LV_SYMBOL_VOLUME_MAX);
+
+    lv_obj_t *lbl_vol = lv_label_create(card_sys);
+    lv_obj_align(lbl_vol, LV_ALIGN_TOP_LEFT, 21, 60);
+    lv_obj_set_style_text_font(lbl_vol, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(lbl_vol, UI_COLOR_TEXT_MAIN, 0);
+    lv_label_set_text(lbl_vol, "Âm lượng");
+
+    s_slider_vol = lv_slider_create(card_sys);
+    lv_obj_set_size(s_slider_vol, 138, 10);
+    lv_obj_align(s_slider_vol, LV_ALIGN_TOP_LEFT, 94, 63);
+    lv_slider_set_range(s_slider_vol, 0, 100);
+    lv_obj_set_style_bg_color(s_slider_vol, lv_color_hex(0xE5E5EA), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_slider_vol, UI_COLOR_ACCENT_BLUE, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_slider_vol, lv_color_white(), LV_PART_KNOB);
+    lv_obj_set_style_border_color(s_slider_vol, UI_COLOR_ACCENT_BLUE, LV_PART_KNOB);
+    lv_obj_set_style_border_width(s_slider_vol, 1, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(s_slider_vol, 5, LV_PART_KNOB);
+    lv_obj_set_ext_click_area(s_slider_vol, 8);
+    lv_obj_clear_flag(s_slider_vol, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+    lv_obj_add_event_cb(s_slider_vol, vol_slider_event_cb, LV_EVENT_ALL, NULL);
+
+    s_lbl_vol_val = lv_label_create(card_sys);
+    lv_obj_align(s_lbl_vol_val, LV_ALIGN_TOP_RIGHT, 0, 60);
+    lv_obj_set_style_text_font(s_lbl_vol_val, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(s_lbl_vol_val, UI_COLOR_ACCENT_BLUE, 0);
+    lv_label_set_text(s_lbl_vol_val, "80%");
+
+    update_volume_ui(gateway_state_get_speaker_volume());
+
+    // Nhóm 3: Phản hồi lệnh & nút Đổi Wi-Fi (căn trái, thoáng hoàn toàn khỏi góc AI dưới-phải)
     lv_obj_t *lbl_vfb = lv_label_create(card_sys);
-    lv_obj_align(lbl_vfb, LV_ALIGN_TOP_LEFT, 4, 78);
+    lv_obj_align(lbl_vfb, LV_ALIGN_TOP_LEFT, 0, 88);
     lv_obj_set_style_text_font(lbl_vfb, &ui_font_vn_14, 0);
+    lv_obj_set_style_text_color(lbl_vfb, UI_COLOR_TEXT_MAIN, 0);
     lv_label_set_text(lbl_vfb, "Phản hồi lệnh:");
 
     s_sw_tool_vfb = lv_switch_create(card_sys);
-    lv_obj_set_size(s_sw_tool_vfb, 44, 24);
+    lv_obj_set_size(s_sw_tool_vfb, 44, 22);
     lv_obj_align_to(s_sw_tool_vfb, lbl_vfb, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
     lv_obj_set_style_bg_color(s_sw_tool_vfb, UI_COLOR_ACCENT_BLUE, LV_PART_INDICATOR | LV_STATE_CHECKED);
-    lv_obj_set_ext_click_area(s_sw_tool_vfb, 10);
+    lv_obj_set_ext_click_area(s_sw_tool_vfb, 4);
     if (gateway_state_get_tool_voice_feedback()) {
         lv_obj_add_state(s_sw_tool_vfb, LV_STATE_CHECKED);
     }
     lv_obj_add_event_cb(s_sw_tool_vfb, sw_tool_vfb_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
     lv_obj_t *btn_softap = lv_btn_create(card_sys);
-    lv_obj_set_size(btn_softap, 120, 32);
-    lv_obj_align(btn_softap, LV_ALIGN_BOTTOM_LEFT, 4, 0);
+    lv_obj_set_size(btn_softap, 116, 28);
+    lv_obj_align(btn_softap, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     lv_obj_set_style_bg_color(btn_softap, UI_COLOR_ACCENT_BLUE, 0);
     lv_obj_set_style_radius(btn_softap, UI_RADIUS_BUTTON, 0);
-    lv_obj_set_ext_click_area(btn_softap, 8);
+    lv_obj_set_ext_click_area(btn_softap, 4);
     lv_obj_add_event_cb(btn_softap, btn_softap_event_cb, LV_EVENT_PRESSED, NULL);
 
     lv_obj_t *lbl_btn = lv_label_create(btn_softap);
@@ -1917,6 +2096,10 @@ void ui_screen_dashboard_update_state(const gateway_device_state_t *state) {
         } else {
             lv_obj_clear_state(s_sw_tool_vfb, LV_STATE_CHECKED);
         }
+    }
+
+    if (!s_is_dragging_vol_slider) {
+        update_volume_ui(state->speaker_volume);
     }
 
     s_suppress_events = false;

@@ -58,6 +58,7 @@ void app_main(void)
     // (Cấp phát sớm I2S DMA trong Internal DRAM trước khi bật Wi-Fi)
     // -------------------------------------------------------------
     ui_display_update_boot_progress(50, "Khởi tạo Audio HAL (I2S DMA & VAD)...");
+    audio_hal_set_volume(gateway_state_get_speaker_volume());
     audio_hal_init();
     ui_display_update_boot_progress(70, "Audio HAL sẵn sàng");
     vTaskDelay(pdMS_TO_TICKS(150));

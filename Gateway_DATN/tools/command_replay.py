@@ -80,6 +80,12 @@ def export_cases(root, include_room=True):
                 n = room[start:start + len(y)]
                 y_noisy = y + n * (45.0 / max(1.0, np.std(n)))
                 yield f'room/{label}', y_noisy, label
+                # Closed V10 box + shared 5V rail stress test (muffled speech peak ~1250, floor ~50)
+                box_scale = 1250.0 / max(np.max(np.abs(x)), 1.0)
+                yb = np.pad(x * box_scale, (300 * 16, 24000))
+                sb = rng.integers(0, len(room) - len(yb))
+                nb = room[sb:sb + len(yb)]
+                yield f'box5v/{label}', yb + nb * (50.0 / max(1.0, np.std(nb))), label
         elif label == 'unknown':
             # Short unknown clips padded as a spoken utterance
             if len(x) <= 32000:
@@ -318,169 +324,109 @@ static int run_b27ffcb(const int16_t *pcm, const uint8_t *flags, int nchunks, in
     return 5;
 }
 
-// ---------- Mode 1: HEAD (wait silence_target, onset-anchored 3-slice + short_view + cmd_vote) ----------
-static int run_head(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient, int *out_lat_ms, int *out_calls) {
-    const int CHUNK = 960;
-    const int PREROLL = 8;
-    const int BUF_CHUNKS = 34; // 32640 samples
+// ---------- Mode 1: OLD_2WIN (previous strict 2-window both>=0.85, no tail extension on early 1.2s) ----------
+static bool old_window_offsets(const int *rms, int chunks, int threshold, int first,
+                               int last, int offsets[2]) {
+    if (first < 0 || last < first || last >= chunks) return false;
+    const int step = 960, win = 19200;
+    int lo = (last + 1) * step - win;
+    int hi = chunks * step - win;
+    if (hi > first * step) hi = first * step;
+    if (hi - lo < step) return false;
+    const int gap = hi - lo >= 2 * step ? 2 * step : step;
+    if (hi - lo >= gap + 2 * step) {
+        lo += step;
+        if (hi > (first - 1) * step) hi = (first - 1) * step;
+    }
+    int64_t weighted = 0, total = 0;
+    for (int k = first; k <= last; ++k) {
+        int w = rms[k] - threshold;
+        if (w > 0) { weighted += (int64_t)w * (k * step + step / 2); total += w; }
+    }
+    int center = total ? (int)(weighted / total) : (first + last + 1) * step / 2;
+    int start = center - (win + gap) / 2;
+    if (start < lo) start = lo;
+    if (start > hi - gap) start = hi - gap;
+    offsets[0] = start;
+    offsets[1] = start + gap;
+    return true;
+}
+
+static bool new_window_offsets(const int *rms, int chunks, int threshold, int first,
+                               int last, int offsets[2]) {
+    if (first < 0 || last < first || last >= chunks) return false;
+    const int step = 960, win = 19200, max_off = chunks * step - win;
+    if (max_off < 0) return false;
+    int hi = max_off;
+    int onset_guard = (first >= 2) ? ((first - 2) * step) : 0;
+    if (hi > onset_guard) hi = onset_guard;
+    int lo = -2400;
+    int tail_need = (last + 1) * step - win;
+    if (tail_need > lo) lo = tail_need;
+    if (hi - lo < step) return false;
+    int64_t weighted = 0, total = 0;
+    for (int k = first; k <= last; ++k) {
+        int w = rms[k] - threshold;
+        if (w > 0) { weighted += (int64_t)w * (k * step + step / 2); total += w; }
+    }
+    int center = total ? (int)(weighted / total) : ((first + last + 1) * step / 2);
+    int desired = center - (win / 2);
+    int gap = step;
+    int start = std::clamp(desired - (gap / 2), lo, hi - gap);
+    offsets[0] = start;
+    offsets[1] = start + gap;
+    return true;
+}
+
+static void pad_left_buf(int16_t *dst, const int16_t *src, int pad, const int *quiet, int n) {
+    if (!n) memset(dst, 0, pad * sizeof(*dst));
+    else {
+        for (int i = 0; i < pad; ++i) {
+            int block = i / 960, pos = i % 960;
+            int idx = (block & 1) ? 960 - 1 - pos : pos;
+            dst[i] = src[quiet[block % n] * 960 + idx];
+        }
+    }
+    memcpy(dst + pad, src, (19200 - pad) * sizeof(*dst));
+}
+
+static const char *new_cmd_confirmed(const ei_command_result_t pair[2]) {
+    const ei_command_result_t *a = &pair[0], *b = &pair[1];
+    if (a->command && b->command && strcmp(a->command, b->command) != 0 &&
+        a->command_score >= 0.35f && b->command_score >= 0.35f) return nullptr;
+    if (a->matched && b->matched && a->label && b->label && strcmp(a->label, b->label) == 0) {
+        if ((a->confidence - a->runner_up_cmd_score) >= 0.25f &&
+            (b->confidence - b->runner_up_cmd_score) >= 0.25f) {
+            float hi = std::max(a->confidence, b->confidence);
+            float lo = std::min(a->confidence, b->confidence);
+            float mean = (a->confidence + b->confidence) * 0.5f;
+            if ((lo >= 0.65f && mean >= 0.78f) || (hi >= 0.88f && lo >= 0.55f)) return a->label;
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        const ei_command_result_t *hi = &pair[i], *lo = &pair[1 - i];
+        if (!hi->matched || !hi->label || hi->confidence < 0.94f) continue;
+        if ((hi->confidence - hi->unknown_score) < 0.30f || (hi->confidence - hi->noise_score) < 0.30f) continue;
+        if (hi->runner_up_cmd_score >= 0.15f) continue;
+        bool lo_same = (lo->command && strcmp(lo->command, hi->label) == 0);
+        float lo_other = lo_same ? lo->runner_up_cmd_score : lo->command_score;
+        if (lo_other >= 0.25f) return nullptr;
+        float lo_same_sc = lo_same ? lo->command_score : 0.0f;
+        if (lo_same_sc >= 0.35f && lo->unknown_score < 0.80f) return hi->label;
+    }
+    return nullptr;
+}
+
+static int run_2win_pipeline(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient,
+                             bool is_new, int *out_lat_ms, int *out_calls) {
+    const int CHUNK = 960, PREROLL = 8, BUF_CHUNKS = 25;
     int16_t preroll[PREROLL][CHUNK] = {{0}};
     uint8_t preroll_w[PREROLL] = {0};
-    int16_t snap[32640] = {0};
-    int16_t centered[19200] = {0};
+    int16_t snap[24000] = {0}, centered[19200] = {0};
     uint8_t snap_w[BUF_CHUNKS] = {0};
 
     float noise_ema = (float)ambient, speech_ema = fmaxf(noise_ema * 3.0f, 120.0f);
     int streak = 0, sil = 0, sil_target = 20, pre_cnt = 0, pre_idx = 0;
-    bool started = false;
-    int captured = 0, elapsed_onset = 0, voice_start_chunk = 0, dispatch_chunk = 0;
-
-    for (int c = 0; c < nchunks; ++c) {
-        const int16_t *ch = pcm + c * CHUNK;
-        int rms = chunk_rms(ch, CHUNK);
-        bool webrtc = started ? ((flags[c] & 2) != 0) : ((flags[c] & 1) != 0);
-        float noise_gate = noise_ema * 1.65f + 22.0f;
-        float rel_gate = speech_ema * 0.22f;
-        float vthresh = fmaxf(noise_gate, rel_gate);
-        bool has_voice = false;
-        if (!started) {
-            float sthresh = fmaxf(noise_ema * 1.75f + 28.0f, 65.0f);
-            has_voice = webrtc && rms >= sthresh;
-            memcpy(preroll[pre_idx], ch, sizeof(int16_t) * CHUNK);
-            preroll_w[pre_idx] = webrtc ? 1 : 0;
-            pre_idx = (pre_idx + 1) % PREROLL;
-            if (pre_cnt < PREROLL) pre_cnt++;
-            streak = has_voice ? streak + 1 : 0;
-            if (streak >= 3) {
-                started = true;
-                voice_start_chunk = c - 2;
-                elapsed_onset = 3 * CHUNK;
-                sil = 0;
-                speech_ema = fmaxf((float)rms, 80.0f);
-                int start_i = (pre_idx - pre_cnt + PREROLL) % PREROLL;
-                for (int p = 0; p < pre_cnt && captured + CHUNK <= 32640; ++p) {
-                    int cp = (start_i + p) % PREROLL;
-                    snap_w[captured / CHUNK] = preroll_w[cp];
-                    memcpy(snap + captured, preroll[cp], CHUNK * sizeof(int16_t));
-                    captured += CHUNK;
-                }
-            }
-        } else {
-            float resume_gate = fmaxf(vthresh, noise_ema * 1.75f + 38.0f);
-            has_voice = webrtc && rms >= (sil >= 4 ? resume_gate : vthresh);
-            streak = has_voice ? streak + 1 : 0;
-            if (streak >= (sil >= 4 ? 3 : 2)) {
-                sil = 0; sil_target = 15;
-                speech_ema = fmaxf(80.0f, speech_ema * 0.85f + rms * 0.15f);
-            } else {
-                sil++;
-                if (has_voice || rms >= vthresh) sil_target = 20;
-            }
-            if (captured + CHUNK <= 32640) {
-                snap_w[captured / CHUNK] = webrtc ? 1 : 0;
-                memcpy(snap + captured, ch, CHUNK * sizeof(int16_t));
-                captured += CHUNK;
-            }
-            elapsed_onset += CHUNK;
-        }
-        if (!has_voice && !webrtc) {
-            if (rms < noise_ema) noise_ema = noise_ema * 0.85f + rms * 0.15f;
-            if (noise_ema < 15.0f) noise_ema = 15.0f;
-        }
-        if (started && has_voice && (elapsed_onset > 24000 || captured >= 32640)) {
-            *out_lat_ms = (c - voice_start_chunk) * 60; *out_calls = 0; return 5; // LOCAL_BYPASS
-        }
-        if (started && sil >= sil_target) {
-            dispatch_chunk = c;
-            break;
-        }
-    }
-    if (!started || !dispatch_chunk) { *out_lat_ms = 0; *out_calls = 0; return 5; }
-
-    int num_chunks = captured / CHUNK;
-    int crms[34] = {0}, peak = 0;
-    for (int k = 0; k < num_chunks; ++k) {
-        crms[k] = chunk_rms(snap + k * CHUNK, CHUNK);
-        if (crms[k] > peak) peak = crms[k];
-    }
-    int gate = std::max((int)noise_ema * 16 / 10 + 15, peak * 18 / 100);
-    int first = num_chunks, last = -1, voiced = 0, quiet = -1;
-    for (int k = 0; k < num_chunks; ++k) {
-        if (crms[k] < gate) { if (quiet < 0 || crms[k] < crms[quiet]) quiet = k; continue; }
-        if (first == num_chunks) first = k;
-        last = k;
-        if (snap_w[k]) voiced++;
-    }
-    int vbegin = first * CHUNK, vend = (last + 1) * CHUNK;
-    int pad_limit = quiet >= 0 ? 3200 : 0;
-    int lo = std::max(-pad_limit, vend - 19200);
-    int hi = std::clamp(vbegin - CHUNK, 0, captured - 19200);
-    int leads[3] = {5, 7, 3};
-    int offs[3], cnt = 0;
-    if (first < 8 && voiced >= 3 && lo <= hi) {
-        for (int i = 0; i < 3; ++i) {
-            int off = std::clamp(vbegin - leads[i] * CHUNK, lo, hi);
-            bool dist = true;
-            for (int j = 0; j < cnt; ++j) if (abs(off - offs[j]) < CHUNK) dist = false;
-            if (dist) offs[cnt++] = off;
-        }
-    }
-    const char *v_label = nullptr, *v_cand = nullptr;
-    int support = 0, strong_m = 0, calls = 0;
-    float best_conf = 0;
-    bool conflict = false, strong_comp = false;
-    for (int s = 0; s < cnt; ++s) {
-        int off = offs[s];
-        bool short_v = (s > 0 && vend + CHUNK / 2 <= off + 16000);
-        int real_len = short_v ? 16000 : 19200;
-        int pad = off < 0 ? -off : 0;
-        const int16_t *win = snap + (off + pad);
-        if (pad || short_v) {
-            if (pad) {
-                const int16_t *bg = snap + quiet * CHUNK;
-                for (int i = 0; i < pad; ++i) centered[i] = bg[i % CHUNK];
-            }
-            memcpy(centered + pad, win, (real_len - pad) * sizeof(int16_t));
-            if (short_v) memset(centered + real_len, 0, (19200 - real_len) * sizeof(int16_t));
-            win = centered;
-        }
-        ei_command_result_t r;
-        calls++;
-        if (!ei_command_classify(win, 19200, &r)) break;
-        if (r.command && r.command_score >= 0.35f) {
-            if (v_cand && strcmp(v_cand, r.command) != 0) conflict = true;
-            else v_cand = r.command;
-        }
-        if (conflict) break;
-        if (r.command && r.command_score >= 0.50f) support++;
-        bool comp = !pad && !short_v;
-        if (r.matched) {
-            if (comp && r.confidence >= 0.90f) strong_m++;
-            if (comp && r.confidence >= 0.95f) strong_comp = true;
-            if (r.confidence > best_conf) { best_conf = r.confidence; v_label = r.label; }
-        }
-        if (strong_m >= 2) break;
-    }
-    *out_lat_ms = (dispatch_chunk - voice_start_chunk) * 60 + calls * 560;
-    *out_calls = calls;
-    if (!conflict && ((support >= 2 && best_conf >= 0.85f) || strong_comp) && v_label) {
-        return label_idx(v_label);
-    }
-    return 5;
-}
-
-// ---------- Mode 2: CANDIDATE (fast 1.5s / early 1.2s+300ms, centroid-aligned 3-slice + 2-slice consensus & conflict veto) ----------
-static int run_candidate(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient, int *out_lat_ms, int *out_calls) {
-    const int CHUNK = 960;
-    const int PREROLL = 8;
-    const int BUF_CHUNKS = 25; // 24000 samples = 1.5s
-    int16_t preroll[PREROLL][CHUNK] = {{0}};
-    uint8_t preroll_w[PREROLL] = {0};
-    int16_t snap[24000] = {0};
-    int16_t centered[19200] = {0};
-    uint8_t snap_w[BUF_CHUNKS] = {0};
-
-    float noise_ema = (float)ambient, speech_ema = fmaxf(noise_ema * 3.0f, 120.0f);
-    int streak = 0, sil = 0, pre_cnt = 0, pre_idx = 0;
     bool started = false;
     int captured = 0, voice_start_chunk = 0, dispatch_chunk = 0;
 
@@ -514,13 +460,15 @@ static int run_candidate(const int16_t *pcm, const uint8_t *flags, int nchunks, 
                 }
             }
         } else {
-            has_voice = webrtc && rms >= vthresh;
+            float resume_gate = fmaxf(vthresh, noise_ema * 1.75f + 38.0f);
+            has_voice = webrtc && rms >= (sil >= 4 ? resume_gate : vthresh);
             streak = has_voice ? streak + 1 : 0;
-            if (streak >= 2) {
-                sil = 0;
+            if (streak >= (sil >= 4 ? 3 : 2)) {
+                sil = 0; sil_target = 15;
                 speech_ema = fmaxf(80.0f, speech_ema * 0.85f + rms * 0.15f);
             } else {
                 sil++;
+                if (has_voice || rms >= vthresh) sil_target = 20;
             }
             if (captured + CHUNK <= 24000) {
                 snap_w[captured / CHUNK] = webrtc ? 1 : 0;
@@ -538,7 +486,7 @@ static int run_candidate(const int16_t *pcm, const uint8_t *flags, int nchunks, 
             break;
         }
     }
-    if (!started || captured < 960) { *out_lat_ms = 0; *out_calls = 0; return 5; }
+    if (!started || captured < 19200) { *out_lat_ms = 0; *out_calls = 0; return 5; }
 
     int num_chunks = captured / CHUNK;
     int crms[25] = {0}, max_rms = 0, wcnt = 0;
@@ -547,94 +495,77 @@ static int run_candidate(const int16_t *pcm, const uint8_t *flags, int nchunks, 
         if (crms[k] > max_rms) max_rms = crms[k];
         if (snap_w[k]) wcnt++;
     }
-    int user_t = std::max((int)noise_ema * 2 + 20, (int)(max_rms * 0.32f));
-    int bound_t = std::max((int)(noise_ema * 1.6f + 15.0f), (int)(max_rms * 0.18f));
-    int f1 = -1, l1 = -1, bf = -1, bl = -1, tot = 0, tail = 0, sg = 0, bsg = 0;
-    bool mc = false, bc = false;
+    int sorted_r[25];
+    memcpy(sorted_r, crms, (size_t)num_chunks * sizeof(int));
+    std::sort(sorted_r, sorted_r + num_chunks);
+    int amb_i = is_new ? std::max((int)noise_ema, sorted_r[num_chunks / 5]) : (int)noise_ema;
+    int user_t = std::max(amb_i * 2 + 20, (int)(max_rms * 0.32f));
+    int bound_t = is_new ? std::max((int)(amb_i * 1.55f + 14.0f), amb_i + (int)((max_rms - amb_i) * 0.16f))
+                         : std::max((int)(amb_i * 1.60f + 15.0f), (int)(max_rms * 0.18f));
+    int f1 = -1, l1 = -1, bf = -1, bl = -1, tail = 0, sg = 0;
+    bool mc = false;
     for (int k = 0; k < num_chunks; ++k) {
-        if (crms[k] >= bound_t) { if (bf < 0) bf = k; if (!bc) bl = k; bsg = 0; }
-        else if (bf >= 0 && ++bsg >= 3) bc = true;
+        if (crms[k] >= bound_t) {
+            if (bf < 0) bf = k;
+            bl = k;
+        }
         if (crms[k] >= user_t) {
-            if (f1 < 0) f1 = k; if (!mc) l1 = k; sg = 0; tot++; if (k >= 20) tail++;
+            if (f1 < 0) f1 = k; if (!mc) l1 = k; sg = 0; if (k >= 20) tail++;
         } else if (f1 >= 0 && ++sg >= 3) mc = true;
     }
     int span = (f1 >= 0 && l1 >= f1) ? (l1 - f1 + 1) : 0;
     if (num_chunks >= 25 && !mc && tail >= 3 && wcnt >= 6 && crms[23] >= user_t && crms[24] >= user_t && span >= 15) {
         *out_lat_ms = (dispatch_chunk - voice_start_chunk) * 60; *out_calls = 0; return 5;
     }
-    int qchunks[25], qcnt = 0, qlim = std::max(70, (int)noise_ema * 2 + 25);
-    for (int k = 0; k < num_chunks; ++k) if (crms[k] <= qlim) qchunks[qcnt++] = k;
-    if (captured < 24000) {
-        int pos = captured, step = 0;
-        while (pos < 24000) {
-            int qk = qcnt ? qchunks[step % qcnt] : (num_chunks - 1);
-            const int16_t *bg = snap + qk * CHUNK;
-            int n = std::min(CHUNK, 24000 - pos);
-            for (int i = 0; i < n; ++i) snap[pos + i] = bg[(step & 1) ? (CHUNK - 1 - i) : i];
-            pos += n; step++;
-        }
-    }
-    int cf = (bf >= 0 && bl >= bf) ? bf : f1, cl = (bf >= 0 && bl >= bf) ? bl : l1;
-    int center = 4800 + 9600;
-    if (cf >= 0 && cl >= cf) {
-        int64_t ws = 0, tw = 0;
-        for (int k = cf; k <= cl; ++k) if (crms[k] >= bound_t) {
-            int w = crms[k] - bound_t;
-            ws += (int64_t)w * (k * CHUNK + CHUNK / 2); tw += w;
-        }
-        center = tw ? (int)(ws / tw) : ((cf * CHUNK + (cl + 1) * CHUNK) / 2);
-    }
-    int desired = center - 9600;
-    const int16_t *ptrs[3] = {nullptr, nullptr, nullptr};
-    if (desired < 0) {
-        int lp = std::min(2400, -desired);
-        if (qcnt) {
-            int filled = 0, step = 0;
-            while (filled < lp) {
-                const int16_t *bg = snap + qchunks[step % qcnt] * CHUNK;
-                int n = std::min(CHUNK, lp - filled);
-                for (int i = 0; i < n; ++i) centered[filled + i] = bg[(step & 1) ? (CHUNK - 1 - i) : i];
-                filled += n; step++;
-            }
-        } else memset(centered, 0, lp * sizeof(int16_t));
-        memcpy(centered + lp, snap, (19200 - lp) * sizeof(int16_t));
-        ptrs[0] = centered; ptrs[1] = snap; ptrs[2] = snap + 1920;
-    } else {
-        int s1 = std::min(4800, desired);
-        int s2 = std::clamp(s1 <= 2400 ? s1 + 1920 : s1 - 1920, 0, 4800);
-        int s3 = std::clamp(s1 >= 1920 ? s1 - 1920 : s1 + 3840, 0, 4800);
-        if (s3 == s2) s3 = std::clamp(s1 + 1920, 0, 4800);
-        ptrs[0] = snap + s1;
-        if (s2 != s1) ptrs[1] = snap + s2;
-        if (s3 != s1 && s3 != s2) ptrs[2] = snap + s3;
-    }
+    int qchunks[25], qcnt = 0, qlim = std::max(70, amb_i * 2 + 25);
+    for (int k = 0; k < num_chunks; ++k)
+        if ((k < bf || k > bl) && crms[k] <= qlim) qchunks[qcnt++] = k;
 
-    // Strict multi-slice consensus: require 2 agreeing slices with no command conflict
-    const char *cand = nullptr;
-    int agree = 0, strong_agree = 0, calls = 0;
-    float best_conf = 0.0f, sum_conf = 0.0f;
-    bool conflict = false;
-    for (int s = 0; s < 3; ++s) {
-        if (!ptrs[s]) continue;
-        ei_command_result_t r;
-        calls++;
-        if (!ei_command_classify(ptrs[s], 19200, &r)) break;
-        if (r.command && r.command_score >= 0.50f) {
-            if (cand && strcmp(cand, r.command) != 0) { conflict = true; break; }
-            cand = r.command;
-            agree++;
-            sum_conf += r.command_score;
-            if (r.matched && r.confidence >= 0.85f) strong_agree++;
-            if (r.matched && r.confidence > best_conf) best_conf = r.confidence;
+    if (is_new && num_chunks < 25) {
+        int tsrc = qcnt ? qchunks[qcnt - 1] : (num_chunks - 1);
+        for (int k = num_chunks; k < 25; ++k) {
+            const int16_t *bg = snap + tsrc * CHUNK;
+            int16_t *dst = snap + k * CHUNK;
+            bool rev = ((k - num_chunks) & 1) == 0;
+            for (int i = 0; i < CHUNK; ++i) dst[i] = bg[rev ? (CHUNK - 1 - i) : i];
+            crms[k] = crms[tsrc];
         }
-        if (strong_agree >= 2) break; // Fast exit after 2 strong agreeing slices (~1.1s)!
+        num_chunks = 25;
     }
-    *out_lat_ms = (dispatch_chunk - voice_start_chunk) * 60 + calls * 560;
-    *out_calls = calls;
-    if (!conflict && cand && agree >= 2 && best_conf >= 0.85f && (sum_conf / agree) >= 0.75f) {
-        return label_idx(cand);
+    int offs[2];
+    bool ok_off = is_new ? new_window_offsets(crms, num_chunks, bound_t, bf, bl, offs)
+                         : old_window_offsets(crms, num_chunks, bound_t, bf, bl, offs);
+    if (!ok_off) { *out_lat_ms = (dispatch_chunk - voice_start_chunk) * 60; *out_calls = 0; return 5; }
+
+    ei_command_result_t pair[2] = {};
+    for (int s = 0; s < 2; ++s) {
+        int pad = offs[s] < 0 ? -offs[s] : 0;
+        const int16_t *sl = snap;
+        if (pad > 0) { pad_left_buf(centered, sl, pad, qchunks, qcnt); sl = centered; }
+        else sl += offs[s];
+        if (!ei_command_classify(sl, 19200, &pair[s])) return 5;
     }
-    return 5;
+    *out_lat_ms = (dispatch_chunk - voice_start_chunk) * 60 + 2 * 560;
+    *out_calls = 2;
+    if (!is_new) {
+        for (int i = 0; i < 2; ++i) {
+            bool old_m = pair[i].confidence >= 0.85f &&
+                         (pair[i].confidence - pair[i].unknown_score) >= 0.20f &&
+                         (pair[i].confidence - pair[i].noise_score) >= 0.20f &&
+                         is_valid_local_command(pair[i].label);
+            if (!old_m) return 5;
+        }
+        return strcmp(pair[0].label, pair[1].label) == 0 ? label_idx(pair[0].label) : 5;
+    }
+    const char *acc = new_cmd_confirmed(pair);
+    return acc ? label_idx(acc) : 5;
+}
+
+static int run_head(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient, int *out_lat_ms, int *out_calls) {
+    return run_2win_pipeline(pcm, flags, nchunks, ambient, false, out_lat_ms, out_calls);
+}
+static int run_candidate(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient, int *out_lat_ms, int *out_calls) {
+    return run_2win_pipeline(pcm, flags, nchunks, ambient, true, out_lat_ms, out_calls);
 }
 
 int main(int argc, char **argv) {

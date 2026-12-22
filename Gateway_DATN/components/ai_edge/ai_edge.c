@@ -339,25 +339,27 @@ static void cmd_infer_finalize_unmet_command(uint32_t local_turn_id, const char 
     }
 }
 
-// Hai cửa sổ 1,2 s cùng chứa trọn vùng tiếng nói. Chỉ bù trái khi thiếu nền
-// trước lệnh, không đọc quá phần âm thanh đã thu hoặc nhân đôi một lát.
+// Hai cửa sổ 1,2 s chứa trọn vùng tiếng nói [first..last] (không ép trượt khi câu dài quá 1,2 s),
+// đặt đối xứng sát quanh tâm năng lượng (cách nhau 1 bước = 60 ms -> ±30 ms quanh tâm, tránh đẩy
+// một cửa sổ ra biên ±120 ms nơi CNN sụt độ tin cậy), giữ tối thiểu 2 chunks (120 ms) đệm trước first
+// để bảo toàn phụ âm vô thanh đầu từ ("tắt", "bật").
 static bool cmd_window_offsets(const int *rms, int chunks, int threshold, int first,
                                int last, bool can_pad, int offsets[2]) {
     if (first < 0 || last < first || last >= chunks) return false;
     const int step = STREAM_CHUNK_SAMPLES;
     const int win = EI_COMMAND_WINDOW_SAMPLES;
-    int lo = (last + 1) * step - win;
-    int hi = chunks * step - win;
-    if (hi > first * step) hi = first * step;
-    if (!can_pad && lo < 0) lo = 0;
+    const int max_off = chunks * step - win;
+    if (max_off < 0) return false;
+
+    int hi = max_off;
+    int onset_guard = (first >= 2) ? ((first - 2) * step) : 0;
+    if (hi > onset_guard) hi = onset_guard;
+
+    int lo = can_pad ? -2400 : 0;
+    int tail_need = (last + 1) * step - win;
+    if (tail_need > lo) lo = tail_need;
     if (hi - lo < step) return false;
 
-    // Ưu tiên 60 ms đệm hai đầu khi đủ chỗ, giữ hai góc nhìn cách nhau 120 ms.
-    const int gap = hi - lo >= 2 * step ? 2 * step : step;
-    if (hi - lo >= gap + 2 * step) {
-        lo += step;
-        if (hi > (first - 1) * step) hi = (first - 1) * step;
-    }
     int64_t weighted = 0, total = 0;
     for (int k = first; k <= last; ++k) {
         const int w = rms[k] - threshold;
@@ -366,8 +368,11 @@ static bool cmd_window_offsets(const int *rms, int chunks, int threshold, int fi
             total += w;
         }
     }
-    const int center = total ? (int)(weighted / total) : (first + last + 1) * step / 2;
-    int start = center - (win + gap) / 2;
+    const int center = total ? (int)(weighted / total) : ((first + last + 1) * step / 2);
+    const int desired = center - (win / 2);
+
+    const int gap = step;
+    int start = desired - (gap / 2);
     if (start < lo) start = lo;
     if (start > hi - gap) start = hi - gap;
     offsets[0] = start;
@@ -389,14 +394,55 @@ static void cmd_pad_left(int16_t *dst, const int16_t *src, int pad, const int *q
     memcpy(dst + pad, src, (EI_COMMAND_WINDOW_SAMPLES - pad) * sizeof(*dst));
 }
 
-// Hai lát chồng lấn: không dùng điểm cao của một lát để bù cho lát còn yếu.
-static const char *cmd_confirmed(const ei_command_result_t pair[2]) {
-    const float min_score = 0.85f;
-    for (int i = 0; i < 2; ++i) {
-        if (!pair[i].matched || !pair[i].label || !(pair[i].confidence >= min_score))
-            return NULL;
+// Luật chốt 2 cửa sổ tối ưu đã kiểm định A/B (Asymmetric Pair + Ultra-Strict Single, chống đảo lệnh):
+// - Chặn cứng khi 2 cửa sổ nghiêng về 2 lệnh khác nhau (>= 35%).
+// - TH1 (Đồng thuận 2 cửa sổ): Cả 2 cùng khớp 1 lệnh, mỗi cửa cách biệt lệnh nhì >= 25%, và
+//        (mỗi cửa >= 65% & trung bình >= 78%) HOẶC (1 cửa >= 88% & cửa kia >= 55%).
+// - TH2 (1 cửa cực chắc): 1 cửa >= 94% (cách unknown/noise >= 30%, lệnh phụ < 15%) và cửa còn lại
+//        không có lệnh đối nghịch >= 25% đồng thời vẫn giữ >= 35% cho cùng lệnh (unknown < 80%).
+static const char *cmd_confirmed(const ei_command_result_t pair[2], bool *out_conflict) {
+    if (out_conflict) *out_conflict = false;
+    const ei_command_result_t *a = &pair[0];
+    const ei_command_result_t *b = &pair[1];
+
+    if (a->command && b->command && strcmp(a->command, b->command) != 0 &&
+        a->command_score >= 0.35f && b->command_score >= 0.35f) {
+        if (out_conflict) *out_conflict = true;
+        return NULL;
     }
-    return strcmp(pair[0].label, pair[1].label) == 0 ? pair[0].label : NULL;
+
+    if (a->matched && b->matched && a->label && b->label && strcmp(a->label, b->label) == 0) {
+        const bool a_clear = (a->confidence - a->runner_up_cmd_score) >= 0.25f;
+        const bool b_clear = (b->confidence - b->runner_up_cmd_score) >= 0.25f;
+        if (a_clear && b_clear) {
+            const float hi = (a->confidence > b->confidence) ? a->confidence : b->confidence;
+            const float lo = (a->confidence < b->confidence) ? a->confidence : b->confidence;
+            const float mean = (a->confidence + b->confidence) * 0.5f;
+            if ((lo >= 0.65f && mean >= 0.78f) || (hi >= 0.88f && lo >= 0.55f)) {
+                return a->label;
+            }
+        }
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        const ei_command_result_t *hi = &pair[i];
+        const ei_command_result_t *lo = &pair[1 - i];
+        if (!hi->matched || !hi->label || hi->confidence < 0.94f) continue;
+        if ((hi->confidence - hi->unknown_score) < 0.30f || (hi->confidence - hi->noise_score) < 0.30f) continue;
+        if (hi->runner_up_cmd_score >= 0.15f) continue;
+
+        const bool lo_same_top_cmd = (lo->command && strcmp(lo->command, hi->label) == 0);
+        const float lo_other_cmd = lo_same_top_cmd ? lo->runner_up_cmd_score : lo->command_score;
+        if (lo_other_cmd >= 0.25f) {
+            if (out_conflict) *out_conflict = true;
+            return NULL;
+        }
+        const float lo_same_score = lo_same_top_cmd ? lo->command_score : 0.0f;
+        if (lo_same_score >= 0.35f && lo->unknown_score < 0.80f) {
+            return hi->label;
+        }
+    }
+    return NULL;
 }
 
 static void cmd_infer_task(void *arg) {
@@ -438,12 +484,27 @@ static void cmd_infer_task(void *arg) {
             if (local_webrtc_flags[k]) ++webrtc_speech_chunks;
         }
 
-        int user_voice_thresh = ambient_noise * 2 + 20;
+        // Ước lượng trực tiếp sàn nhiễu thực tế ngay trong snapshot (20th percentile của chunk_rms)
+        // để khi đóng hộp cấp nguồn 5V chung (nền ồn cao hơn ambient_noise cũ), ngưỡng biên không bị tụt dưới sàn nhiễu.
+        int sorted_rms[CMD_CAPTURE_CHUNKS];
+        memcpy(sorted_rms, chunk_rms, (size_t)num_chunks * sizeof(int));
+        for (int i = 1; i < num_chunks; ++i) {
+            int key = sorted_rms[i], j = i - 1;
+            while (j >= 0 && sorted_rms[j] > key) {
+                sorted_rms[j + 1] = sorted_rms[j];
+                --j;
+            }
+            sorted_rms[j + 1] = key;
+        }
+        int eff_floor = sorted_rms[num_chunks / 5];
+        if (ambient_noise > eff_floor) eff_floor = ambient_noise;
+
+        int user_voice_thresh = eff_floor * 2 + 20;
         int rel_peak_gate = (int)(max_speech_rms * 0.32f);
         if (rel_peak_gate > user_voice_thresh) user_voice_thresh = rel_peak_gate;
 
-        int boundary_thresh = (int)(ambient_noise * 1.6f + 15.0f);
-        int b_rel_gate = (int)(max_speech_rms * 0.18f);
+        int boundary_thresh = (int)(eff_floor * 1.55f + 14.0f);
+        int b_rel_gate = eff_floor + (int)((max_speech_rms - eff_floor) * 0.16f);
         if (b_rel_gate > boundary_thresh) boundary_thresh = b_rel_gate;
 
         int first_speech = -1, last_speech = -1;
@@ -454,7 +515,7 @@ static void cmd_infer_task(void *arg) {
         for (int k = 0; k < num_chunks; ++k) {
             if (chunk_rms[k] >= boundary_thresh) {
                 if (b_first < 0) b_first = k;
-                b_last = k; // Giữ cả âm tiết sau khoảng nghỉ giữa hai từ.
+                b_last = k; // Giữ trọn âm tiết sau khoảng nghỉ giữa 2 từ (không cắt cụm 3 âm tiết)
             }
 
             if (chunk_rms[k] >= user_voice_thresh) {
@@ -483,21 +544,35 @@ static void cmd_infer_task(void *arg) {
             continue;
         }
 
+        // Dùng nền yên tĩnh ngoài vùng lệnh để bù đuôi (khi chốt sớm 1.2s + 300ms im lặng)
+        // hoặc bù trái (chỉ khi thiếu Pre-roll), giúp cửa sổ 1 & 2 trượt tự nhiên trên offset >= 0.
+        int quiet_chunks[CMD_CAPTURE_CHUNKS];
+        int quiet_count = 0;
+        int quiet_limit = eff_floor * 2 + 25;
+        if (quiet_limit < 70) quiet_limit = 70;
+        for (int k = 0; k < num_chunks; ++k) {
+            if ((k < b_first || k > b_last) && chunk_rms[k] <= quiet_limit)
+                quiet_chunks[quiet_count++] = k;
+        }
+        if (num_chunks < CMD_CAPTURE_CHUNKS) {
+            int tail_src = quiet_count ? quiet_chunks[quiet_count - 1] : (num_chunks - 1);
+            for (int k = num_chunks; k < CMD_CAPTURE_CHUNKS; ++k) {
+                const int16_t *bg = s_cmd_infer_snapshot + tail_src * STREAM_CHUNK_SAMPLES;
+                int16_t *dst = s_cmd_infer_snapshot + k * STREAM_CHUNK_SAMPLES;
+                const bool rev = ((k - num_chunks) & 1) == 0;
+                for (int i = 0; i < STREAM_CHUNK_SAMPLES; ++i) {
+                    dst[i] = bg[rev ? (STREAM_CHUNK_SAMPLES - 1 - i) : i];
+                }
+                chunk_rms[k] = chunk_rms[tail_src];
+            }
+            num_chunks = CMD_CAPTURE_CHUNKS;
+        }
+
         int offsets[2];
         if (!cmd_window_offsets(chunk_rms, num_chunks, boundary_thresh, b_first, b_last,
                                 s_cmd_infer_centered_buf != NULL, offsets)) {
             cmd_infer_finalize_cloud_turn(local_turn_id, "no_complete_pair");
             continue;
-        }
-
-        // Dùng nền yên tĩnh ngoài vùng lệnh để bù trái, không lặp lại âm tiết.
-        int quiet_chunks[CMD_CAPTURE_CHUNKS];
-        int quiet_count = 0;
-        int quiet_limit = ambient_noise * 2 + 25;
-        if (quiet_limit < 70) quiet_limit = 70;
-        for (int k = 0; k < num_chunks; ++k) {
-            if ((k < b_first || k > b_last) && chunk_rms[k] <= quiet_limit)
-                quiet_chunks[quiet_count++] = k;
         }
 
         const int count = 2;
@@ -536,11 +611,9 @@ static void cmd_infer_task(void *arg) {
             }
         }
 
+        bool conflict = false;
         const bool late_speech = (last_speech >= CMD_CAPTURE_CHUNKS - 2);
-        const char *accepted = failed ? NULL : cmd_confirmed(pair);
-        const bool conflict = !failed && pair[0].command && pair[1].command &&
-                              pair[0].command_score >= 0.50f && pair[1].command_score >= 0.50f &&
-                              strcmp(pair[0].command, pair[1].command) != 0;
+        const char *accepted = failed ? NULL : cmd_confirmed(pair, &conflict);
         if (accepted && is_command_device_enabled(accepted) && is_command_device_online(accepted)) {
             taskENTER_CRITICAL(&s_infer_mux);
             bool is_valid_match = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);

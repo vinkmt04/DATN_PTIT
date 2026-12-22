@@ -15,6 +15,7 @@ idf_component_register(
         driver 
         freertos 
         esp_timer 
+        audio_hal
         mesh_controller 
         thread_gateway
         iot_cloud 

@@ -103,21 +103,30 @@ bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, ei_com
         frame_peaks[j + 1] = key;
     }
 
-    // Chọn robust_peak = frame_peaks[18] (vị trí 19/20, loại bỏ outlier cao nhất)
+    // Chọn robust_peak = frame_peaks[18] (95th percentile) và max_peak = frame_peaks[19].
+    // Do MFCC dùng CMVN trừ trung bình trên toàn cửa sổ (win_size=101 > 79 khung),
+    // khuếch đại tuyến tính không đổi phổ MIỄN LÀ không xén đỉnh (clip ±30000).
+    // Mục tiêu ~16000 (max x10.0), đồng thời chặn bởi 29000/max_peak để bảo toàn tuyệt đối phụ âm bật hơi.
     int16_t robust_peak = frame_peaks[NUM_FRAMES - 2]; // index 18
+    int16_t max_peak    = frame_peaks[NUM_FRAMES - 1]; // index 19
 
-    const int16_t TARGET_PEAK = 24500;
-    const float max_gain = (robust_peak < 220) ? 6.0f : 14.0f;
+    const int16_t TARGET_PEAK = 16000;
+    const float max_gain = (robust_peak < 220) ? 5.0f : 10.0f;
     if (robust_peak > 150) {
         s_command_gain = (float)TARGET_PEAK / (float)robust_peak;
         if (s_command_gain > max_gain) s_command_gain = max_gain;
+        if (max_peak > 0) {
+            float no_clip_cap = 29000.0f / (float)max_peak;
+            if (no_clip_cap < 1.0f) no_clip_cap = 1.0f;
+            if (s_command_gain > no_clip_cap) s_command_gain = no_clip_cap;
+        }
         if (s_command_gain < 1.0f) s_command_gain = 1.0f;
     } else {
         s_command_gain = 4.0f; // Mức cơ sở khi im lặng / sàn ồn
     }
 
-    ESP_LOGI(TAG, "[COMMAND AUTO-GAIN] RobustPeak(95%%): %d, MaxPeak: %d, Gain: x%.2f -> Boosted: %d (Target ~24500, Max x%.1f)", 
-             robust_peak, frame_peaks[NUM_FRAMES - 1], s_command_gain, (int)(robust_peak * s_command_gain), max_gain);
+    ESP_LOGI(TAG, "[COMMAND AUTO-GAIN] RobustPeak(95%%): %d, MaxPeak: %d, Gain: x%.2f -> Boosted: %d (Target ~16000, NoClip)", 
+             robust_peak, max_peak, s_command_gain, (int)(robust_peak * s_command_gain));
 
     s_raw_audio_ptr = audio_buffer;
     s_raw_audio_len = num_samples;
@@ -158,9 +167,14 @@ bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, ei_com
         else if (strcmp(lbl, "tat_den") == 0) score_tat_den = val;
         else if (strcmp(lbl, "unknown") == 0) score_unknown = val;
 
-        if (val > out->command_score && is_valid_local_command(lbl)) {
-            out->command = lbl;
-            out->command_score = val;
+        if (is_valid_local_command(lbl)) {
+            if (val > out->command_score) {
+                out->runner_up_cmd_score = out->command_score;
+                out->command = lbl;
+                out->command_score = val;
+            } else if (val > out->runner_up_cmd_score) {
+                out->runner_up_cmd_score = val;
+            }
         }
         if (val > max_score) {
             max_score = val;
@@ -170,6 +184,8 @@ bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, ei_com
 
     out->confidence = max_score;
     out->label = best_label;
+    out->unknown_score = score_unknown;
+    out->noise_score = score_noise;
 
     ESP_LOGI(TAG, ">>> [CMD_EVAL] bat_den: %.1f%% | tat_den: %.1f%% | bat_cong_tac: %.1f%% | tat_cong_tac: %.1f%% | unknown: %.1f%% | noise: %.1f%% (DSP: %dms, NN: %dms) <<<",
              score_bat_den * 100.0f, score_tat_den * 100.0f,

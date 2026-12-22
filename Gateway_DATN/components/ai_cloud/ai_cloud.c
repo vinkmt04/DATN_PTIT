@@ -809,7 +809,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
                     );
                 } else if (already_ok) {
                     s_len = snprintf(single_resp, remaining,
-                        "%s{\"id\":\"%s\",\"name\":\"%s\",\"response\":{\"status\":\"ok\",\"already_executed\":true,\"result\":\"Lệnh đã hoàn tất trước đó. Hãy xác nhận ngắn gọn bằng tiếng Việt và kết thúc lượt.\"}}",
+                        "%s{\"id\":\"%s\",\"name\":\"%s\",\"response\":{\"status\":\"ok\",\"already_executed\":true,\"result\":\"Lệnh đã hoàn tất trước đó. BẮT BUỘC đọc thành tiếng câu xác nhận ngắn gọn bằng tiếng Việt cho người dùng nghe.\"}}",
                         comma, call_id, fn_name
                     );
                 } else if (item_error) {
@@ -822,8 +822,8 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
                     );
                 } else {
                     s_len = snprintf(single_resp, remaining,
-                        "%s{\"id\":\"%s\",\"name\":\"%s\",\"response\":{\"status\":\"ok\",\"result\":\"%s. Hãy xác nhận ngắn gọn bằng tiếng Việt và kết thúc lượt.\"}}",
-                        comma, call_id, fn_name, result_msg
+                        "%s{\"id\":\"%s\",\"name\":\"%s\",\"response\":{\"status\":\"ok\",\"result\":\"%s. BẮT BUỘC đọc thành tiếng câu xác nhận ngắn gọn bằng tiếng Việt cho người dùng nghe (ví dụ: '%s.').\"}}",
+                        comma, call_id, fn_name, result_msg, result_msg
                     );
                 }
                 if (s_len < 0 || (size_t)s_len >= remaining) {
@@ -862,6 +862,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
             if (current_tool_turn(stamp)) ai_cloud_abort();
             return;
         }
+        s_tool_resp_tx_done = false;
         xTaskNotify(s_tx_task_handle, CLOUD_EVT_SEND_TOOL_RESP, eSetBits);
 
         // [SMART MUTE / VOICE FEEDBACK / MISSING DEVICE / QUERY / ERROR ALERT]
@@ -1196,7 +1197,7 @@ static void send_setup_frame(void) {
             "2. TRA CỨU TRẠNG THÁI & CẢM BIẾN THỜI GIAN THỰC: BẮT BUỘC gọi hàm 'get_device_status' mỗi khi người dùng hỏi nhiệt độ, độ ẩm phòng, đèn/công tắc đang bật hay tắt, độ sáng bao nhiêu, hoặc thiết bị nào đang trực tuyến/ngoại tuyến. Tuyệt đối không tự đoán hay dùng lại số liệu từ lượt trước. "
             "3. ĐIỀU KHIỂN THIẾT BỊ LINH HOẠT: Hiểu các cách nói tự nhiên và âm gần giống tiếng Việt (như 'bật/mở/tắt đèn', 'cho đèn sáng 50%%', 'bật/tắt công tắc', 'tắt hết các thiết bị'). Chỉ gọi 'control_dimmer' cho đèn/ánh sáng và 'control_relay' cho công tắc. Khi điều khiển nhiều thiết bị cùng lúc, hãy gọi ĐỒNG THỜI các hàm tương ứng trong cùng một 'toolCall'. "
             "4. THIẾT BỊ KHÔNG CÓ & LỖI NGOẠI TUYẾN: Nếu người dùng yêu cầu thiết bị không có trong nhà (quạt, tivi, điều hòa, máy bơm...), trả lời ngắn gọn 'Nhà hiện không có thiết bị này.' (nếu nằm trong câu ghép với thiết bị có sẵn, vẫn điều khiển thiết bị có sẵn rồi nói rõ thiết bị kia không có). Khi 'toolResponse' trả về 'error_permanent' hoặc 'do_not_retry: true', dừng gọi hàm và thông báo ngay tình trạng ngoại tuyến/lỗi bằng tiếng Việt. "
-            "5. SAU KHI GỌI HÀM ĐIỀU KHIỂN THÀNH CÔNG: Phản hồi cực ngắn bằng tiếng Việt (dưới 5 từ, ví dụ: 'Đã bật đèn.', 'Đã tắt hết thiết bị.') và kết thúc lượt ngay. "
+            "5. SAU KHI GỌI HÀM ĐIỀU KHIỂN THÀNH CÔNG: BẮT BUỘC luôn đọc thành tiếng một câu xác nhận ngắn gọn, tự nhiên bằng tiếng Việt (dưới 6 từ, ví dụ: 'Đã bật đèn.', 'Đã chỉnh đèn lên 50%%.', 'Đã tắt hết thiết bị.'), tuyệt đối không kết thúc lượt trong im lặng. "
             "6. HIỂU ÂM TIẾNG VIỆT KHI NHIỄU & ĐỊNH DẠNG: Người dùng luôn nói tiếng Việt. Các cụm lệnh ngắn 2-3 âm tiết thường bị nhận diện âm gần giống tiếng Anh, hãy hiểu đúng nghĩa tiếng Việt tương ứng để xử lý theo Quy tắc 3 và 4: 'But then' / 'bat den' / 'bud then' là 'bật đèn'; 'tat den' / 'that then' / 'top then' là 'tắt đèn'; 'bat cong tac' / 'tat cong tac' là 'bật/tắt công tắc'. Chỉ nói 'Tôi chưa nghe rõ, bạn nói lại giúp tôi nhé.' khi thực sự chỉ có tiếng ồn hoặc hoàn toàn không có ý nghĩa. Tuyệt đối không xuất thẻ XML, HTML, SSML hay ký tự định dạng.",
             !st.dimmer_registered ? "Đèn chiếu sáng; " : "",
             !st.relay_registered ? "Công tắc điện; " : "",

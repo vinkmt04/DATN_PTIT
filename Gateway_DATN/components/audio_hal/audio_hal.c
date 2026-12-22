@@ -5,6 +5,7 @@
 #include "driver/gpio.h"
 #include "esp_err.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -22,6 +23,7 @@ static i2s_chan_handle_t rx_handle = NULL;
 static i2s_chan_handle_t tx_handle = NULL;
 static vad_handle_t s_vad_inst = NULL;
 static _Atomic bool s_flush_requested = false;
+static _Atomic uint8_t s_speaker_volume_pct = AUDIO_HAL_DEFAULT_VOLUME_PCT;
 volatile bool is_buffering = false;
 volatile uint32_t buffered_bytes = 0;
 static volatile unsigned s_underruns;
@@ -31,6 +33,19 @@ static volatile bool is_turn_active = false;
 
 void audio_hal_set_turn_active(bool active) {
     is_turn_active = active && tx_ringbuf;
+}
+
+void audio_hal_set_volume(uint8_t volume_pct) {
+    if (volume_pct > 100) volume_pct = 100;
+    uint8_t prev = atomic_exchange(&s_speaker_volume_pct, volume_pct);
+    if (prev != volume_pct) {
+        ESP_LOGI(TAG, "Speaker volume updated: %u%% (digital gain x%.2f)",
+                 (unsigned)volume_pct, (volume_pct * 2.5f) / 100.0f);
+    }
+}
+
+uint8_t audio_hal_get_volume(void) {
+    return atomic_load(&s_speaker_volume_pct);
 }
 
 #include "error_sound.h"
@@ -48,13 +63,16 @@ static uint32_t get_tx_buffered_bytes(void) {
 }
 
 static void audio_playback_task(void *arg) {
-    ESP_LOGI(TAG, "Audio Playback Task started on Core 1 (Priority 8, gain=1.5, stack=PSRAM, DMA buffer=internal).");
+    uint8_t init_vol = atomic_load(&s_speaker_volume_pct);
+    ESP_LOGI(TAG, "Audio Playback Task started on Core 1 (Priority 8, vol=%u%%, gain=x%.2f, max=x2.50, stack=PSRAM, DMA buffer=internal).",
+             (unsigned)init_vol, (init_vol * 2.5f) / 100.0f);
     size_t item_size;
     unsigned tx_failures = 0;
     TickType_t fill_start = 0;
     bool filling = false;
     uint32_t idle_time_ms = 0;
     bool stream_written = false;
+    bool tx_chan_enabled = true;
 
     uint8_t *const bounce_buf = (uint8_t *)arg;
     const size_t bounce_size = s_bounce_size;
@@ -114,11 +132,29 @@ static void audio_playback_task(void *arg) {
             vRingbufferReturnItem(tx_ringbuf, (void *)item);
             int16_t *pcm_samples = (int16_t *)bounce_buf;
             size_t sample_count = item_size / sizeof(int16_t);
-            for (size_t i = 0; i < sample_count; i++) {
-                int32_t boosted = ((int32_t)pcm_samples[i] * 3) / 2;
-                if (boosted > 32767) boosted = 32767;
-                else if (boosted < -32768) boosted = -32768;
-                pcm_samples[i] = (int16_t)boosted;
+            uint8_t vol_pct = atomic_load(&s_speaker_volume_pct);
+            if (vol_pct == 0) {
+                memset(bounce_buf, 0, item_size);
+            } else {
+                // Q8 fixed-point: 100% -> 640 / 256 = x2.50 (40% = x1.00, 60% = x1.50, 80% = x2.00)
+                int32_t gain_q8 = ((int32_t)vol_pct * 640 + 50) / 100;
+                for (size_t i = 0; i < sample_count; i++) {
+                    int32_t boosted = ((int32_t)pcm_samples[i] * gain_q8) / 256;
+                    if (boosted > 32767) boosted = 32767;
+                    else if (boosted < -32768) boosted = -32768;
+                    pcm_samples[i] = (int16_t)boosted;
+                }
+            }
+            if (!tx_chan_enabled) {
+                // Nạp trước đúng 1 descriptor (480 mẫu = 20 ms @ 24kHz) im lặng khi kênh ở trạng thái READY
+                // để MAX98357A hoàn tất thời gian mở tầng công suất t_ON (7-15 ms) không pop và không sứt đầu âm.
+                static const uint8_t s_soft_start_zeros[960] = {0};
+                size_t preloaded = 0;
+                (void)i2s_channel_preload_data(tx_handle, s_soft_start_zeros, sizeof(s_soft_start_zeros), &preloaded);
+                esp_err_t en_err = i2s_channel_enable(tx_handle);
+                if (en_err == ESP_OK || en_err == ESP_ERR_INVALID_STATE) {
+                    tx_chan_enabled = true;
+                }
             }
             // DMA descriptors cover 20 ms each. Bound each wait for a free descriptor.
             esp_err_t status = i2s_channel_write(tx_handle, bounce_buf, item_size, &written, 100);
@@ -173,6 +209,14 @@ static void audio_playback_task(void *arg) {
                     }
                 } else if (s_is_wake_sound_playing && idle_time_ms >= 260) {
                     s_is_wake_sound_playing = false;
+                }
+                // Ngắt BCLK/LRCLK khi loa đã xả sạch DMA để MAX98357A tự vào Shutdown (<0.6mA),
+                // cắt nhiễu đóng cắt Class-D ~300kHz trên đường nguồn 5V chung trong lúc thu mic.
+                if (tx_chan_enabled && !s_dma_pending && !s_is_wake_sound_playing && idle_time_ms >= 40) {
+                    esp_err_t dis_err = i2s_channel_disable(tx_handle);
+                    if (dis_err == ESP_OK || dis_err == ESP_ERR_INVALID_STATE) {
+                        tx_chan_enabled = false;
+                    }
                 }
             }
         }
@@ -526,9 +570,9 @@ bool audio_hal_is_wake_recording_ready(void) {
         return true;
     }
 
-    // 2. Fallback an toàn chống kẹt (450ms chuông + 70ms biên độ trễ lập lịch/tiêu âm = 520ms, tuyệt đối không cộng đúp 200ms DMA)
+    // 2. Fallback an toàn chống kẹt (20ms soft-start + 450ms chuông + 70ms biên độ trễ lập lịch/tiêu âm = 540ms)
     uint32_t elapsed_ms = (uint32_t)((now - s_wake_sound_start_tick) * portTICK_PERIOD_MS);
-    if (elapsed_ms < 520) {
+    if (elapsed_ms < 540) {
         return false;
     }
     s_wake_sound_bytes_pending = 0;
