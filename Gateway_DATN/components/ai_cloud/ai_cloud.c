@@ -1527,11 +1527,36 @@ static void silent_cancel_unanswered_turn(void) {
     ai_edge_stop_recording();
 }
 
-// Luồng truyền âm thanh độc lập & FSM Worker (Consumer):
-// Tiếp nhận các cờ sự kiện điều khiển (Task Notification Bitmask) và stream âm thanh từ RingBuffer TX.
+// One gain envelope per turn. Interpolate over the first 10 ms of each
+// batch, limiting the starting gain too when a loud transient arrives.
+static float apply_mic_gain(int16_t *pcm, size_t count, float previous) {
+    if (!count) return previous;
+    int peak = 0;
+    for (size_t i = 0; i < count; ++i) {
+        int magnitude = pcm[i] < 0 ? -(int)pcm[i] : pcm[i];
+        if (magnitude > peak) peak = magnitude;
+    }
+    // Blend x2 to x6 around the old 180-count gate instead of switching
+    // abruptly. Above the speech range keep the original 14000 target.
+    float target = 2.0f;
+    if (peak > 90) target += (peak < 270 ? peak - 90 : 180) * (4.0f / 180.0f);
+    if (peak * target > 14000.0f) target = peak > 14000 ? 1.0f : 14000.0f / peak;
+    if (previous * peak > 32000.0f) previous = 32000.0f / peak;
+    const size_t ramp = count < 160 ? count : 160;
+    const float delta = (target - previous) / ramp;
+    for (size_t i = 0; i < count; ++i) {
+        const float gain = i < ramp ? previous + delta * (i + 1) : target;
+        int scaled = (int)(pcm[i] * gain);
+        pcm[i] = (int16_t)(scaled > 32000 ? 32000 : (scaled < -32000 ? -32000 : scaled));
+    }
+    return target;
+}
+
+// Tiếp nhận các sự kiện điều khiển và truyền âm thanh từ RingBuffer TX.
 static void cloud_tx_task(void *arg) {
     // Only the TX task owns the partial batch, including its 64-bit timestamp.
     uint32_t batch_epoch = 0;
+    float mic_gain = 2.0f;
     size_t batch_len = 0;
     int64_t batch_started_ms = 0;
     int64_t activity_deadline_us = 0;
@@ -1811,6 +1836,7 @@ static void cloud_tx_task(void *arg) {
         if (s_current_state != AI_STATE_RECORDING || turn_stopping()) continue;
         if (batch_epoch != tx_epoch) {
             batch_epoch = tx_epoch;
+            mic_gain = 2.0f;
             batch_len = 0;
             batch_started_ms = 0;
         }
@@ -1888,26 +1914,7 @@ static void cloud_tx_task(void *arg) {
                 continue;
             }
             size_t flush_len = batch_len;
-            // Khuếch đại thích ứng có trần an toàn cho STT tiếng Việt (nhắm đỉnh ~14000 khi có tiếng nói, tối đa x6; giữ nền yên < 180 ở tối đa x2)
-            int16_t *pcm = (int16_t *)s_tx_pcm_buf;
-            size_t num_samples = flush_len / sizeof(int16_t);
-            int32_t batch_peak = 0;
-            for (size_t i = 0; i < num_samples; i++) {
-                int32_t a = (pcm[i] < 0) ? -(int32_t)pcm[i] : (int32_t)pcm[i];
-                if (a > batch_peak) batch_peak = a;
-            }
-            float tx_gain = 2.0f;
-            if (batch_peak >= 180) {
-                tx_gain = 14000.0f / (float)batch_peak;
-                if (tx_gain > 6.0f) tx_gain = 6.0f;
-                if (tx_gain < 1.0f) tx_gain = 1.0f;
-            }
-            for (size_t i = 0; i < num_samples; i++) {
-                int32_t scaled = (int32_t)((float)pcm[i] * tx_gain);
-                if (scaled > 32000) scaled = 32000;
-                else if (scaled < -32000) scaled = -32000;
-                pcm[i] = (int16_t)scaled;
-            }
+            mic_gain = apply_mic_gain((int16_t *)s_tx_pcm_buf, flush_len / sizeof(int16_t), mic_gain);
 
             bool audio_send_failed = true;
             if (tx_epoch == rx_epoch() && ws_client && s_is_ws_connected && s_setup_complete) {

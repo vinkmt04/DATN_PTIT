@@ -55,6 +55,7 @@ static volatile bool s_is_wake_sound_playing = false;
 static volatile TickType_t s_wake_sound_start_tick = 0;
 static volatile TickType_t s_wake_sound_dma_done_tick = 0;
 static volatile size_t s_wake_sound_bytes_pending = 0;
+enum { WAKE_TX_DRAIN_MS = 200, WAKE_SETTLE_MS = 20 };
 
 static uint32_t get_tx_buffered_bytes(void) {
     if (!tx_ringbuf || s_tx_rb_size == 0) return 0;
@@ -179,7 +180,7 @@ static void audio_playback_task(void *arg) {
                     s_wake_sound_bytes_pending = 0;
                     // Khi byte cuối cùng của chuông Ding vừa nạp xong vào I2S TX DMA (10 * 480 = 4800 mẫu = 200ms @ 24kHz),
                     // loa còn phát nốt đúng 200ms phần còn lại trong DMA + 20ms tiêu âm phòng trước khi mở mic.
-                    s_wake_sound_dma_done_tick = xTaskGetTickCount() + pdMS_TO_TICKS(220);
+                    s_wake_sound_dma_done_tick = xTaskGetTickCount() + pdMS_TO_TICKS(WAKE_TX_DRAIN_MS + WAKE_SETTLE_MS);
                 } else {
                     s_wake_sound_bytes_pending -= consumed;
                 }
@@ -250,6 +251,10 @@ void audio_hal_init(void) {
             },
         },
     };
+    // INMP441 requires 64 BCLK per WS frame. Keep the 16 MSBs of the
+    // left-aligned Philips sample in DMA, with 32 clocks per channel.
+    rx_std_cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
+    rx_std_cfg.slot_cfg.ws_width = 32;
     rx_std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &rx_std_cfg));
     ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
@@ -535,6 +540,8 @@ void audio_vad_reset_trigger(void) {
 }
 
 void audio_hal_play_wake_sound(void) {
+    // Clear stale wake-word audio even when the speaker is unavailable.
+    audio_hal_flush_rx();
     if (!tx_ringbuf) return;
     uint32_t total_ding_ms = (wake_sound_len * 1000) / (24000 * 2);
     ESP_LOGI(TAG, "Playing wake sound (Full Ding-ding %lu ms)...", (unsigned long)total_ding_ms);
@@ -555,13 +562,17 @@ void audio_hal_play_wake_sound(void) {
     }
 }
 
-bool audio_hal_is_wake_recording_ready(void) {
+bool audio_hal_poll_wake_recording(void) {
     if (!s_is_wake_sound_playing && (s_wake_sound_start_tick == 0)) return true;
 
     TickType_t now = xTaskGetTickCount();
     // 1. Mốc chính xác từ phần cứng: audio_playback_task đã nạp hết byte cuối vào I2S TX DMA + 220ms (200ms DMA + 20ms tiêu âm)
     if (s_wake_sound_bytes_pending == 0 && s_wake_sound_dma_done_tick != 0) {
-        if ((int32_t)(now - s_wake_sound_dma_done_tick) < 0) {
+        const int32_t remaining = (int32_t)(s_wake_sound_dma_done_tick - now);
+        if (remaining > 0) {
+            // Preserve RX during the final acoustic guard interval. The
+            // first command read consumes it as pre-roll after the guard.
+            if (remaining > (int32_t)pdMS_TO_TICKS(WAKE_SETTLE_MS)) audio_hal_flush_rx();
             return false;
         }
         s_is_wake_sound_playing = false;
@@ -573,6 +584,7 @@ bool audio_hal_is_wake_recording_ready(void) {
     // 2. Fallback an toàn chống kẹt (20ms soft-start + 450ms chuông + 70ms biên độ trễ lập lịch/tiêu âm = 540ms)
     uint32_t elapsed_ms = (uint32_t)((now - s_wake_sound_start_tick) * portTICK_PERIOD_MS);
     if (elapsed_ms < 540) {
+        audio_hal_flush_rx();
         return false;
     }
     s_wake_sound_bytes_pending = 0;

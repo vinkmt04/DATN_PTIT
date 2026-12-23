@@ -793,13 +793,11 @@ static void audio_recording_task(void *arg) {
                 // 1. Trong lúc chờ chuông Ding dứt: kiểm tra theo bước 10ms và mở cổng thu NGAY LẬP TỨC (0ms trễ),
                 // tuyệt đối không block đọc chunk 60ms rồi vứt bỏ làm mất âm tiết đầu ngay sau tiếng Ding.
                 if (!wake_dma_flushed) {
-                    if (!audio_hal_is_wake_recording_ready()) {
-                        audio_hal_flush_rx();
+                    if (!audio_hal_poll_wake_recording()) {
                         vTaskDelay(pdMS_TO_TICKS(10));
                         break;
                     }
                     wake_dma_flushed = true;
-                    audio_hal_flush_rx();
                     audio_hal_reset_dc_filter();
                     audio_vad_reset_trigger();
                     voice_endpointer_init(&s_endpointer);

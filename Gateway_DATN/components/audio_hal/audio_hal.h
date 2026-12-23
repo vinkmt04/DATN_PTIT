@@ -34,8 +34,8 @@ void audio_hal_set_turn_active(bool active);
 // Phát âm thanh báo thức (wake sound) từ flash
 void audio_hal_play_wake_sound(void);
 
-// Kiểm tra đã đến thời điểm bắt đầu thu âm hay chưa (100ms trước khi chuông Ding kết thúc)
-bool audio_hal_is_wake_recording_ready(void);
+// Gọi từ task thu mic. Xả tiếng chuông, giữ phần đệm cuối trước khi mở thu.
+bool audio_hal_poll_wake_recording(void);
 
 // Ép thoát trạng thái buffering nếu có sự cố
 void audio_hal_force_start_playing(void);
