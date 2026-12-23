@@ -32,13 +32,13 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
                                float *out_confidence, const char **out_label);
 
 // ==========================================
-// 2. COMMAND CONTROL (6 Lệnh - Buffer RAM 1.5s, Căn Tâm Năng Lượng & Quét 3 Lát Cắt)
+// 2. COMMAND CONTROL (4 lệnh, 2 nhãn nền, 2 cửa sổ 1,2 giây)
 // Nhãn: bat_cong_tac, bat_den, noise, tat_cong_tac, tat_den, unknown
 // ==========================================
 #define EI_COMMAND_WINDOW_SAMPLES          19200   // 1.2 giây @ 16kHz (Window size của Model 2)
 #define EI_COMMAND_BUFFER_SAMPLES          24000   // 1.5 giây @ 16kHz (25 chunks * 60ms, chốt nhanh không treo theo phòng ồn)
-#define EI_COMMAND_SLICE2_OFFSET           4800    // Offset Lát cắt 2 (300ms @ 16kHz)
-#define EI_COMMAND_THRESHOLD               0.55f   // Ngưỡng cơ sở mỗi cửa sổ ứng viên (chốt cặp trong cmd_confirmed)
+#define EI_COMMAND_CHUNK_SAMPLES           960     // 60 ms @ 16 kHz
+#define EI_COMMAND_THRESHOLD               0.55f
 #define EI_COMMAND_MARGIN_UNKNOWN          0.18f   // Cách biệt cơ sở so với unknown/noise
 
 bool ei_command_init(void);
@@ -56,6 +56,11 @@ typedef struct {
 
 // Returns false only for invalid input or inference failure.
 bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, ei_command_result_t *out);
+
+// Inclusive speech boundaries in chunks, signed output offsets in samples.
+bool ei_command_window_offsets(int chunks, int first, int last, bool can_pad, int offsets[2]);
+// Both results must be valid. On rejection, *reason names the cause.
+const char *ei_command_confirm(const ei_command_result_t pair[2], const char **reason);
 
 #ifdef __cplusplus
 }

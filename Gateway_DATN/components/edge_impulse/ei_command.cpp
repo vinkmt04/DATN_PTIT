@@ -8,6 +8,7 @@ using namespace ModelCommand;
 #include "edge-impulse-sdk/classifier/ei_run_classifier.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include <math.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -53,6 +54,66 @@ static bool is_valid_local_command(const char *label) {
             strcmp(label, "tat_cong_tac") == 0 ||
             strcmp(label, "bat_den") == 0 ||
             strcmp(label, "tat_den") == 0);
+}
+
+// Căn theo hai biên tiếng nói để âm tiết lớn không kéo lệch cửa sổ.
+// Giữ khoảng đệm đầu câu khi có thể và đủ chỗ trượt ít nhất một chunk.
+bool ei_command_window_offsets(int chunks, int first, int last, bool can_pad, int offsets[2]) {
+    if (first < 0 || last < first || last >= chunks) return false;
+    const int step = EI_COMMAND_CHUNK_SAMPLES;
+    const int win = EI_COMMAND_WINDOW_SAMPLES;
+    const int max_off = chunks * step - win;
+    if (max_off < 0) return false;
+
+    int hi = max_off;
+    int onset_guard = (first >= 2) ? ((first - 2) * step) : 0;
+    if (hi > onset_guard) hi = onset_guard;
+
+    int lo = can_pad ? -2400 : 0;
+    int tail_need = (last + 1) * step - win;
+    if (tail_need > lo) lo = tail_need;
+    if (hi - lo < step) return false;
+
+    const int center = (first + last + 1) * step / 2;
+    const int desired = center - win / 2;
+    const int gap = 2 * step / 3;  // 40 ms
+    int start = desired - (gap / 2);
+    if (start < lo) start = lo;
+    if (start > hi - gap) start = hi - gap;
+    offsets[0] = start;
+    offsets[1] = start + gap;
+    return true;
+}
+
+const char *ei_command_confirm(const ei_command_result_t pair[2], const char **reason) {
+    const int best = pair[1].command_score > pair[0].command_score ? 1 : 0;
+    const auto &hi = pair[best];
+    const auto &lo = pair[1 - best];
+    *reason = "insufficient_consensus";
+    if (!hi.command || !lo.command || lo.command_score < 0.35f) return nullptr;
+
+    // Resolve ambiguity before comparing labels so a tie cannot vote by label order.
+    const float lead = fminf(hi.command_score - hi.runner_up_cmd_score,
+                             lo.command_score - lo.runner_up_cmd_score);
+    const float rival = (hi.runner_up_cmd_score + lo.runner_up_cmd_score) * 0.5f;
+    if (lead < 0.15f || rival >= 0.20f) {
+        *reason = "ambiguous_commands";
+        return nullptr;
+    }
+    if (strcmp(hi.command, lo.command) != 0) {
+        *reason = "conflict";
+        return nullptr;
+    }
+
+    if (!hi.matched) return nullptr;
+    if (hi.command_score >= 0.94f) return hi.command;
+    if (!lo.matched || lead < 0.25f) return nullptr;
+
+    // Both windows agree. Relax the mean by at most 3 points when rivals are weak.
+    const float mean = (hi.command_score + lo.command_score) * 0.5f;
+    const float required = fminf(0.78f, 0.75f + rival);
+    return (hi.command_score >= 0.88f || (lo.command_score >= 0.65f && mean >= required))
+               ? hi.command : nullptr;
 }
 
 bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, ei_command_result_t *out) {

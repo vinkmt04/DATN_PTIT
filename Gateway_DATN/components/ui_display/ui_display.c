@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include <stdatomic.h>
 #include <time.h>
 
 static const char *TAG = "ui_display";
@@ -50,8 +51,16 @@ static lv_disp_drv_t s_disp_drv;
 
 static volatile int64_t s_flush_start_us = 0;
 static volatile bool s_flush_in_progress = false;
+// UI task owns the request. The DMA callback only timestamps the final strip.
+static bool s_voice_frame_pending;
+static atomic_bool s_voice_last_strip;
+static atomic_uint s_voice_done_us;
 
 static bool notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx) {
+    if (atomic_load(&s_voice_last_strip)) {
+        atomic_store(&s_voice_last_strip, false);
+        atomic_store(&s_voice_done_us, (uint32_t)esp_timer_get_time());
+    }
     s_flush_in_progress = false;
     lv_disp_drv_t *disp_driver = (lv_disp_drv_t *)user_ctx;
     lv_disp_flush_ready(disp_driver);
@@ -73,6 +82,7 @@ typedef enum {
 typedef struct {
     ui_event_type_t type;
     union {
+        uint32_t voice_requested_us;
         gateway_device_state_t state;
         struct {
             char cmd_name[32];
@@ -97,10 +107,16 @@ typedef struct {
 
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map) {
     esp_lcd_panel_handle_t panel = (esp_lcd_panel_handle_t)drv->user_data;
+    if (s_voice_frame_pending && lv_disp_flush_is_last(drv)) {
+        s_voice_frame_pending = false;
+        atomic_store(&s_voice_last_strip, true);
+    }
     s_flush_start_us = esp_timer_get_time();
     s_flush_in_progress = true;
     esp_err_t err = esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, color_map);
     if (err != ESP_OK) {
+        s_voice_frame_pending = false;
+        atomic_store(&s_voice_last_strip, false);
         s_flush_in_progress = false;
         ESP_LOGE(TAG, "esp_lcd_panel_draw_bitmap failed: %s", esp_err_to_name(err));
         lv_disp_flush_ready(drv);
@@ -111,6 +127,8 @@ static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t 
 static void lvgl_wait_cb(lv_disp_drv_t *drv) {
     if (s_flush_in_progress && (esp_timer_get_time() - s_flush_start_us) > 200000LL) {
         ESP_LOGW(TAG, "SPI DMA flush timeout (>200ms) -> forcing lv_disp_flush_ready() recovery");
+        s_voice_frame_pending = false;
+        atomic_store(&s_voice_last_strip, false);
         s_flush_in_progress = false;
         lv_disp_flush_ready(drv);
         return;
@@ -298,8 +316,17 @@ static void ui_display_task(void *pvParameters) {
 
     s_last_interaction_us = esp_timer_get_time();
     int sec_counter = 0;
+    uint32_t voice_requested_us = 0, voice_started_us = 0;
 
     while (1) {
+        const uint32_t done_us = atomic_load(&s_voice_done_us);
+        if (done_us) {
+            atomic_store(&s_voice_done_us, 0);
+            ESP_LOGI(TAG, "[VOICE_FRAME] queue_ms=%u render_dma_ms=%u total_ms=%u",
+                     (unsigned)((voice_started_us - voice_requested_us) / 1000),
+                     (unsigned)((done_us - voice_started_us) / 1000),
+                     (unsigned)((done_us - voice_requested_us) / 1000));
+        }
         ui_event_msg_t discovery;
         if (s_ui_discovery_queue != NULL &&
             xQueuePeek(s_ui_discovery_queue, &discovery, 0) == pdTRUE &&
@@ -345,12 +372,17 @@ static void ui_display_task(void *pvParameters) {
                         break;
                     }
                     case UI_EVT_VOICE_SHOW:
+                        voice_requested_us = msg.data.voice_requested_us;
+                        voice_started_us = (uint32_t)esp_timer_get_time();
                         cancel_toast_hide_timer();
                         st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
                         ui_voice_overlay_update_wifi(sys_core_is_wifi_connected());
                         ui_voice_overlay_show();
+                        s_voice_frame_pending = true;
+                        lv_timer_ready(_lv_disp_get_refr_timer(NULL));
                         break;
                     case UI_EVT_VOICE_HIDE:
+                        s_voice_frame_pending = false;
                         cancel_toast_hide_timer();
                         ui_voice_overlay_hide();
                         if (s_is_idle) {
@@ -624,7 +656,10 @@ void ui_display_init(void) {
 void ui_display_show_voice_overlay(void) {
     if (!s_ui_event_queue) return;
     ui_event_msg_t msg = {.type = UI_EVT_VOICE_SHOW};
-    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(50));
+    msg.data.voice_requested_us = (uint32_t)esp_timer_get_time();
+    if (xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(50)) != pdTRUE) {
+        ESP_LOGW(TAG, "Voice overlay queue full");
+    }
 }
 
 void ui_display_update_audio_rms(uint16_t rms_level) {

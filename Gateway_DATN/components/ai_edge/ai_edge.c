@@ -21,7 +21,7 @@
 static const char *TAG = "ai_edge";
 
 #define BOOT_BUTTON_GPIO         0
-#define STREAM_CHUNK_SAMPLES            960    // 60ms @ 16kHz
+#define STREAM_CHUNK_SAMPLES EI_COMMAND_CHUNK_SAMPLES
 #define PREROLL_CHUNKS 8
 #define CMD_CAPTURE_CHUNKS (EI_COMMAND_BUFFER_SAMPLES / STREAM_CHUNK_SAMPLES)
 #define VOICE_START_MIN_CHUNKS           3      // 180ms liên tục; pre-roll vẫn giữ đầu câu
@@ -339,35 +339,6 @@ static void cmd_infer_finalize_unmet_command(uint32_t local_turn_id, const char 
     }
 }
 
-// Căn theo hai biên tiếng nói để âm tiết lớn không kéo lệch cửa sổ.
-// Giữ khoảng đệm đầu câu khi có thể và đủ chỗ trượt ít nhất một chunk.
-static bool cmd_window_offsets(int chunks, int first, int last, bool can_pad, int offsets[2]) {
-    if (first < 0 || last < first || last >= chunks) return false;
-    const int step = STREAM_CHUNK_SAMPLES;
-    const int win = EI_COMMAND_WINDOW_SAMPLES;
-    const int max_off = chunks * step - win;
-    if (max_off < 0) return false;
-
-    int hi = max_off;
-    int onset_guard = (first >= 2) ? ((first - 2) * step) : 0;
-    if (hi > onset_guard) hi = onset_guard;
-
-    int lo = can_pad ? -2400 : 0;
-    int tail_need = (last + 1) * step - win;
-    if (tail_need > lo) lo = tail_need;
-    if (hi - lo < step) return false;
-
-    const int center = (first + last + 1) * step / 2;
-    const int desired = center - win / 2;
-    const int gap = 2 * step / 3;  // 40 ms
-    int start = desired - (gap / 2);
-    if (start < lo) start = lo;
-    if (start > hi - gap) start = hi - gap;
-    offsets[0] = start;
-    offsets[1] = start + gap;
-    return true;
-}
-
 static void cmd_pad_left(int16_t *dst, const int16_t *src, int pad, const int *quiet, int n) {
     if (!n) {
         memset(dst, 0, pad * sizeof(*dst));
@@ -380,52 +351,6 @@ static void cmd_pad_left(int16_t *dst, const int16_t *src, int pad, const int *q
         }
     }
     memcpy(dst + pad, src, (EI_COMMAND_WINDOW_SAMPLES - pad) * sizeof(*dst));
-}
-
-// Chỉ báo conflict khi hai cửa sổ chọn hai lệnh khác nhau.
-static const char *cmd_confirmed(const ei_command_result_t pair[2], const char **reason) {
-    *reason = "insufficient_consensus";
-    const ei_command_result_t *a = &pair[0];
-    const ei_command_result_t *b = &pair[1];
-
-    if (a->command && b->command && strcmp(a->command, b->command) != 0 &&
-        a->command_score >= 0.35f && b->command_score >= 0.35f) {
-        *reason = "conflict";
-        return NULL;
-    }
-
-    // Hai cửa sổ chồng lấn mạnh. Từ chối nếu điểm lệnh thứ hai trung bình >= 20%.
-    if ((a->runner_up_cmd_score + b->runner_up_cmd_score) * 0.5f >= 0.20f) {
-        *reason = "ambiguous_commands";
-        return NULL;
-    }
-
-    if (a->matched && b->matched && a->label && b->label && strcmp(a->label, b->label) == 0) {
-        const bool a_clear = (a->confidence - a->runner_up_cmd_score) >= 0.25f;
-        const bool b_clear = (b->confidence - b->runner_up_cmd_score) >= 0.25f;
-        if (a_clear && b_clear) {
-            const float hi = (a->confidence > b->confidence) ? a->confidence : b->confidence;
-            const float lo = (a->confidence < b->confidence) ? a->confidence : b->confidence;
-            const float mean = (a->confidence + b->confidence) * 0.5f;
-            if ((lo >= 0.65f && mean >= 0.78f) || (hi >= 0.88f && lo >= 0.55f)) {
-                return a->label;
-            }
-        }
-    }
-
-    // A strong match still needs the same command in the other window.
-    // Compare its lead over the competing command, not the competitor alone.
-    const ei_command_result_t *hi = a->confidence >= b->confidence ? a : b;
-    const ei_command_result_t *lo = hi == a ? b : a;
-    if (!hi->matched || hi->confidence < 0.94f || !hi->label || !lo->command ||
-        strcmp(hi->label, lo->command) != 0 || lo->command_score < 0.35f) {
-        return NULL;
-    }
-    if (lo->command_score - lo->runner_up_cmd_score < 0.15f) {
-        *reason = "ambiguous_commands";
-        return NULL;
-    }
-    return hi->label;
 }
 
 static void cmd_infer_task(void *arg) {
@@ -552,7 +477,7 @@ static void cmd_infer_task(void *arg) {
         }
 
         int offsets[2];
-        if (!cmd_window_offsets(num_chunks, b_first, b_last,
+        if (!ei_command_window_offsets(num_chunks, b_first, b_last,
                                 s_cmd_infer_centered_buf != NULL, offsets)) {
             cmd_infer_finalize_cloud_turn(local_turn_id, "no_complete_pair");
             continue;
@@ -596,7 +521,7 @@ static void cmd_infer_task(void *arg) {
 
         const char *reason = "inference_failed";
         const bool late_speech = (last_speech >= CMD_CAPTURE_CHUNKS - 2);
-        const char *accepted = failed ? NULL : cmd_confirmed(pair, &reason);
+        const char *accepted = failed ? NULL : ei_command_confirm(pair, &reason);
         if (accepted && is_command_device_enabled(accepted) && is_command_device_online(accepted)) {
             taskENTER_CRITICAL(&s_infer_mux);
             bool is_valid_match = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
@@ -889,6 +814,8 @@ static void audio_recording_task(void *arg) {
                         s_edge_state = AI_EDGE_STATE_COMMAND_LISTENING;
                         taskEXIT_CRITICAL(&s_infer_mux);
 
+                        // Let the GUI task draw while this task prepares audio and the WebSocket.
+                        ui_display_show_voice_overlay();
                         local_samples = 0;
                         command_speech_started = false;
                         wake_dma_flushed = false;
@@ -915,7 +842,6 @@ static void audio_recording_task(void *arg) {
                         taskEXIT_CRITICAL(&s_infer_mux);
                         if (still_valid) {
                             audio_hal_play_wake_sound();
-                            ui_display_show_voice_overlay();
                         }
                     } else {
                         prev_wake_rms = rms;
