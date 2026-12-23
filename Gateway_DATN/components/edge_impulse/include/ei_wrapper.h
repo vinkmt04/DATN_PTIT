@@ -57,10 +57,20 @@ typedef struct {
 // Returns false only for invalid input or inference failure.
 bool ei_command_classify(const int16_t *audio_buffer, size_t num_samples, ei_command_result_t *out);
 
-// Inclusive speech boundaries in chunks, signed output offsets in samples.
-bool ei_command_window_offsets(int chunks, int first, int last, bool can_pad, int offsets[2]);
+// Prepare two overlapping views in a private EI_COMMAND_BUFFER_SAMPLES snapshot.
+// The pointers are valid until the worker releases this snapshot.
+typedef struct {
+    const int16_t *audio[2];
+    int offsets[2];
+    int first, last, threshold;
+    bool partial;  // Only the union of both windows is guaranteed to cover the command.
+    float gain;
+} ei_command_pair_t;
+bool ei_command_prepare(int16_t *snapshot, int chunks, const int *rms, const uint8_t *vad,
+                        int ambient, ei_command_pair_t *out);
+bool ei_command_classify_view(const ei_command_pair_t *views, int index, ei_command_result_t *out);
 // Both results must be valid. On rejection, *reason names the cause.
-const char *ei_command_confirm(const ei_command_result_t pair[2], const char **reason);
+const char *ei_command_confirm(const ei_command_result_t pair[2], bool partial, const char **reason);
 
 #ifdef __cplusplus
 }

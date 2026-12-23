@@ -15,7 +15,7 @@ import tempfile
 import wave
 
 import numpy as np
-from scipy.signal import lfilter
+from scipy.signal import butter, lfilter
 import webrtcvad
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,10 +40,26 @@ def dc_filter(x):
     return lfilter([.96722728, -1.93445457, .96722728], [1, -1.93338092, .93552890], x)
 
 
-def export_cases(root, include_room=True):
+def acoustic_cases(x, label, noise):
+    """Paired synthetic stress tests. These are not measurements of a specific enclosure."""
+    # Keep timing and background identical within each pair. Only vary one factor.
+    speech = x * (280.0 / max(np.std(x), 1.0))
+    low = lfilter(*butter(2, 3000, fs=RATE), speech)
+    reflected = speech.copy()
+    delay = RATE * 12 // 1000
+    reflected[delay:] += 0.35 * speech[:-delay]
+    background = noise * (45.0 / max(np.std(noise), 1.0))
+    for name, audio in (('reference', speech), ('soft', speech * .5), ('loud', speech * 2),
+                        ('lowpass', low), ('reflection', reflected)):
+        yield f'{name}/{label}', np.pad(audio, (CHUNK * 5, 24000)) + background, label
+
+
+def export_cases(root, include_room=True, acoustics=False):
     files = json.loads((root / 'info.labels').read_text(encoding='utf8'))['files']
     noise_candidates = sorted((DATA / 'dataset/noise').glob('*.wav'))
     room = dc_filter(read_wav(noise_candidates[-1])) if (include_room and noise_candidates) else None
+    if acoustics and room is None:
+        raise ValueError('--acoustics requires a background WAV in dataset_tools/dataset/noise')
     rng = np.random.default_rng(2026)
 
     seen = set()
@@ -80,12 +96,14 @@ def export_cases(root, include_room=True):
                 n = room[start:start + len(y)]
                 y_noisy = y + n * (45.0 / max(1.0, np.std(n)))
                 yield f'room/{label}', y_noisy, label
-                # Closed V10 box + shared 5V rail stress test (muffled speech peak ~1250, floor ~50)
+                # Historical box5v proxy: amplitude and noise only.
                 box_scale = 1250.0 / max(np.max(np.abs(x)), 1.0)
                 yb = np.pad(x * box_scale, (300 * 16, 24000))
                 sb = rng.integers(0, len(room) - len(yb))
                 nb = room[sb:sb + len(yb)]
                 yield f'box5v/{label}', yb + nb * (50.0 / max(1.0, np.std(nb))), label
+                if acoustics:
+                    yield from acoustic_cases(x, label, nb)
         elif label == 'unknown':
             # Short unknown clips padded as a spoken utterance
             if len(x) <= 32000:
@@ -102,6 +120,14 @@ def export_cases(root, include_room=True):
             yield 'stream/noise', y, 'noise'
 
 
+def vad_chunk(vad, chunk, gain):
+    samples = np.clip(chunk.astype(np.int32) * gain, -32767, 32767).astype('<i2')
+    # Both 30 ms frames must advance the detector, even when the first is speech.
+    first = vad.is_speech(samples[:480].tobytes(), RATE)
+    second = vad.is_speech(samples[480:].tobytes(), RATE)
+    return int(first or second)
+
+
 def encode(path, trials):
     rows = []
     with path.open('wb') as f:
@@ -114,18 +140,14 @@ def encode(path, trials):
             y = dc_filter(np.clip(x, -32768, 32767))
             pad_rem = (-len(y)) % CHUNK
             pcm = np.clip(np.pad(y, (0, pad_rem)), -32768, 32767).astype('<i2').reshape(-1, CHUNK)
-            # WebRTC VAD mode 3 with x4 pre-gain (matching audio_hal.c)
+            # Approximation: WebRTC mode 3 does not reproduce ESP's trigger state.
             vad_raw = webrtcvad.Vad(3)
             vad_inst = webrtcvad.Vad(3)
             rows.append((kind, expected))
             f.write(struct.pack('<i', len(pcm)))
             for chunk in pcm:
-                samples = np.clip(chunk.astype(np.int32) * 4, -32767, 32767).astype('<i2')
-                # 960 samples = two 30ms (480-sample) frames
-                f0 = samples[:480].tobytes()
-                f1 = samples[480:960].tobytes()
-                raw_v = int(vad_raw.is_speech(f0, RATE) or vad_raw.is_speech(f1, RATE))
-                inst_v = int(vad_inst.is_speech(f0, RATE) or vad_inst.is_speech(f1, RATE))
+                raw_v = vad_chunk(vad_raw, chunk, 4)
+                inst_v = vad_chunk(vad_inst, chunk, 3)
                 flags = raw_v | (inst_v << 1)
                 f.write(bytes((flags, 20)))  # ambient=20
                 f.write(chunk.tobytes())
@@ -352,32 +374,6 @@ static bool old_window_offsets(const int *rms, int chunks, int threshold, int fi
     return true;
 }
 
-static bool new_window_offsets(const int *rms, int chunks, int threshold, int first,
-                               int last, int offsets[2]) {
-    if (first < 0 || last < first || last >= chunks) return false;
-    const int step = 960, win = 19200, max_off = chunks * step - win;
-    if (max_off < 0) return false;
-    int hi = max_off;
-    int onset_guard = (first >= 2) ? ((first - 2) * step) : 0;
-    if (hi > onset_guard) hi = onset_guard;
-    int lo = -2400;
-    int tail_need = (last + 1) * step - win;
-    if (tail_need > lo) lo = tail_need;
-    if (hi - lo < step) return false;
-    int64_t weighted = 0, total = 0;
-    for (int k = first; k <= last; ++k) {
-        int w = rms[k] - threshold;
-        if (w > 0) { weighted += (int64_t)w * (k * step + step / 2); total += w; }
-    }
-    int center = total ? (int)(weighted / total) : ((first + last + 1) * step / 2);
-    int desired = center - (win / 2);
-    int gap = step;
-    int start = std::clamp(desired - (gap / 2), lo, hi - gap);
-    offsets[0] = start;
-    offsets[1] = start + gap;
-    return true;
-}
-
 static void pad_left_buf(int16_t *dst, const int16_t *src, int pad, const int *quiet, int n) {
     if (!n) memset(dst, 0, pad * sizeof(*dst));
     else {
@@ -388,33 +384,6 @@ static void pad_left_buf(int16_t *dst, const int16_t *src, int pad, const int *q
         }
     }
     memcpy(dst + pad, src, (19200 - pad) * sizeof(*dst));
-}
-
-static const char *new_cmd_confirmed(const ei_command_result_t pair[2]) {
-    const ei_command_result_t *a = &pair[0], *b = &pair[1];
-    if (a->command && b->command && strcmp(a->command, b->command) != 0 &&
-        a->command_score >= 0.35f && b->command_score >= 0.35f) return nullptr;
-    if (a->matched && b->matched && a->label && b->label && strcmp(a->label, b->label) == 0) {
-        if ((a->confidence - a->runner_up_cmd_score) >= 0.25f &&
-            (b->confidence - b->runner_up_cmd_score) >= 0.25f) {
-            float hi = std::max(a->confidence, b->confidence);
-            float lo = std::min(a->confidence, b->confidence);
-            float mean = (a->confidence + b->confidence) * 0.5f;
-            if ((lo >= 0.65f && mean >= 0.78f) || (hi >= 0.88f && lo >= 0.55f)) return a->label;
-        }
-    }
-    for (int i = 0; i < 2; ++i) {
-        const ei_command_result_t *hi = &pair[i], *lo = &pair[1 - i];
-        if (!hi->matched || !hi->label || hi->confidence < 0.94f) continue;
-        if ((hi->confidence - hi->unknown_score) < 0.30f || (hi->confidence - hi->noise_score) < 0.30f) continue;
-        if (hi->runner_up_cmd_score >= 0.15f) continue;
-        bool lo_same = (lo->command && strcmp(lo->command, hi->label) == 0);
-        float lo_other = lo_same ? lo->runner_up_cmd_score : lo->command_score;
-        if (lo_other >= 0.25f) return nullptr;
-        float lo_same_sc = lo_same ? lo->command_score : 0.0f;
-        if (lo_same_sc >= 0.35f && lo->unknown_score < 0.80f) return hi->label;
-    }
-    return nullptr;
 }
 
 static int run_2win_pipeline(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient,
@@ -495,13 +464,24 @@ static int run_2win_pipeline(const int16_t *pcm, const uint8_t *flags, int nchun
         if (crms[k] > max_rms) max_rms = crms[k];
         if (snap_w[k]) wcnt++;
     }
-    int sorted_r[25];
-    memcpy(sorted_r, crms, (size_t)num_chunks * sizeof(int));
-    std::sort(sorted_r, sorted_r + num_chunks);
-    int amb_i = is_new ? std::max((int)noise_ema, sorted_r[num_chunks / 5]) : (int)noise_ema;
+    if (is_new) {
+        ei_command_pair_t views{};
+        ei_command_result_t pair[2]{};
+        *out_lat_ms = (dispatch_chunk - voice_start_chunk) * 60;
+        *out_calls = 0;
+        if (!ei_command_prepare(snap, num_chunks, crms, snap_w, (int)noise_ema, &views)) return 5;
+        for (int i = 0; i < 2; ++i) {
+            ++*out_calls;
+            *out_lat_ms += 560;
+            if (!ei_command_classify_view(&views, i, &pair[i])) return 5;
+        }
+        const char *reason;
+        const char *acc = ei_command_confirm(pair, views.partial, &reason);
+        return acc ? label_idx(acc) : 5;
+    }
+    int amb_i = (int)noise_ema;
     int user_t = std::max(amb_i * 2 + 20, (int)(max_rms * 0.32f));
-    int bound_t = is_new ? std::max((int)(amb_i * 1.55f + 14.0f), amb_i + (int)((max_rms - amb_i) * 0.16f))
-                         : std::max((int)(amb_i * 1.60f + 15.0f), (int)(max_rms * 0.18f));
+    int bound_t = std::max((int)(amb_i * 1.60f + 15.0f), (int)(max_rms * 0.18f));
     int f1 = -1, l1 = -1, bf = -1, bl = -1, tail = 0, sg = 0;
     bool mc = false;
     for (int k = 0; k < num_chunks; ++k) {
@@ -521,20 +501,8 @@ static int run_2win_pipeline(const int16_t *pcm, const uint8_t *flags, int nchun
     for (int k = 0; k < num_chunks; ++k)
         if ((k < bf || k > bl) && crms[k] <= qlim) qchunks[qcnt++] = k;
 
-    if (is_new && num_chunks < 25) {
-        int tsrc = qcnt ? qchunks[qcnt - 1] : (num_chunks - 1);
-        for (int k = num_chunks; k < 25; ++k) {
-            const int16_t *bg = snap + tsrc * CHUNK;
-            int16_t *dst = snap + k * CHUNK;
-            bool rev = ((k - num_chunks) & 1) == 0;
-            for (int i = 0; i < CHUNK; ++i) dst[i] = bg[rev ? (CHUNK - 1 - i) : i];
-            crms[k] = crms[tsrc];
-        }
-        num_chunks = 25;
-    }
     int offs[2];
-    bool ok_off = is_new ? new_window_offsets(crms, num_chunks, bound_t, bf, bl, offs)
-                         : old_window_offsets(crms, num_chunks, bound_t, bf, bl, offs);
+    bool ok_off = old_window_offsets(crms, num_chunks, bound_t, bf, bl, offs);
     if (!ok_off) { *out_lat_ms = (dispatch_chunk - voice_start_chunk) * 60; *out_calls = 0; return 5; }
 
     ei_command_result_t pair[2] = {};
@@ -547,24 +515,20 @@ static int run_2win_pipeline(const int16_t *pcm, const uint8_t *flags, int nchun
     }
     *out_lat_ms = (dispatch_chunk - voice_start_chunk) * 60 + 2 * 560;
     *out_calls = 2;
-    if (!is_new) {
-        for (int i = 0; i < 2; ++i) {
-            bool old_m = pair[i].confidence >= 0.85f &&
-                         (pair[i].confidence - pair[i].unknown_score) >= 0.20f &&
-                         (pair[i].confidence - pair[i].noise_score) >= 0.20f &&
-                         is_valid_local_command(pair[i].label);
-            if (!old_m) return 5;
-        }
-        return strcmp(pair[0].label, pair[1].label) == 0 ? label_idx(pair[0].label) : 5;
+    for (int i = 0; i < 2; ++i) {
+        bool old_m = pair[i].confidence >= 0.85f &&
+                     (pair[i].confidence - pair[i].unknown_score) >= 0.20f &&
+                     (pair[i].confidence - pair[i].noise_score) >= 0.20f &&
+                     is_valid_local_command(pair[i].label);
+        if (!old_m) return 5;
     }
-    const char *acc = new_cmd_confirmed(pair);
-    return acc ? label_idx(acc) : 5;
+    return strcmp(pair[0].label, pair[1].label) == 0 ? label_idx(pair[0].label) : 5;
 }
 
-static int run_head(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient, int *out_lat_ms, int *out_calls) {
+static int run_legacy_strict(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient, int *out_lat_ms, int *out_calls) {
     return run_2win_pipeline(pcm, flags, nchunks, ambient, false, out_lat_ms, out_calls);
 }
-static int run_candidate(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient, int *out_lat_ms, int *out_calls) {
+static int run_current(const int16_t *pcm, const uint8_t *flags, int nchunks, int ambient, int *out_lat_ms, int *out_calls) {
     return run_2win_pipeline(pcm, flags, nchunks, ambient, true, out_lat_ms, out_calls);
 }
 
@@ -595,8 +559,8 @@ int main(int argc, char **argv) {
         }
         int lat0 = 0, calls0 = 0, lat1 = 0, calls1 = 0, lat2 = 0, calls2 = 0;
         int p0 = run_b27ffcb(pcm, fl, n, amb, &lat0, &calls0);
-        int p1 = run_head(pcm, fl, n, amb, &lat1, &calls1);
-        int p2 = run_candidate(pcm, fl, n, amb, &lat2, &calls2);
+        int p1 = run_legacy_strict(pcm, fl, n, amb, &lat1, &calls1);
+        int p2 = run_current(pcm, fl, n, amb, &lat2, &calls2);
         fprintf(out, "%d,%d,%d,%d,%d,%d,%d,%d,%d\n", p0, lat0, calls0, p1, lat1, calls1, p2, lat2, calls2);
         free(pcm);
         free(fl);
@@ -648,8 +612,8 @@ def report(rows, out_path):
         m_ok = sum(m == exp_idx for m in matches) if items[0][0] in CMD_LABELS else sum(m == 5 for m in matches)
         print(f'{items[0][0]:14s} {len(items):4d} | {top_ok:4d}/{len(items):<2d} {m_ok:4d}/{len(items):<3d} | {c.tolist()}')
 
-    print('\n=== 2. STREAMING PIPELINE: b27ffcb vs HEAD vs CANDIDATE ===')
-    print(f'{"scenario":20s} {"n":4s} | {"b27ffcb ok/err/miss (ms)":28s} | {"HEAD ok/err/miss (ms)":28s} | {"CAND ok/err/miss (ms)":28s}')
+    print('\n=== 2. STREAMING PIPELINE: b27ffcb vs LEGACY_85 vs CURRENT ===')
+    print(f'{"scenario":20s} {"n":4s} | {"b27ffcb ok/err/miss (ms)":28s} | {"LEGACY_85 ok/err/miss (ms)":28s} | {"CURRENT ok/err/miss (ms)":28s}')
     for kind, items in by_kind.items():
         if kind.startswith('direct/'):
             continue
@@ -689,13 +653,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--export', type=Path, default=DATA / 'control-export')
     parser.add_argument('--distro', default='Ubuntu-22.04')
+    parser.add_argument('--acoustics', action='store_true',
+                        help='Add paired level, high-frequency loss and reflection trials')
     args = parser.parse_args()
     linux = ['wsl.exe', '-d', args.distro, '--exec'] if os.name == 'nt' else []
     with tempfile.TemporaryDirectory(prefix='cmd-replay-') as tmp:
         work = Path(tmp)
         (work / 'Makefile').write_text(MAKE, encoding='utf8', newline='\n')
         (work / 'main.cpp').write_text(HARNESS, encoding='utf8', newline='\n')
-        rows = encode(work / 'audio', export_cases(args.export))
+        rows = encode(work / 'audio', export_cases(args.export, acoustics=args.acoustics))
         print(f'Encoded {len(rows)} command trials from {args.export}. Running WSL g++ benchmark...')
         run_wsl(work, linux)
         report(rows, work / 'out.csv')

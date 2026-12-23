@@ -195,6 +195,7 @@ struct WakeRun {
 
 struct WakeEvidence {
     float peak{}, best_pair{}, strong_pair{};
+    int64_t strong_end_frame{};
     bool require_pair{};
     WakeDecision decision{};
     // Cache the exact last inference, separately from the representative vote.
@@ -299,12 +300,19 @@ struct WakeEvidence {
         return center < lo ? lo : (center > hi ? hi : center);
     }
 
-    static constexpr bool is_contrary(const WakeWindow &w, const WakeEndpoint &end) {
-        // At a complete ending, a similar label winning over all other
-        // speech labels must not be masked by an earlier high prefix score.
+    constexpr bool is_contrary(const WakeWindow &w, const WakeEndpoint &end) const {
+        if (w.similar <= w.cherry) return false;
         const bool suffix = (end.settled || end.faded) && w.similar > sim_view_max &&
                             w.similar > w.unknown;
-        return w.similar > w.cherry && (w.similar >= contrary || suffix);
+        if (!suffix && w.similar < contrary) return false;
+        // A split final vote is neutral only when two clean, distinct views
+        // already agree and the later one actually covers the final syllable.
+        constexpr float split_margin = 0.10f;
+        const bool split = w.similar - w.cherry < split_margin && w.cherry > w.unknown;
+        if (!split || !end.settled || !end.faded || context != WakeContext::Quiet ||
+            negatives || end.energy_span < min_word_span || !covers_word(w.frame, end.span, true))
+            return true;
+        return !strong_pair || !covers_word(strong_end_frame, end.span);
     }
 
     // Smoothed score of two distinct views of the same utterance, or 0.
@@ -436,7 +444,10 @@ struct WakeEvidence {
                 if (score > best_pair) best_pair = score;
                 if (score >= early_mean && a.cherry >= strong && b.cherry >= strong &&
                     a.similar <= early_similarity && b.similar <= early_similarity &&
-                    score > strong_pair) strong_pair = score;
+                    score >= strong_pair) {
+                    strong_pair = score;
+                    strong_end_frame = b.frame;
+                }
             }
         }
     }
