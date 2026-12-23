@@ -55,7 +55,8 @@ static volatile bool s_is_wake_sound_playing = false;
 static volatile TickType_t s_wake_sound_start_tick = 0;
 static volatile TickType_t s_wake_sound_dma_done_tick = 0;
 static volatile size_t s_wake_sound_bytes_pending = 0;
-enum { WAKE_TX_DRAIN_MS = 200, WAKE_SETTLE_MS = 20 };
+// Retain one RX descriptor (500 samples at 16 kHz) before opening VAD.
+enum { WAKE_TX_DRAIN_MS = 200, WAKE_SETTLE_MS = 20, MIC_DMA_FRAMES = 500 };
 
 static uint32_t get_tx_buffered_bytes(void) {
     if (!tx_ringbuf || s_tx_rb_size == 0) return 0;
@@ -232,7 +233,7 @@ void audio_hal_init(void) {
     // --- FROM init_microphone() ---
     i2s_chan_config_t rx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     rx_chan_cfg.dma_desc_num = 16;
-    rx_chan_cfg.dma_frame_num = 500; // 16 * 500 = 8000 samples = 500ms hardware DMA buffer (chống tràn hoàn toàn trong 206ms inference)
+    rx_chan_cfg.dma_frame_num = MIC_DMA_FRAMES;
     ESP_ERROR_CHECK(i2s_new_channel(&rx_chan_cfg, NULL, &rx_handle));
 
     i2s_std_config_t rx_std_cfg = {
@@ -570,9 +571,9 @@ bool audio_hal_poll_wake_recording(void) {
     if (s_wake_sound_bytes_pending == 0 && s_wake_sound_dma_done_tick != 0) {
         const int32_t remaining = (int32_t)(s_wake_sound_dma_done_tick - now);
         if (remaining > 0) {
-            // Preserve RX during the final acoustic guard interval. The
-            // first command read consumes it as pre-roll after the guard.
-            if (remaining > (int32_t)pdMS_TO_TICKS(WAKE_SETTLE_MS)) audio_hal_flush_rx();
+            // Preserve the last RX block as pre-roll without opening VAD early.
+            const int keep_ms = (MIC_DMA_FRAMES * 1000 + SAMPLE_RATE - 1) / SAMPLE_RATE;
+            if (remaining > (int32_t)pdMS_TO_TICKS(keep_ms)) audio_hal_flush_rx();
             return false;
         }
         s_is_wake_sound_playing = false;

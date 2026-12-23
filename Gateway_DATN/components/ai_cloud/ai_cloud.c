@@ -354,6 +354,30 @@ static const char *find_json_key_val(const char *obj_start, const char *obj_end,
     return NULL;
 }
 
+// Only veto a tool that contradicts a standalone command. Never infer a
+// command from a fragment of a question, a negation or a multi-device request.
+static bool stt_conflicts_with_tool(const char *text, uint8_t device, const char *action, int brightness) {
+    if (!device || !text || !*text) return false;
+    char phrase[32];
+    size_t n = 0;
+    for (; *text; ++text) {
+        char c = *text;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+        if (n == sizeof(phrase) - 1) return false;
+        phrase[n++] = (c >= 'A' && c <= 'Z') ? c + 'a' - 'A' : c;
+    }
+    while (n && (phrase[n-1] == '.' || phrase[n-1] == '!')) --n;
+    phrase[n] = '\0';
+    const bool on = !strcmp(phrase, "bậtđèn") || !strcmp(phrase, "bậtcôngtắc");
+    const bool off = !strcmp(phrase, "tắtđèn") || !strcmp(phrase, "tắtcôngtắc");
+    if (!on && !off) return false;
+    const uint8_t target = strstr(phrase, "đèn") ? TOOL_BIT_DIMMER : TOOL_BIT_RELAY;
+    if (target != device) return true;
+    if (!strcmp(action, "turn_on") || !strcmp(action, "on")) return off;
+    if (!strcmp(action, "turn_off") || !strcmp(action, "off")) return on;
+    return !strcmp(action, "set_brightness") && (brightness == 0 ? on : off);
+}
+
 static bool stt_mentions_missing_device(const char *stt, const gateway_device_state_t *st) {
     if (!stt || !st || stt[0] == '\0') return false;
     char lower[256];
@@ -729,7 +753,11 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
                 gateway_device_state_t cur_st;
                 gateway_state_get(&cur_st);
 
-                if (strcmp(fn_name, "control_dimmer") == 0) {
+                if (stt_conflicts_with_tool(s_last_stt_text, dev_bit, action, brightness)) {
+                    ESP_LOGW(TAG, "[TOOL GUARD] Transcript conflicts with %s/%s", fn_name, action);
+                    snprintf(result_msg, sizeof(result_msg), "Tôi chưa nghe rõ lệnh, bạn nói lại giúp tôi nhé");
+                    item_error = true;
+                } else if (strcmp(fn_name, "control_dimmer") == 0) {
                     if (!cur_st.dimmer_registered) {
                         ESP_LOGW(TAG, ">>> [TOOL GUARD]: control_dimmer - Đèn chưa đăng ký vào mạng Thread <<<");
                         snprintf(result_msg, sizeof(result_msg), "Lỗi: Đèn chưa được kết nối vào hệ thống");

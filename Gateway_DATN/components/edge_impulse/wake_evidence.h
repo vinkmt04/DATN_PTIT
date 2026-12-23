@@ -432,14 +432,16 @@ struct WakeEvidence {
 
     // Age each pair by the audio it actually
     // covers. A weak later pair cannot renew an expired strong one.
-    constexpr void refresh_pairs(uint64_t end_frame) {
+    constexpr void refresh_pairs(uint64_t end_frame, int required_span = 0) {
         best_pair = strong_pair = 0;
         const int64_t end = (int64_t)end_frame * EI_WAKEWORD_SUBFRAME_SAMPLES;
         for (int j = 1; j < view_count; ++j) {
             const auto &b = views[j];
+            if (required_span && !covers_word(b.frame, required_span)) continue;
             if (end - (b.frame * stride + width) > EI_WAKEWORD_SLICE_SAMPLES + stride) continue;
             for (int i = 0; i < j; ++i) {
                 const auto &a = views[i];
+                if (required_span && !covers_word(a.frame, required_span)) continue;
                 const float score = pair_score(a, b);
                 if (score > best_pair) best_pair = score;
                 if (score >= early_mean && a.cherry >= strong && b.cherry >= strong &&
@@ -532,8 +534,18 @@ struct WakeEvidence {
             }
         }
 
-        refresh_pairs(end.settled ? cluster_end : now);
-        if (end.energy_span < min_word_span) return decision;
+        // A fast call needs two distinct views covering the final word.
+        // No early trigger, single-view rescue or partial prefix for this path.
+        const bool short_word = end.energy_span < min_word_span;
+        refresh_pairs(end.settled ? cluster_end : now, short_word && end.settled ? end.span : 0);
+        if (short_word) {
+            if (end.energy_span >= min_eval_span && end.active >= min_eval_span &&
+                end.settled && end.faded && context == WakeContext::Quiet &&
+                !negatives && strong_pair && w.full && !w.clipped &&
+                covers_word(w.frame, end.span) && w.cherry >= strong && w.similar <= early_similarity)
+                decision = WakeDecision::Accepted;
+            return decision;
+        }
 
         // The early path expires after one slice. Expiry alone never wakes
         // the device: continued speech must pass the normal endpoint rules.

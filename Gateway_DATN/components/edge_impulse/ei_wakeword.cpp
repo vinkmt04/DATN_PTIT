@@ -344,7 +344,7 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
     };
     // Wait for the endpoint before ruling out short speech. Once it has
     // settled, sliding the same word again cannot add another syllable.
-    if (endpoint.settled && endpoint.energy_span < WakeEvidence::min_word_span) {
+    if (endpoint.settled && endpoint.energy_span < WakeEvidence::min_eval_span) {
         s_evidence.decision = WakeDecision::Rejected;
         if (s_evidence.view_count)
             ESP_LOGI(TAG, "[WAKE_REJECT] short span=%d energy_span=%d", run_span, endpoint.energy_span);
