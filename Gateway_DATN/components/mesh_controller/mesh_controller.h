@@ -20,6 +20,10 @@ void mesh_controller_set_dimmer(bool on, uint8_t brightness);
 // Điều khiển Công tắc Relay 1 kênh (Bật / Tắt)
 void mesh_controller_set_relay(bool on);
 
+// Callback báo kết quả xác nhận CoAP thực từ Node (confirmed=true: ACK, false: timeout/error)
+typedef void (*mesh_actuator_result_cb_t)(bool is_dimmer, bool confirmed);
+void mesh_controller_set_actuator_result_callback(mesh_actuator_result_cb_t cb);
+
 #ifdef __cplusplus
 }
 #endif

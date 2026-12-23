@@ -154,7 +154,7 @@ const ei_impulse_t impulse_1193447_1 = {
     .project_name = "control 1.2s",
     .impulse_id = 1,
     .impulse_name = "Impulse #1",
-    .deploy_version = 7,
+    .deploy_version = 8,
 
     .nn_input_frame_size = 1264,
     // note a sample is 1 value from EVERY channel

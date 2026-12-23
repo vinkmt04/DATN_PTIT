@@ -28,6 +28,12 @@ static bool    s_dimmer_has_prev = false;
 static bool    s_dimmer_prev_on = false;
 static uint8_t s_dimmer_prev_bri = 0;
 
+static mesh_actuator_result_cb_t s_actuator_result_cb = NULL;
+
+void mesh_controller_set_actuator_result_callback(mesh_actuator_result_cb_t cb) {
+    s_actuator_result_cb = cb;
+}
+
 // Callback nhận dữ liệu DHT11 từ sensor_client (Thread CoAP)
 static void on_thread_sensor_snapshot(const sensor_client_data_t *data) {
     if (!data) return;
@@ -75,6 +81,9 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
             }
             ESP_LOGI(TAG, "Dimmer brightness confirmed from Thread Mesh: %d%%", confirmed_value);
         }
+        if (s_actuator_result_cb) {
+            s_actuator_result_cb(device == ACTUATOR_DIMMER, true);
+        }
         return;
     }
 
@@ -110,6 +119,9 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
         s_dimmer_has_prev = false;
         if (status == ACTUATOR_TIMEOUT)
             gateway_state_set_single_node_online("dimmer", thread_gateway_is_dimmer_online());
+    }
+    if (s_actuator_result_cb) {
+        s_actuator_result_cb(device == ACTUATOR_DIMMER, false);
     }
 }
 

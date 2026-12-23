@@ -94,7 +94,7 @@
 #define EI_CLASSIFIER_PROJECT_ID                 1193447
 #define EI_CLASSIFIER_PROJECT_OWNER              "vinkmt"
 #define EI_CLASSIFIER_PROJECT_NAME               "control 1.2s"
-#define EI_CLASSIFIER_PROJECT_DEPLOY_VERSION     7
+#define EI_CLASSIFIER_PROJECT_DEPLOY_VERSION     8
 // How many values the ML model expects, i.e. what the preprocessing (DSP) block outputs.
 #define EI_CLASSIFIER_NN_INPUT_FRAME_SIZE        1264
 // Sample frames per inference (window size * frequency). For images: width * height.
@@ -228,7 +228,7 @@
 // Studio version that generated this library.
 #define EI_STUDIO_VERSION_MAJOR             1
 #define EI_STUDIO_VERSION_MINOR             98
-#define EI_STUDIO_VERSION_PATCH             23
+#define EI_STUDIO_VERSION_PATCH             25
 
 #if ((EI_CLASSIFIER_INFERENCING_ENGINE == EI_CLASSIFIER_TFLITE) ||      (EI_CLASSIFIER_INFERENCING_ENGINE == EI_CLASSIFIER_DRPAI)) &&      EI_CLASSIFIER_USE_FULL_TFLITE == 1
 

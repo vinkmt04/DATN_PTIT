@@ -28,7 +28,7 @@
  * either express or implied. See the License for the specific language governing
  * permissions, disclaimers and limitations under the License.
  */
-// Generated on: 07.12.2026 16:31:31
+// Generated on: 23.12.2026 15:25:21
 
 #ifndef tflite_learn_1142431_3_GEN_H
 #define tflite_learn_1142431_3_GEN_H
@@ -59,4 +59,5 @@ inline size_t tflite_learn_1142431_3_outputs() {
 }
 
 } // namespace ModelWakeWord
+
 #endif

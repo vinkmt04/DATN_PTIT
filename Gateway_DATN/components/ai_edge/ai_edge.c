@@ -152,6 +152,42 @@ static inline bool is_voice_suppressed(void) {
     return thread_commissioner_is_scanning() || thread_commissioner_is_pairing_active() || sys_core_is_provisioning();
 }
 
+static bool     s_pending_local_active = false;
+static bool     s_pending_local_is_dimmer = false;
+static char     s_pending_local_cmd[24] = {0};
+static uint32_t s_pending_local_infer_ms = 0;
+static int64_t  s_pending_local_sent_us = 0;
+
+static void on_local_actuator_result(bool is_dimmer, bool confirmed) {
+    char cmd_copy[24] = {0};
+    uint32_t infer_ms = 0;
+    int64_t sent_us = 0;
+    bool matched = false;
+
+    taskENTER_CRITICAL(&s_infer_mux);
+    if (s_pending_local_active && s_pending_local_is_dimmer == is_dimmer) {
+        s_pending_local_active = false;
+        if (s_edge_state == AI_EDGE_STATE_IDLE_WAKEWORD && !s_manual_wake_requested) {
+            memcpy(cmd_copy, s_pending_local_cmd, sizeof(cmd_copy));
+            infer_ms = s_pending_local_infer_ms;
+            sent_us = s_pending_local_sent_us;
+            matched = true;
+        }
+    }
+    taskEXIT_CRITICAL(&s_infer_mux);
+
+    if (!matched) {
+        return;
+    }
+
+    if (confirmed) {
+        uint32_t coap_ms = (uint32_t)((esp_timer_get_time() - sent_us) / 1000);
+        ui_display_notify_command_executed(cmd_copy, infer_ms + coap_ms);
+    } else {
+        ui_display_notify_command_failed(cmd_copy);
+    }
+}
+
 void ai_edge_trigger_wake(void) {
     if (is_voice_suppressed()) {
         return;
@@ -159,6 +195,7 @@ void ai_edge_trigger_wake(void) {
     bool accepted = false;
     taskENTER_CRITICAL(&s_infer_mux);
     if (s_edge_state == AI_EDGE_STATE_IDLE_WAKEWORD && !s_cmd_infer_busy && !s_manual_wake_requested) {
+        s_pending_local_active = false;
         s_manual_wake_requested = true;
         accepted = true;
     }
@@ -191,6 +228,17 @@ static bool is_command_device_online(const char *cmd_label) {
     if (strcmp(cmd_label, "bat_cong_tac") == 0 || strcmp(cmd_label, "tat_cong_tac") == 0) {
         return st.relay_node_online;
     }
+    return false;
+}
+
+static bool is_command_redundant_with_state(const char *cmd_label) {
+    if (!cmd_label) return false;
+    gateway_device_state_t st;
+    gateway_state_get(&st);
+    if (strcmp(cmd_label, "bat_den") == 0) return st.dimmer_on;
+    if (strcmp(cmd_label, "tat_den") == 0) return !st.dimmer_on;
+    if (strcmp(cmd_label, "bat_cong_tac") == 0) return st.relay_on;
+    if (strcmp(cmd_label, "tat_cong_tac") == 0) return !st.relay_on;
     return false;
 }
 
@@ -413,6 +461,25 @@ static void cmd_infer_task(void *arg) {
         const int speech_span_chunks = views.last - views.first + 1;
         const char *accepted = failed ? NULL : ei_command_confirm(pair, views.partial, &reason);
         if (accepted && is_command_device_enabled(accepted) && is_command_device_online(accepted)) {
+            // State-Aware Fallback: Khi có Wi-Fi & phiên Cloud đang đệm, nếu Model 2 đoán ra lệnh
+            // trùng đúng trạng thái hiện tại (VD: đèn đang BẬT mà đoán 'bat_den' do nhầm 'tat_den'),
+            // nhường sang Gemini Live xác minh lại thay vì chốt cục bộ vô nghĩa.
+            bool redundant_to_cloud = false;
+            if (sys_core_is_wifi_connected() && is_command_redundant_with_state(accepted)) {
+                taskENTER_CRITICAL(&s_infer_mux);
+                redundant_to_cloud = (local_turn_id == s_edge_turn_id &&
+                                      s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD &&
+                                      s_turn_cloud_attached);
+                taskEXIT_CRITICAL(&s_infer_mux);
+            }
+            if (redundant_to_cloud) {
+                ESP_LOGI(TAG, "[STATE_GUARD] '%s' trùng trạng thái hiện tại -> Chuyển sang Gemini Live xác minh!", accepted);
+                cmd_infer_finalize_cloud_turn(local_turn_id, "redundant_state_verify");
+                continue;
+            }
+
+            uint32_t infer_ms = (uint32_t)((esp_timer_get_time() - infer_start_us) / 1000);
+            bool is_dimmer_cmd = (strcmp(accepted, "bat_den") == 0 || strcmp(accepted, "tat_den") == 0);
             taskENTER_CRITICAL(&s_infer_mux);
             bool is_valid_match = (local_turn_id == s_edge_turn_id && s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD);
             if (is_valid_match) {
@@ -421,18 +488,22 @@ static void cmd_infer_task(void *arg) {
                 s_manual_finish_requested = false;
                 s_wakeword_reset_needed = true;
                 s_edge_state = AI_EDGE_STATE_IDLE_WAKEWORD;
+                s_pending_local_active = true;
+                s_pending_local_is_dimmer = is_dimmer_cmd;
+                snprintf(s_pending_local_cmd, sizeof(s_pending_local_cmd), "%s", accepted);
+                s_pending_local_infer_ms = infer_ms;
+                s_pending_local_sent_us = esp_timer_get_time();
             }
             s_cmd_infer_busy = false;
             taskEXIT_CRITICAL(&s_infer_mux);
 
             if (is_valid_match) {
-                uint32_t infer_ms = (uint32_t)((esp_timer_get_time() - infer_start_us) / 1000);
                 ESP_LOGW(TAG, "==================================================");
-                ESP_LOGW(TAG, ">>> [LOCAL COMMAND SUCCESS] '%s' (%.1f%% / %.1f%%, %lums) <<<",
+                ESP_LOGW(TAG, ">>> [LOCAL COMMAND MATCH -> WAIT NODE ACK] '%s' (%.1f%% / %.1f%%, %lums) <<<",
                          accepted, pair[0].command_score * 100.0f, pair[1].command_score * 100.0f, (unsigned long)infer_ms);
                 ESP_LOGW(TAG, "==================================================");
+                ui_display_notify_command_pending(accepted);
                 dispatch_local_mesh_command(accepted);
-                ui_display_notify_command_executed(accepted, (int)infer_ms);
                 s_cloud_speaking_notified = false;
                 ai_cloud_cancel_turn();
             } else {
@@ -694,6 +765,7 @@ static void audio_recording_task(void *arg) {
 
                         uint32_t wake_turn_id = 0;
                         taskENTER_CRITICAL(&s_infer_mux);
+                        s_pending_local_active = false;
                         s_manual_wake_requested = false;
                         s_manual_finish_requested = false;
                         s_cloud_speaking_notified = false;
@@ -1270,6 +1342,7 @@ void ai_edge_init(void) {
     // Đăng ký kiểm tra trạng thái bận với sys_core để hoãn quét Wi-Fi khi đang tương tác giọng nói
     sys_core_set_voice_busy_check(ai_edge_is_busy);
     ui_display_set_wake_callback(ai_edge_trigger_wake);
+    mesh_controller_set_actuator_result_callback(on_local_actuator_result);
 
     // Cấp phát snapshot trong PSRAM cho Model 2 async inference
     s_cmd_infer_snapshot = (int16_t *)heap_caps_malloc(EI_COMMAND_BUFFER_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
@@ -1339,8 +1412,9 @@ void ai_edge_stop_recording(void) {
 
 void ai_edge_abort(void) {
     taskENTER_CRITICAL(&s_infer_mux);
-    bool was_active = (s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD) || s_manual_wake_requested;
+    bool was_active = (s_edge_state != AI_EDGE_STATE_IDLE_WAKEWORD) || s_manual_wake_requested || s_pending_local_active;
     if (was_active) {
+        s_pending_local_active = false;
         s_manual_wake_requested = false;
         s_edge_turn_id++;
         s_turn_cloud_attached = false;

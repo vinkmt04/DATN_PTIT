@@ -51,8 +51,14 @@ void ui_display_show_voice_overlay(void);
 // Cập nhật biên độ sóng âm giọng nói cho Audio Visualizer (lấy từ Mic RMS hoặc PCM loa)
 void ui_display_update_audio_rms(uint16_t rms_level);
 
-// Báo nhận diện lệnh cục bộ thành công (Edge AI) để hiện Toast & gạt công tắc trên màn hình
+// Báo Model 2 đã khớp lệnh và đang chờ Node Thread phản hồi ACK thực tế
+void ui_display_notify_command_pending(const char *cmd_name);
+
+// Báo nhận diện lệnh cục bộ thành công (đã có ACK thật từ Node Thread)
 void ui_display_notify_command_executed(const char *cmd_name, uint32_t latency_ms);
+
+// Báo lệnh cục bộ gửi xuống Node không nhận được phản hồi (không phát âm báo lỗi)
+void ui_display_notify_command_failed(const char *cmd_name);
 
 // Báo chuyển sang luồng trả lời Gemini Live API (Cloud AI)
 void ui_display_notify_cloud_speaking(void);

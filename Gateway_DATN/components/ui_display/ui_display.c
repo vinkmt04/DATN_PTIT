@@ -38,6 +38,8 @@ static lv_obj_t *s_scr_idle = NULL;
 static lv_obj_t *s_scr_dash = NULL;
 static lv_obj_t *s_scr_prov = NULL;
 static lv_timer_t *s_toast_hide_timer = NULL;
+static lv_timer_t *s_pending_hint_timer = NULL;
+static char s_pending_cmd_name[32] = {0};
 
 static volatile bool s_in_splash = true;
 static volatile bool s_is_idle = false;
@@ -72,7 +74,9 @@ typedef enum {
     UI_EVT_STATE_CHANGED,
     UI_EVT_VOICE_SHOW,
     UI_EVT_VOICE_HIDE,
+    UI_EVT_COMMAND_PENDING,
     UI_EVT_COMMAND_DONE,
+    UI_EVT_COMMAND_FAILED,
     UI_EVT_CLOUD_SPEAKING,
     UI_EVT_CLOUD_INTERRUPTED,
     UI_EVT_BOOT_PROGRESS,
@@ -224,10 +228,30 @@ static void lv_tick_task(void *arg) {
 }
 
 static void cancel_toast_hide_timer(void) {
+    if (s_pending_hint_timer != NULL) {
+        lv_timer_del(s_pending_hint_timer);
+        s_pending_hint_timer = NULL;
+    }
     if (s_toast_hide_timer != NULL) {
         lv_timer_del(s_toast_hide_timer);
         s_toast_hide_timer = NULL;
     }
+}
+
+static void pending_hint_timer_cb(lv_timer_t *tmr) {
+    s_pending_hint_timer = NULL;
+    if (ui_voice_overlay_is_visible()) {
+        const char *wait_text = "Đang chờ phản hồi...";
+        if (strcmp(s_pending_cmd_name, "bat_den") == 0 ||
+            strcmp(s_pending_cmd_name, "tat_den") == 0) {
+            wait_text = "Đang chờ đèn phản hồi...";
+        } else if (strcmp(s_pending_cmd_name, "bat_cong_tac") == 0 ||
+                   strcmp(s_pending_cmd_name, "tat_cong_tac") == 0) {
+            wait_text = "Đang chờ công tắc phản hồi...";
+        }
+        ui_voice_overlay_set_status(wait_text, UI_COLOR_ACCENT_BLUE);
+    }
+    lv_timer_del(tmr);
 }
 
 // Dọn sạch trạng thái chuyển màn hình dở dang của LVGL v8 trước khi nạp màn hình mới.
@@ -390,6 +414,17 @@ static void ui_display_task(void *pvParameters) {
                         }
                         s_last_interaction_us = esp_timer_get_time();
                         break;
+                    case UI_EVT_COMMAND_PENDING: {
+                        // Trì hoãn 250ms trước khi hiện "Đang chờ ... phản hồi...":
+                        // - Nếu Node ACK nhanh (20-80ms): hủy timer trước khi kịp hiện -> không nháy chữ.
+                        // - Nếu gói tin chậm/mất (>250ms): hiện rõ đang chờ Node thay vì kẹt ở "Đang lắng nghe...".
+                        cancel_toast_hide_timer();
+                        snprintf(s_pending_cmd_name, sizeof(s_pending_cmd_name), "%s", msg.data.cmd.cmd_name);
+                        s_pending_hint_timer = lv_timer_create(pending_hint_timer_cb, 250, NULL);
+                        s_toast_hide_timer = lv_timer_create(auto_hide_toast_cb, 4500, NULL);
+                        s_last_interaction_us = esp_timer_get_time();
+                        break;
+                    }
                     case UI_EVT_COMMAND_DONE: {
                         cancel_toast_hide_timer();
                         st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
@@ -412,6 +447,22 @@ static void ui_display_task(void *pvParameters) {
                                  action_text, (unsigned long)msg.data.cmd.latency);
                         ui_voice_overlay_set_status(toast_buf, UI_COLOR_ACCENT_GREEN);
                         s_toast_hide_timer = lv_timer_create(auto_hide_toast_cb, 2000, NULL);
+                        s_last_interaction_us = esp_timer_get_time();
+                        break;
+                    }
+                    case UI_EVT_COMMAND_FAILED: {
+                        cancel_toast_hide_timer();
+                        st7789v_set_backlight(UI_BACKLIGHT_NORMAL);
+                        const char *fail_text = "Node không phản hồi";
+                        if (strcmp(msg.data.cmd.cmd_name, "bat_den") == 0 ||
+                            strcmp(msg.data.cmd.cmd_name, "tat_den") == 0) {
+                            fail_text = "Đèn không phản hồi";
+                        } else if (strcmp(msg.data.cmd.cmd_name, "bat_cong_tac") == 0 ||
+                                   strcmp(msg.data.cmd.cmd_name, "tat_cong_tac") == 0) {
+                            fail_text = "Công tắc không phản hồi";
+                        }
+                        ui_voice_overlay_set_status(fail_text, UI_COLOR_ACCENT_ORANGE);
+                        s_toast_hide_timer = lv_timer_create(auto_hide_toast_cb, 2500, NULL);
                         s_last_interaction_us = esp_timer_get_time();
                         break;
                     }
@@ -667,6 +718,19 @@ void ui_display_update_audio_rms(uint16_t rms_level) {
     s_voice_rms_dirty = true;
 }
 
+void ui_display_notify_command_pending(const char *cmd_name) {
+    if (!s_ui_event_queue) return;
+    ui_event_msg_t msg;
+    msg.type = UI_EVT_COMMAND_PENDING;
+    if (cmd_name) {
+        snprintf(msg.data.cmd.cmd_name, sizeof(msg.data.cmd.cmd_name), "%s", cmd_name);
+    } else {
+        msg.data.cmd.cmd_name[0] = '\0';
+    }
+    msg.data.cmd.latency = 0;
+    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(20));
+}
+
 void ui_display_notify_command_executed(const char *cmd_name, uint32_t latency_ms) {
     if (!s_ui_event_queue) return;
     ui_event_msg_t msg;
@@ -677,6 +741,19 @@ void ui_display_notify_command_executed(const char *cmd_name, uint32_t latency_m
         msg.data.cmd.cmd_name[0] = '\0';
     }
     msg.data.cmd.latency = latency_ms;
+    xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(20));
+}
+
+void ui_display_notify_command_failed(const char *cmd_name) {
+    if (!s_ui_event_queue) return;
+    ui_event_msg_t msg;
+    msg.type = UI_EVT_COMMAND_FAILED;
+    if (cmd_name) {
+        snprintf(msg.data.cmd.cmd_name, sizeof(msg.data.cmd.cmd_name), "%s", cmd_name);
+    } else {
+        msg.data.cmd.cmd_name[0] = '\0';
+    }
+    msg.data.cmd.latency = 0;
     xQueueSend(s_ui_event_queue, &msg, pdMS_TO_TICKS(20));
 }
 

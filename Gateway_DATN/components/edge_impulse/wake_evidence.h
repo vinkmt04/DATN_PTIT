@@ -79,11 +79,13 @@ struct WakeHistory {
         // A quiet word cannot decay below the room floor. Only count this
         // as a release after VAD has independently confirmed the pause.
         if (quiet_endpoint && tail * 4 <= background * 5) return true;
-        return tail <= background * 4 + 32 && peak >= 4 * tail;
+        // 8 dB decay (peak >= 2.5 * tail) distinguishes a real pause from continuous speech
+        // without failing in noisy rooms / YouTube background where SNR is < 12 dB.
+        return tail <= background * 4 + 32 && peak * 2 >= tail * 5;
     }
 
     static constexpr unsigned pause = 3;   // 187.5 ms between runs
-    static constexpr unsigned reset_gap = 16; // 1 s of quiet clears prior conversation
+    static constexpr unsigned reset_gap = 24; // 1.5 s of quiet clears prior conversation
 
     // VAD hangover can extend a short prefix. Trim only the edges below
     // -20 dB relative to this run's RMS peak, irrespective of mic gain.
@@ -114,7 +116,7 @@ struct WakeHistory {
         }
         // Stationary energy can keep WebRTC high even without speech.
         const bool steady = used >= 16 && low > 0 && high * 3 <= low * 4;
-        if (quiet < reset_gap && voiced >= 8 && voiced * 2 >= used && !steady)
+        if (quiet < reset_gap && voiced >= 8 && voiced * 3 >= used && !steady)
             return WakeContext::Conversation;
         if (quiet < pause || (steady && (low > ambient * 3 / 2 || vad * 2 >= used)) ||
             (quiet < reset_gap && used >= 8 && vad * 3 >= used))
@@ -216,7 +218,8 @@ struct WakeEvidence {
     static constexpr unsigned normal_limit = 18; // active 62.5 ms frames
     static constexpr unsigned slow_limit = 22;
     static constexpr float guarded_mean = .85f;
-    static constexpr float noisy_mean = .80f;
+    static constexpr float noisy_mean = .75f;
+    static constexpr float conversation_mean = .75f;
     static constexpr int min_shift = 8;   // 120 ms: two views overlap 88%, still fit a ~0.88 s word
     static constexpr int max_gap = 34;    // 510 ms
     static constexpr int stride = 240;
@@ -225,7 +228,7 @@ struct WakeEvidence {
     // 500 ms, but require a longer span before acting on any score.
     static constexpr int min_eval_span = 8;
     static constexpr int min_word_span = min_eval_span + 1;
-    // Early wake and close-window support still require distinct inputs.
+    // Close-window support still requires distinct inputs.
     static constexpr int min_support_shift = 2; // 30 ms, endpoint support only
     static constexpr float early_mean = .95f;
     static constexpr float early_similarity = .05f;
@@ -262,7 +265,9 @@ struct WakeEvidence {
         }
         if (cluster_end != last) suffix_score = 0;
         cluster_end = last;
-        const bool slow = (best_pair >= noisy_mean || (context != WakeContext::Conversation && best_pair > 0)) && !negatives;
+        const bool slow = (best_pair >= noisy_mean ||
+                           (context != WakeContext::Conversation && (best_pair > 0 || peak >= early_mean))) &&
+                          !negatives;
         if (active >= (slow ? slow_limit : normal_limit))
             decision = WakeDecision::Rejected;
         return decision;
@@ -435,15 +440,22 @@ struct WakeEvidence {
         if (w.cherry > peak) peak = w.cherry;
     }
 
-    // Age each pair by the audio it actually
-    // covers. A weak later pair cannot renew an expired strong one.
-    constexpr void refresh_pairs(uint64_t end_frame, int required_span = 0) {
+    // Keep provisional votes while speaking. At the endpoint the later
+    // window must reach the last active bin, even for a high-scoring pair.
+    constexpr void refresh_pairs(uint64_t now, const WakeEndpoint &endpoint) {
         best_pair = strong_pair = 0;
-        const int64_t end = (int64_t)end_frame * EI_WAKEWORD_SUBFRAME_SAMPLES;
+        const int64_t end = (int64_t)(endpoint.settled ? cluster_end : now) * EI_WAKEWORD_SUBFRAME_SAMPLES;
+        // In noisy rooms / YouTube background, WebRTC VAD hangover can extend cluster_end by
+        // 2-3 low-energy subframes after the word has already faded. Allow 3 subframes (187.5ms)
+        // when faded=1, while keeping the strict 1-subframe (62.5ms) bound if not faded.
+        const int settled_tol = endpoint.faded ? (3 * EI_WAKEWORD_SUBFRAME_SAMPLES)
+                                               : EI_WAKEWORD_SUBFRAME_SAMPLES;
+        const int tolerance = endpoint.settled ? settled_tol : EI_WAKEWORD_SLICE_SAMPLES + stride;
+        const int required_span = endpoint.settled && endpoint.energy_span < min_word_span ? endpoint.span : 0;
         for (int j = 1; j < view_count; ++j) {
             const auto &b = views[j];
             if (required_span && !covers_word(b.frame, required_span)) continue;
-            if (end - (b.frame * stride + width) > EI_WAKEWORD_SLICE_SAMPLES + stride) continue;
+            if (end - (b.frame * stride + width) > tolerance) continue;
             for (int i = 0; i < j; ++i) {
                 const auto &a = views[i];
                 if (required_span && !covers_word(a.frame, required_span)) continue;
@@ -491,21 +503,21 @@ struct WakeEvidence {
 
     // Recheck stored windows against the FINAL voice boundaries. A high
     // score on a prefix expires if later speech extends beyond its window.
-    // A conflicting prefix requires confirmation from a distinct window.
+    // A negative view can veto a single complete match only if it also
+    // covers the final word. A partial "Hey" cannot judge the suffix.
     constexpr float complete_score(const WakeEndpoint &end) const {
         if (require_pair || end.low_peak || !end.settled || !end.faded || context != WakeContext::Quiet ||
             end.active < min_eval_span || end.energy_span < min_word_span) return 0;
-        if (negatives && !prior_anchor.full) return 0;
+        const bool conflict = negatives && covers_word(last_negative, end.span, true);
+        if (conflict && !prior_anchor.full) return 0;
         float best = 0;
         for (int i = 0; i < view_count; ++i) {
             const auto &v = views[i];
             if (v.similar > early_similarity || !covers_word(v.frame, end.span)) continue;
-            if (negatives) {
+            if (conflict) {
                 if (v.frame <= last_negative || v.cherry < strong) continue;
                 const float score = pair_score(prior_anchor, v);
                 if (score >= guarded_mean && score > best) best = score;
-            } else if (v.cherry >= early_mean && v.cherry > best) {
-                best = v.cherry;
             }
         }
         return best;
@@ -539,25 +551,16 @@ struct WakeEvidence {
             }
         }
 
-        // A fast call needs two distinct views covering the final word.
-        // No early trigger, single-view rescue or partial prefix for this path.
-        const bool short_word = end.energy_span < min_word_span;
-        refresh_pairs(end.settled ? cluster_end : now, short_word && end.settled ? end.span : 0);
-        if (short_word) {
-            if (end.energy_span >= min_eval_span && end.active >= min_eval_span &&
-                end.settled && end.faded && context == WakeContext::Quiet &&
-                !negatives && strong_pair && w.full && !w.clipped &&
-                covers_word(w.frame, end.span) && w.cherry >= strong && w.similar <= early_similarity)
-                decision = WakeDecision::Accepted;
-            return decision;
-        }
+        refresh_pairs(now, end);
+        // A falling level can be a pause before the final syllable.
+        if (!end.settled) return decision;
 
-        // The early path expires after one slice. Expiry alone never wakes
-        // the device: continued speech must pass the normal endpoint rules.
-        if (!end.settled) {
-            if (!end.low_peak && end.faded && !negatives &&
-                end.active >= early_min_frames && end.active < normal_limit &&
-                strong_pair)
+        // A fast call needs two distinct views covering the final word.
+        // refresh_pairs() already enforced covers_word(a/b, end.span) for strong_pair.
+        if (end.energy_span < min_word_span) {
+            if (end.energy_span >= min_eval_span && end.active >= min_eval_span &&
+                end.faded && context == WakeContext::Quiet &&
+                !negatives && strong_pair)
                 decision = WakeDecision::Accepted;
             return decision;
         }
@@ -567,7 +570,7 @@ struct WakeEvidence {
         if (complete > close_support) close_support = complete;
         if (end.faded && suffix_score > close_support) close_support = suffix_score;
         if (context == WakeContext::Conversation) {
-            if (!negatives && (strong_pair || (end.faded && best_pair >= noisy_mean)))
+            if (!negatives && end.faded && (strong_pair || best_pair >= conversation_mean))
                 decision = WakeDecision::Accepted;
         } else {
             const float required = negatives ? guarded_mean

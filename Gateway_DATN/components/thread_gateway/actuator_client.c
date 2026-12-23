@@ -230,8 +230,8 @@ static otError actuator_send_request_locked(otInstance *instance, const actuator
     }
 
     uintptr_t ctx = ((uintptr_t)(cur_seq_id & 0xFFFFFFU) << 8) | ((uintptr_t)cmd->device & 0xFFU);
-    // Giới hạn vòng đời truyền lại CoAP ~3.2s khớp với ACTUATOR_TIMEOUT_WAIT_MS (3.5s),
-    // ngăn OpenThread ngầm phát lại gói tin mồ côi suốt 62s khi một node đang mất nguồn.
+    // OpenThread yêu cầu mAckTimeout >= OT_COAP_MIN_ACK_TIMEOUT (1000 ms).
+    // Với mAckTimeout = 1000 ms và mMaxRetransmit = 1: vòng đời CoAP ~3.2s, khớp ACTUATOR_TIMEOUT_WAIT_MS (3.5s).
     otCoapTxParameters tx_params = {
         .mAckTimeout                 = 1000,
         .mAckRandomFactorNumerator   = 5,
@@ -395,7 +395,7 @@ static void actuator_dispatch_pending_for_device(otInstance *instance, actuator_
     }
 
     bool sent = false;
-    if (thread_gateway_is_rcp_connected() && esp_openthread_lock_acquire(pdMS_TO_TICKS(150))) {
+    if (thread_gateway_is_rcp_connected() && esp_openthread_lock_acquire(pdMS_TO_TICKS(500))) {
         otDeviceRole role = otThreadGetDeviceRole(instance);
         bool in_network = (role == OT_DEVICE_ROLE_CHILD ||
                            role == OT_DEVICE_ROLE_ROUTER ||

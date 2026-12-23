@@ -28,14 +28,12 @@
  * either express or implied. See the License for the specific language governing
  * permissions, disclaimers and limitations under the License.
  */
-// Generated on: 22.12.2026 15:26:54
+// Generated on: 23.12.2026 18:16:33
 
 #ifndef tflite_learn_1193447_9_GEN_H
 #define tflite_learn_1193447_9_GEN_H
 
 #include "edge-impulse-sdk/tensorflow/lite/c/common.h"
-
-namespace ModelCommand {
 
 // Sets up the model with init and prepare steps.
 TfLiteStatus tflite_learn_1193447_9_init( void*(*alloc_fnc)(size_t,size_t) );
@@ -57,7 +55,5 @@ inline size_t tflite_learn_1193447_9_inputs() {
 inline size_t tflite_learn_1193447_9_outputs() {
   return 1;
 }
-
-} // namespace ModelCommand
 
 #endif
