@@ -111,7 +111,9 @@ static char s_last_stt_text[256] = {0};
 static volatile bool s_mute_response_audio = false;
 static volatile bool s_ws_rx_reset_req = false;
 static int64_t s_tool_resp_sent_ms = 0;
-static volatile bool s_pending_direct_text_turn = false;
+static volatile uint8_t s_pending_direct_device = 0;
+// Session history survives turn resets, including spoken offline notices.
+static uint32_t s_session_offline_mask;
 static char s_direct_text_prompt[384] = {0};
 
 // RingBuffer TX: Chứa âm thanh mic từ ai_edge truyền sang (256KB trong PSRAM ~ 8 giây âm thanh)
@@ -196,7 +198,7 @@ static void reset_turn_flags(bool reset_mute) {
     s_gen_complete_received = false;
     s_abort_pending = false;
     s_cancel_pending = false;
-    s_pending_direct_text_turn = false;
+    s_pending_direct_device = 0;
     s_direct_text_prompt[0] = '\0';
     s_last_stt_text[0] = '\0';
     if (reset_mute) {
@@ -420,7 +422,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
         trim++;
     }
     if (*trim != '{') {
-        ESP_LOGE(TAG, ">>> [FRAME DESYNC GUARD] Phát hiện thông điệp không phải JSON hợp lệ ('%.24s') -> Phục hồi & đóng phiên! <<<", trim);
+        ESP_LOGE(TAG, "Invalid server frame");
         recover_from_ws_failure("Invalid non-JSON message", true);
         return;
     }
@@ -429,6 +431,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
     if (strstr(json_string, "\"setupComplete\"")) {
         if (!s_is_ws_connected || s_is_ws_stopping) return;
         ESP_LOGI(TAG, ">>> [GEMINI LIVE] Setup Complete! Connection Ready for Realtime Audio. <<<");
+        __atomic_store_n(&s_session_offline_mask, 0, __ATOMIC_RELEASE);
         s_setup_complete = true;
         if (s_current_state == AI_STATE_IDLE && !s_turn_ending && s_keep_alive_timer) {
             xTimerStop(s_keep_alive_timer, 0);
@@ -440,7 +443,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
 
     // 2. Bắt lỗi từ máy chủ Google API (Chỉ kích hoạt nếu không phải trường error nằm trong serverContent hoặc toolCall)
     if (!strstr(json_string, "\"serverContent\"") && !strstr(json_string, "\"toolCall\"") && strstr(json_string, "\"error\"")) {
-        ESP_LOGE(TAG, "Gemini API Server Error: %s", json_string);
+        ESP_LOGE(TAG, "Voice service returned an error");
         ai_cloud_abort();
         return;
     }
@@ -454,7 +457,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
     }
     // Bảo vệ thêm ở AI_STATE_RECORDING: nếu chưa gửi bất kỳ âm thanh hay direct text nào của lượt hiện tại
     // thì không thể có phản hồi hợp lệ từ server cho lượt này (chặn gói turnComplete/generationComplete rơi trễ).
-    if (s_current_state == AI_STATE_RECORDING && !s_audio_sent_in_turn && !s_pending_direct_text_turn) {
+    if (s_current_state == AI_STATE_RECORDING && !s_audio_sent_in_turn && !s_pending_direct_device) {
         return;
     }
 
@@ -472,11 +475,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
                 }
                 if (val_end && val_end > val_start) {
                     s_stt_seen = true;
-                    char stt_buf[256];
                     size_t len = val_end - val_start;
-                    if (len >= sizeof(stt_buf)) len = sizeof(stt_buf) - 1;
-                    memcpy(stt_buf, val_start, len);
-                    stt_buf[len] = '\0';
                     size_t cur_len = strlen(s_last_stt_text);
                     if (cur_len > 0 && cur_len + 1 < sizeof(s_last_stt_text)) {
                         s_last_stt_text[cur_len++] = ' ';
@@ -485,51 +484,8 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
                     size_t avail = (cur_len + 1 < sizeof(s_last_stt_text)) ? (sizeof(s_last_stt_text) - 1 - cur_len) : 0;
                     if (avail > 0) {
                         size_t copy_len = (len < avail) ? len : avail;
-                        memcpy(s_last_stt_text + cur_len, stt_buf, copy_len);
+                        memcpy(s_last_stt_text + cur_len, val_start, copy_len);
                         s_last_stt_text[cur_len + copy_len] = '\0';
-                    }
-                    ESP_LOGW(TAG, "User Said (STT): \"%s\"", stt_buf);
-                }
-            }
-        }
-    }
-
-    // 4. Trích xuất nội dung văn bản trả lời của Gemini (text)
-    const char *text_source = strstr(json_string, "\"outputTranscription\"");
-    if (!text_source) {
-        text_source = strstr(json_string, "\"modelTurn\"");
-    }
-    if (text_source) {
-        const char *text_key = strstr(text_source, "\"text\"");
-        if (text_key) {
-            const char *colon = strchr(text_key + 6, ':');
-            if (colon) {
-                const char *val_start = strchr(colon, '\"');
-                if (val_start) {
-                    val_start++;
-                    const char *val_end = strchr(val_start, '\"');
-                    while (val_end && *(val_end - 1) == '\\') {
-                        val_end = strchr(val_end + 1, '\"');
-                    }
-                    if (val_end && val_end > val_start) {
-                        char reply_buf[256];
-                        size_t len = val_end - val_start;
-                        if (len >= sizeof(reply_buf)) len = sizeof(reply_buf) - 1;
-                        memcpy(reply_buf, val_start, len);
-                        reply_buf[len] = '\0';
-
-                        // Lọc sạch các thẻ rác XML/HTML/SSML như \u003caudio src=\"say:...\"/\u003e
-                        char *say_pos = strstr(reply_buf, "say:");
-                        if (say_pos) {
-                            say_pos += 4;
-                            char *quote_end = strchr(say_pos, '\"');
-                            if (quote_end) *quote_end = '\0';
-                            ESP_LOGI(TAG, "Gemini Reply: %s", say_pos);
-                        } else if (strstr(reply_buf, "\\u003c") || strstr(reply_buf, "<audio")) {
-                            // Bỏ qua log thẻ rác XML
-                        } else {
-                            ESP_LOGI(TAG, "Gemini Reply: %s", reply_buf);
-                        }
                     }
                 }
             }
@@ -691,6 +647,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
                     } else {
                         n = snprintf(result_msg + r_off, sizeof(result_msg) - r_off,
                                      "Đèn đang ngoại tuyến. ");
+                        __atomic_fetch_or(&s_session_offline_mask, TOOL_BIT_DIMMER, __ATOMIC_RELAXED);
                     }
                     if (n > 0 && r_off + (size_t)n < sizeof(result_msg)) r_off += (size_t)n;
                 }
@@ -703,6 +660,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
                     } else {
                         n = snprintf(result_msg + r_off, sizeof(result_msg) - r_off,
                                      "Công tắc đang ngoại tuyến. ");
+                        __atomic_fetch_or(&s_session_offline_mask, TOOL_BIT_RELAY, __ATOMIC_RELAXED);
                     }
                     if (n > 0 && r_off + (size_t)n < sizeof(result_msg)) r_off += (size_t)n;
                 }
@@ -763,6 +721,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
                         snprintf(result_msg, sizeof(result_msg), "Lỗi: Đèn chưa được kết nối vào hệ thống");
                         item_error = true;
                     } else if (!cur_st.dimmer_node_online) {
+                        __atomic_fetch_or(&s_session_offline_mask, dev_bit, __ATOMIC_RELAXED);
                         ESP_LOGW(TAG, ">>> [TOOL GUARD]: control_dimmer - Đèn hiện đang ngoại tuyến <<<");
                         snprintf(result_msg, sizeof(result_msg), "Lỗi: Đèn hiện đang ngoại tuyến, vui lòng kiểm tra nguồn");
                         item_error = true;
@@ -798,6 +757,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
                         snprintf(result_msg, sizeof(result_msg), "Lỗi: Công tắc chưa được kết nối vào hệ thống");
                         item_error = true;
                     } else if (!cur_st.relay_node_online) {
+                        __atomic_fetch_or(&s_session_offline_mask, dev_bit, __ATOMIC_RELAXED);
                         ESP_LOGW(TAG, ">>> [TOOL GUARD]: control_relay - Relay hiện đang ngoại tuyến <<<");
                         snprintf(result_msg, sizeof(result_msg), "Lỗi: Công tắc hiện đang ngoại tuyến, vui lòng kiểm tra nguồn");
                         item_error = true;
@@ -947,9 +907,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
     // 5. Fast-Path: Trích xuất Audio PCM (Base64) từ inlineData - ZERO MALLOC & ZERO HEAP CONTENTION
     const char *search_ptr = json_string;
     const char *inline_tag = NULL;
-    bool contains_audio = false;
     while ((inline_tag = strstr(search_ptr, "\"inlineData\"")) != NULL) {
-        contains_audio = true;
         const char *data_key = strstr(inline_tag, "\"data\"");
         if (!data_key) break;
         const char *colon = strchr(data_key + 6, ':');
@@ -982,7 +940,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
         if (!s_gen_complete_received) arm_reply_deadline(stamp.epoch, CHUNK_TIMEOUT_MS);
 
         if (s_current_state == AI_STATE_SPEAKING && !s_mute_response_audio) {
-            int64_t decode_start = esp_timer_get_time();
+            int64_t decode_start = LOG_LOCAL_LEVEL >= ESP_LOG_WARN ? esp_timer_get_time() : 0;
             size_t req_pcm_size = (b64_len / 4) * 3 + 4;
             if (s_rx_pcm_buf && req_pcm_size <= RX_PCM_BUF_SIZE) {
                 size_t pcm_len = 0;
@@ -1000,7 +958,7 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
 
                     if (stamp.epoch != rx_epoch() || s_current_state != AI_STATE_SPEAKING ||
                         s_mute_response_audio || !pcm_len) return;
-                    uint32_t decode_us = (uint32_t)(esp_timer_get_time() - decode_start);
+                    uint32_t decode_us = LOG_LOCAL_LEVEL >= ESP_LOG_WARN ? (uint32_t)(esp_timer_get_time() - decode_start) : 0;
                     uint32_t queue_ms = (uint32_t)(decode_start / 1000) - stamp.received_ms;
                     if (expecting_first_chunk) {
                         // A cancellation may invalidate this turn while the old queue drains.
@@ -1131,26 +1089,6 @@ static void parse_server_message(const char *json_string, rx_stamp_t stamp) {
         audio_hal_set_turn_active(false);
     }
 
-    // 7. Log toan bo sieu du lieu (Metadata / Event) co y nghia tu Google (bo qua heartbeat rong {} ke ca co khoang trang/xuong dong)
-    if (!contains_audio && !text_source && !stt_tag && !strstr(json_string, "\"setupComplete\"")) {
-        bool has_meaningful_content = false;
-        for (const char *p = json_string; *p != '\0'; p++) {
-            if (*p != '{' && *p != '}' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
-                has_meaningful_content = true;
-                break;
-            }
-        }
-        if (has_meaningful_content &&
-            !strstr(json_string, "\"serverContent\":{}") &&
-            !strstr(json_string, "\"serverContent\": {}")) {
-            char preview_buf[256];
-            size_t slen = strlen(json_string);
-            if (slen >= sizeof(preview_buf)) slen = sizeof(preview_buf) - 1;
-            memcpy(preview_buf, json_string, slen);
-            preview_buf[slen] = '\0';
-            ESP_LOGI(TAG, "Gemini Server Event: %s", preview_buf);
-        }
-    }
 }
 static inline void clamp_prompt_len(int *p_len) {
     if (*p_len < 0) {
@@ -1184,7 +1122,7 @@ static void send_setup_frame(void) {
         }
 
         int p_len = snprintf(prompt_buf, 4096,
-            "VAI TRÒ: Bạn là Cherry — trợ lý giọng nói AI thông minh, thân thiện trên Gateway Nhà Thông Minh ESP32 (mạng Thread Mesh), luôn giao tiếp bằng TIẾNG VIỆT tự nhiên. "
+            "Luôn trả lời bằng tiếng Việt, kể cả khi nhận dạng giọng nói cho ra tiếng Anh hoặc ngôn ngữ khác. Chỉ dùng ngoại ngữ khi người dùng yêu cầu dịch hoặc đọc nội dung bằng ngôn ngữ đó. VAI TRÒ: Bạn là Cherry — trợ lý giọng nói AI thông minh, thân thiện trên Gateway Nhà Thông Minh ESP32 (mạng Thread Mesh), luôn giao tiếp bằng TIẾNG VIỆT tự nhiên. "
             "THIẾT BỊ ĐÃ GHÉP NỐI TRONG NHÀ: "
         );
         clamp_prompt_len(&p_len);
@@ -1226,7 +1164,7 @@ static void send_setup_frame(void) {
             "3. ĐIỀU KHIỂN THIẾT BỊ LINH HOẠT: Hiểu các cách nói tự nhiên và âm gần giống tiếng Việt (như 'bật/mở/tắt đèn', 'cho đèn sáng 50%%', 'bật/tắt công tắc', 'tắt hết các thiết bị'). Chỉ gọi 'control_dimmer' cho đèn/ánh sáng và 'control_relay' cho công tắc. Khi điều khiển nhiều thiết bị cùng lúc, hãy gọi ĐỒNG THỜI các hàm tương ứng trong cùng một 'toolCall'. "
             "4. THIẾT BỊ KHÔNG CÓ & LỖI NGOẠI TUYẾN: Nếu người dùng yêu cầu thiết bị không có trong nhà (quạt, tivi, điều hòa, máy bơm...), trả lời ngắn gọn 'Nhà hiện không có thiết bị này.' (nếu nằm trong câu ghép với thiết bị có sẵn, vẫn điều khiển thiết bị có sẵn rồi nói rõ thiết bị kia không có). Khi 'toolResponse' trả về 'error_permanent' hoặc 'do_not_retry: true', dừng gọi hàm và thông báo ngay tình trạng ngoại tuyến/lỗi bằng tiếng Việt. "
             "5. SAU KHI GỌI HÀM ĐIỀU KHIỂN THÀNH CÔNG: BẮT BUỘC luôn đọc thành tiếng một câu xác nhận ngắn gọn, tự nhiên bằng tiếng Việt (dưới 6 từ, ví dụ: 'Đã bật đèn.', 'Đã chỉnh đèn lên 50%%.', 'Đã tắt hết thiết bị.'), tuyệt đối không kết thúc lượt trong im lặng. "
-            "6. HIỂU ÂM TIẾNG VIỆT KHI NHIỄU & ĐỊNH DẠNG: Người dùng luôn nói tiếng Việt. Các cụm lệnh ngắn 2-3 âm tiết thường bị nhận diện âm gần giống tiếng Anh, hãy hiểu đúng nghĩa tiếng Việt tương ứng để xử lý theo Quy tắc 3 và 4: 'But then' / 'bat den' / 'bud then' là 'bật đèn'; 'tat den' / 'that then' / 'top then' là 'tắt đèn'; 'bat cong tac' / 'tat cong tac' là 'bật/tắt công tắc'. Chỉ nói 'Tôi chưa nghe rõ, bạn nói lại giúp tôi nhé.' khi thực sự chỉ có tiếng ồn hoặc hoàn toàn không có ý nghĩa. Tuyệt đối không xuất thẻ XML, HTML, SSML hay ký tự định dạng.",
+            "6. HIỂU ÂM TIẾNG VIỆT KHI NHIỄU & ĐỊNH DẠNG: Người dùng luôn nói tiếng Việt. Các cụm lệnh ngắn 2-3 âm tiết thường bị nhận diện âm gần giống tiếng Anh, hãy hiểu đúng nghĩa tiếng Việt tương ứng để xử lý theo Quy tắc 3 và 4: 'But then' / 'bat den' / 'bud then' là 'bật đèn'; 'tat den' / 'that then' / 'top then' là 'tắt đèn'; 'bat cong tac' / 'tat cong tac' là 'bật/tắt công tắc'. Ví dụ, với 'But then', chỉ nói 'Đã bật đèn' sau khi hàm bật đèn báo thành công. Chỉ nói 'Tôi chưa nghe rõ, bạn nói lại giúp tôi nhé.' khi thực sự chỉ có tiếng ồn hoặc hoàn toàn không có ý nghĩa. Tuyệt đối không xuất thẻ XML, HTML, SSML hay ký tự định dạng.",
             !st.dimmer_registered ? "Đèn chiếu sáng; " : "",
             !st.relay_registered ? "Công tắc điện; " : "",
             !st.sensor_registered ? "Cảm biến DHT11; " : ""
@@ -1407,26 +1345,18 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
         }
         if (data->op_code == 0x08) {
             uint16_t close_code = 0;
-            char reason_buf[128] = {0};
             if (data->data_ptr && data->data_len >= 2) {
                 close_code = (((uint8_t)data->data_ptr[0]) << 8) | ((uint8_t)data->data_ptr[1]);
-                int rlen = data->data_len - 2;
-                if (rlen > 0) {
-                    if (rlen >= sizeof(reason_buf)) rlen = sizeof(reason_buf) - 1;
-                    memcpy(reason_buf, data->data_ptr + 2, rlen);
-                    reason_buf[rlen] = '\0';
-                }
             }
 
             // Chốt chặn RFC 6455: Dù là Close Frame chuẩn (1000-4999) hay Close Frame giả mạo do lệch khung
             // (Invalid Code ngoài dải 1000-4999), driver esp_websocket_client đã chuyển sang WEBSOCKET_STATE_CLOSING.
             // Bắt buộc phục hồi trạng thái & hạ cờ bận ngay để không treo ở AI_EDGE_STATE_AI_RESPONDING!
             if (close_code < 1000 || close_code > 4999) {
-                ESP_LOGW(TAG, "Phát hiện WebSocket CLOSE Frame giả mạo do lệch khung (Invalid Code: %u, Raw: '%s') -> Phục hồi & hạ cờ bận!",
-                         close_code, reason_buf);
+                ESP_LOGW(TAG, "Invalid WebSocket close code: %u", close_code);
                 recover_from_ws_failure("Frame Desync Invalid Close Code", true);
             } else {
-                ESP_LOGE(TAG, ">>> WS CLOSE FRAME from Google: Code %u | Reason: '%s' <<<", close_code, reason_buf);
+                ESP_LOGW(TAG, "WebSocket closed: %u", close_code);
                 recover_from_ws_failure("WS CLOSE FRAME from server", true);
             }
             break;
@@ -1868,7 +1798,7 @@ static void cloud_tx_task(void *arg) {
             batch_len = 0;
             batch_started_ms = 0;
         }
-        if (s_pending_direct_text_turn && s_direct_text_prompt[0] != '\0') {
+        if (s_pending_direct_device && s_direct_text_prompt[0] != '\0') {
             bool text_sent = false;
             if (s_tx_json_buf && ws_mutex && xSemaphoreTake(ws_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
                 if (tx_epoch == rx_epoch() && ws_client && s_is_ws_connected && s_setup_complete) {
@@ -1888,7 +1818,9 @@ static void cloud_tx_task(void *arg) {
                 xSemaphoreGive(ws_mutex);
             }
             if (tx_epoch != rx_epoch()) continue;
-            s_pending_direct_text_turn = false;
+            if (text_sent)
+                __atomic_fetch_or(&s_session_offline_mask, s_pending_direct_device, __ATOMIC_RELAXED);
+            s_pending_direct_device = 0;
             s_direct_text_prompt[0] = '\0';
             if (text_sent) {
                 if (!begin_reply_wait(tx_epoch)) continue;
@@ -2108,9 +2040,12 @@ void ai_cloud_prewarm_session(void) {
             uint8_t cur_reg_mask = (st.dimmer_registered ? 1 : 0) |
                                    (st.relay_registered ? 2 : 0) |
                                    (st.sensor_registered ? 4 : 0);
-            if (s_setup_reg_mask != 0xFF && cur_reg_mask != s_setup_reg_mask) {
-                ESP_LOGI(TAG, ">>> [KEEP-ALIVE INVALIDATED] Danh sách thiết bị đăng ký thay đổi (0x%x -> 0x%x) -> Làm mới Setup WebSocket... <<<",
-                         s_setup_reg_mask, cur_reg_mask);
+            const uint8_t online = (st.dimmer_node_online ? TOOL_BIT_DIMMER : 0) |
+                                   (st.relay_node_online ? TOOL_BIT_RELAY : 0);
+            const bool recovered = (s_current_state == AI_STATE_IDLE || s_current_state == AI_STATE_BUFFERING) &&
+                (online & cur_reg_mask & __atomic_load_n(&s_session_offline_mask, __ATOMIC_ACQUIRE));
+            if (recovered || (s_setup_reg_mask != 0xFF && cur_reg_mask != s_setup_reg_mask)) {
+                ESP_LOGI(TAG, "Refreshing stale Gemini device context");
                 s_is_ws_connected = false;
                 s_setup_complete = false;
                 s_ws_reprewarm_needed = true;
@@ -2142,6 +2077,10 @@ void ai_cloud_prewarm_session(void) {
 
 void ai_cloud_init(void) {
     if (s_cloud_initialized) return;
+    // These libraries can print the full URI or Upgrade request (including
+    // the API key) even at ERROR level. Keep errors at the application layer.
+    esp_log_level_set("websocket_client", ESP_LOG_NONE);
+    esp_log_level_set("transport_ws", ESP_LOG_NONE);
     ws_mutex = xSemaphoreCreateMutex();
     s_tx_rb_mutex = xSemaphoreCreateMutex();
     s_tool_resp_mutex = xSemaphoreCreateMutex();
@@ -2352,7 +2291,7 @@ void ai_cloud_report_unmet_local_command(const char *cmd_label, bool is_register
     reset_capture_locked();
     memcpy(s_direct_text_prompt, prompt, strlen(prompt) + 1);
     expecting_first_chunk = true;
-    s_pending_direct_text_turn = true;
+    s_pending_direct_device = strstr(cmd_label, "_den") ? TOOL_BIT_DIMMER : TOOL_BIT_RELAY;
     s_current_state = AI_STATE_RECORDING;
     portEXIT_CRITICAL(&s_turn_lock);
 

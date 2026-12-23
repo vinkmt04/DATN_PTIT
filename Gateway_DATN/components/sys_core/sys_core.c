@@ -484,6 +484,7 @@ void sys_core_get_wifi_ssid(char *out_str, size_t max_len) {
 
 void sys_core_print_memory_stats(const char *phase_tag)
 {
+    if (LOG_LOCAL_LEVEL < ESP_LOG_INFO) return;
     size_t free_dram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     size_t min_dram = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     size_t largest_dram = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);

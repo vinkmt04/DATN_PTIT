@@ -318,7 +318,16 @@ static void actuator_verify_and_update(const actuator_command_t *cmd,
     }
 
     actuator_status_t final_status = snap->status;
+    const int64_t sent_at_ms = s_slots[actuator_dev_index(cmd->device)].sent_at_ms;
     xSemaphoreGive(s_snapshot_mutex);
+
+    // A failed GET has no optimistic state to undo. Its snapshot is still
+    // available to the commissioner. Only a timed-out SET can expire presence.
+    if (cmd->is_get && final_status != ACTUATOR_CONFIRMED) return;
+    if (final_status == ACTUATOR_TIMEOUT && !suppress_callback_for_newer_set) {
+        device_registry_expire_before(cmd->device == ACTUATOR_RELAY ? THREAD_DEV_RELAY : THREAD_DEV_DIMMER,
+                                      sent_at_ms);
+    }
 
     // Nếu người dùng đã bấm lệnh SET mới hơn đang chờ phát ngay sau gói này, không bắn callback trạng thái cũ
     // lên UI/ThingsBoard để tránh công tắc/slider giật ngược về trạng thái trung gian đã lỗi thời.
@@ -413,7 +422,7 @@ static void actuator_dispatch_pending_for_device(otInstance *instance, actuator_
             snap->status = ACTUATOR_ERROR;
             xSemaphoreGive(s_snapshot_mutex);
         }
-        if (s_callback != NULL && !has_newer_set) {
+        if (s_callback != NULL && !has_newer_set && !cmd.is_get) {
             s_callback(cmd.device, ACTUATOR_ERROR, cmd.value);
         }
     }

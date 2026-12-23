@@ -518,22 +518,14 @@ void device_registry_record_activity(const char *dev_name)
     }
 }
 
-void device_registry_mark_type_offline(thread_dev_type_t type)
+void device_registry_expire_before(thread_dev_type_t type, int64_t sent_at_ms)
 {
     if (type < 0 || type >= THREAD_DEV_COUNT) return;
     device_registry_init();
     if (xSemaphoreTake(s_reg_mutex, portMAX_DELAY) == pdTRUE) {
-        s_entries[type].last_seen_ms = 0;
+        if (s_entries[type].last_seen_ms < sent_at_ms)
+            s_entries[type].last_seen_ms = 0;
         xSemaphoreGive(s_reg_mutex);
-        ESP_LOGI(TAG, "Device [%s] explicitly marked OFFLINE (last_seen reset)", device_registry_type_to_str(type));
-    }
-}
-
-void device_registry_mark_offline(const char *dev_name)
-{
-    thread_dev_type_t type = device_registry_str_to_type(dev_name);
-    if (type != THREAD_DEV_UNKNOWN) {
-        device_registry_mark_type_offline(type);
     }
 }
 

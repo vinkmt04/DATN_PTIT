@@ -332,16 +332,21 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
         if (s_subframes[n].ongoing_run && s_subframes[n].med_peak > peak)
             peak = s_subframes[n].med_peak;
     }
-    if (peak < EI_WAKEWORD_MIN_RAW_PEAK) return false;
-
     const int local_floor = s_voice_run.floor.level > ambient_rms ? s_voice_run.floor.level : ambient_rms;
     const int run_span = (int)(s_evidence.cluster_end - s_evidence.cluster_start + 1);
     const unsigned tail_age = EI_WAKEWORD_HISTORY_SUBFRAMES - 1 - ext_last;
+    const bool settled = WakeEvidence::ended(ext_last);
     const WakeEndpoint endpoint{
-        run_span, end_ongoing, WakeEvidence::ended(ext_last),
-        s_voice_run.history.fading(local_floor, EI_WAKEWORD_HISTORY_SUBFRAMES - ext_first),
-        (int)s_voice_run.history.energy_span(tail_age, run_span)
+        run_span, end_ongoing, settled,
+        s_voice_run.history.fading(local_floor, EI_WAKEWORD_HISTORY_SUBFRAMES - ext_first,
+                                   settled && s_evidence.context == WakeContext::Quiet),
+        (int)s_voice_run.history.energy_span(tail_age, run_span),
+        peak < EI_WAKEWORD_MIN_RAW_PEAK
     };
+    // A low raw peak is not silence if VAD tracks a sustained quiet-room
+    // utterance. Keep the normal rejection for background and conversation.
+    if (endpoint.low_peak && (s_evidence.context != WakeContext::Quiet ||
+                              cluster_voiced < WakeEvidence::min_eval_span)) return false;
     // Wait for the endpoint before ruling out short speech. Once it has
     // settled, sliding the same word again cannot add another syllable.
     if (endpoint.settled && endpoint.energy_span < WakeEvidence::min_eval_span) {

@@ -285,7 +285,7 @@ static void cmd_infer_finalize_cloud_turn(uint32_t local_turn_id, const char *re
         if (need_end_turn) ai_cloud_end_turn_buffered_auto();
         else ai_cloud_commit_turn();
     } else if (do_offline_cleanup) {
-        ESP_LOGE(TAG, ">>> [OFFLINE FALLBACK] Ngoại tuyến hoặc lỗi kết nối Live API! <<<");
+        ESP_LOGW(TAG, "Voice service unavailable");
         audio_hal_play_error_sound();
         ui_display_hide_voice_overlay();
         s_cloud_speaking_notified = false;
@@ -476,8 +476,7 @@ static void audio_recording_task(void *arg) {
     if (!stream_chunk_buffer) stream_chunk_buffer = (int16_t *)malloc(STREAM_CHUNK_SAMPLES * sizeof(int16_t));
 
     if (!wake_slice_buffer || !stream_chunk_buffer) {
-        ESP_LOGE(TAG, "Failed to allocate critical audio buffers (wake=%p, stream=%p) -> Aborting audio_task!",
-                 wake_slice_buffer, stream_chunk_buffer);
+        ESP_LOGE(TAG, "Audio buffer allocation failed");
         if (wake_slice_buffer) free(wake_slice_buffer);
         if (stream_chunk_buffer) free(stream_chunk_buffer);
         vTaskDeleteWithCaps(NULL);

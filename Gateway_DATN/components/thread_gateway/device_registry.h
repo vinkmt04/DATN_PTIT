@@ -114,11 +114,9 @@ void device_registry_record_type_activity(thread_dev_type_t type);
 void device_registry_record_activity(const char *dev_name);
 
 /**
- * @brief Đánh dấu thiết bị Offline ngay lập tức (xóa mốc last_seen_ms).
- * Dùng khi lệnh điều khiển CoAP bị timeout hoặc báo lỗi kết nối.
+ * @brief Expire presence on SET timeout only if no newer report arrived.
  */
-void device_registry_mark_type_offline(thread_dev_type_t type);
-void device_registry_mark_offline(const char *dev_name);
+void device_registry_expire_before(thread_dev_type_t type, int64_t sent_at_ms);
 
 /**
  * @brief Lấy mốc thời gian hoạt động gần nhất (epoch ms) của thiết bị.

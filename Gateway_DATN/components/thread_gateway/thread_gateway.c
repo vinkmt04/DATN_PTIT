@@ -428,8 +428,7 @@ static void ot_task_worker(void *aContext)
     otInstance *instance = esp_openthread_get_instance();
     bool network_started = false;
     if (instance != NULL) {
-        otLoggingSetLevel(OT_LOG_LEVEL_WARN);
-        ESP_LOGI(TAG, "OpenThread logging level set to WARN (Production clean log)");
+        otLoggingSetLevel(CONFIG_LOG_MAXIMUM_LEVEL >= ESP_LOG_WARN ? OT_LOG_LEVEL_WARN : OT_LOG_LEVEL_CRIT);
 
         otSrpServerSetEnabled(instance, true);
         otSrpServerLeaseConfig lease_cfg = {

@@ -16,6 +16,7 @@ struct WakeEndpoint {
     unsigned active;
     bool settled, faded;
     int energy_span = span; // exclude low-energy edges, retain internal pauses
+    bool low_peak = false;
 };
 
 struct WakeScores {
@@ -65,7 +66,7 @@ struct WakeHistory {
 
     // Require a sustained return towards the local floor, not a single
     // weak frame between syllables. WebRTC can still be high during hangover.
-    constexpr bool fading(int background, int span) const {
+    constexpr bool fading(int background, int span, bool quiet_endpoint) const {
         if (used < 3 || span < 3) return false;
         const auto recent = [this](unsigned age) {
             return data[(next + capacity - 1 - age) % capacity].rms;
@@ -74,9 +75,10 @@ struct WakeHistory {
         int peak = 0;
         for (unsigned age = 2; age < used && age < (unsigned)span; ++age)
             if (recent(age) > peak) peak = recent(age);
-        const int floor_ceil = background * 2 + 12;
-        if (peak <= floor_ceil) return false;
-        if (tail <= floor_ceil) return peak >= 4 * tail;
+        if (peak <= background * 2 + 12) return false;
+        // A quiet word cannot decay below the room floor. Only count this
+        // as a release after VAD has independently confirmed the pause.
+        if (quiet_endpoint && tail * 4 <= background * 5) return true;
         return tail <= background * 4 + 32 && peak >= 4 * tail;
     }
 
@@ -135,11 +137,11 @@ struct WakeRun {
     uint8_t quiet_bins{}, assist_left{};
     int background_rms{15}, run_peak{};
 
-    // WebRTC only. Arm after 500 ms at the quiet floor. A continuous
+    // WebRTC only. Re-arm after the same quiet gap that separates words. A continuous
     // background cannot keep renewing the gain during a voice run.
     constexpr int vad_gain(int rms) {
-        constexpr int baseline = 3, maximum = 6;
-        constexpr unsigned arm_bins = 8;
+        constexpr int baseline = 3, maximum = 12;
+        constexpr unsigned arm_bins = quiet_frames;
         // Use the previous slice's floor. Never arm on a loud background.
         int quiet_limit = background_rms * 5 / 4;
         if (quiet_limit < 24) quiet_limit = 24;
@@ -152,7 +154,8 @@ struct WakeRun {
         if (quiet_bins == arm_bins) assist_left = EI_WAKEWORD_WINDOW_SUBFRAMES + 1;
         else if (assist_left) --assist_left;
         if (!assist_left || rms < 36 || rms < background_rms * 145 / 100 + 12) return baseline;
-        // Aim for RMS 600 on weak frames. Never attenuate normal speech.
+        // Only the WebRTC copy is scaled. Above RMS 85 the old x6 cap
+        // was already sufficient to approach the RMS 600 target.
         const int gain = 600 / rms;
         return gain < baseline ? baseline : (gain > maximum ? maximum : gain);
     }
@@ -165,7 +168,9 @@ struct WakeRun {
         const bool weak_voice = count && context == WakeContext::Quiet &&
                                 background <= 38 && run_peak < 200;
         const int start = background * 165 / 100 + 12;
-        const int hold = background * 145 / 100 + 10;
+        // Preserve weak syllables after onset. Never start a run on this
+        // lower threshold or use it to bridge a pause.
+        const int hold = background * 145 / 100 + (weak_voice && !quiet ? 5 : 10);
         int gate = weak_voice || (count && !quiet && !weak_tail) ? hold : start;
         // After a word-length run with clean wake evidence, discount low-energy
         // room reverb / 5V rail tail (-14 dB relative to run_peak, capped by noise ceiling)
@@ -488,7 +493,7 @@ struct WakeEvidence {
     // score on a prefix expires if later speech extends beyond its window.
     // A conflicting prefix requires confirmation from a distinct window.
     constexpr float complete_score(const WakeEndpoint &end) const {
-        if (!end.settled || !end.faded || context != WakeContext::Quiet ||
+        if (require_pair || end.low_peak || !end.settled || !end.faded || context != WakeContext::Quiet ||
             end.active < min_eval_span || end.energy_span < min_word_span) return 0;
         if (negatives && !prior_anchor.full) return 0;
         float best = 0;
@@ -550,7 +555,7 @@ struct WakeEvidence {
         // The early path expires after one slice. Expiry alone never wakes
         // the device: continued speech must pass the normal endpoint rules.
         if (!end.settled) {
-            if (end.faded && !negatives &&
+            if (!end.low_peak && end.faded && !negatives &&
                 end.active >= early_min_frames && end.active < normal_limit &&
                 strong_pair)
                 decision = WakeDecision::Accepted;
@@ -558,8 +563,7 @@ struct WakeEvidence {
         }
 
         close_support = endpoint_support(end);
-        // A pause inferred entirely from echo cannot verify its own anchor.
-        const float complete = require_pair ? 0 : complete_score(end);
+        const float complete = complete_score(end);
         if (complete > close_support) close_support = complete;
         if (end.faded && suffix_score > close_support) close_support = suffix_score;
         if (context == WakeContext::Conversation) {

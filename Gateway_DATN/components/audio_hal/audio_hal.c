@@ -514,7 +514,7 @@ bool audio_vad_instant_webrtc_chunk(const int16_t *buffer, size_t num_samples) {
 }
 
 bool audio_vad_instant_with_gain(const int16_t *buffer, size_t num_samples, int gain) {
-    if (gain < 1 || gain > 6) return false;
+    if (gain < 1 || gain > 12) return false;
     if (!s_vad_inst || !buffer || num_samples == 0) return false;
     const size_t frame_len = 480; // 30ms @ 16kHz
     int16_t vad_frame[480];

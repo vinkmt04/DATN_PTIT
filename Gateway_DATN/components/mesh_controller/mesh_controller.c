@@ -21,14 +21,12 @@ static int64_t s_relay_cmd_in_flight_until_ms = 0;
 static bool    s_relay_target_state = false;
 static bool    s_relay_has_prev = false;
 static bool    s_relay_prev_state = false;
-static int     s_relay_fail_count = 0;
 
 static int64_t s_dimmer_cmd_in_flight_until_ms = 0;
 static uint8_t s_dimmer_target_bri = 0;
 static bool    s_dimmer_has_prev = false;
 static bool    s_dimmer_prev_on = false;
 static uint8_t s_dimmer_prev_bri = 0;
-static int     s_dimmer_fail_count = 0;
 
 // Callback nhận dữ liệu DHT11 từ sensor_client (Thread CoAP)
 static void on_thread_sensor_snapshot(const sensor_client_data_t *data) {
@@ -57,7 +55,6 @@ static void on_thread_sensor_snapshot(const sensor_client_data_t *data) {
 static void on_thread_actuator_event(actuator_device_t device, actuator_status_t status, int confirmed_value) {
     if (status == ACTUATOR_CONFIRMED) {
         if (device == ACTUATOR_RELAY) {
-            s_relay_fail_count = 0;
             s_relay_has_prev = false;
             bool on = (confirmed_value == 1);
             s_relay_cmd_in_flight_until_ms = 0; // Đã nhận xác nhận từ node, kết thúc guard
@@ -68,7 +65,6 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
             }
             ESP_LOGI(TAG, "Relay state confirmed from Thread Mesh: %s", on ? "ON" : "OFF");
         } else if (device == ACTUATOR_DIMMER) {
-            s_dimmer_fail_count = 0;
             s_dimmer_has_prev = false;
             bool on = (confirmed_value > 0);
             s_dimmer_cmd_in_flight_until_ms = 0; // Đã nhận xác nhận từ node, kết thúc guard
@@ -87,7 +83,6 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
 
     if (device == ACTUATOR_RELAY) {
         s_relay_cmd_in_flight_until_ms = 0;
-        s_relay_fail_count++;
         // Rollback lại trạng thái đã xác nhận gần nhất (hoặc trạng thái trước lệnh lạc quan)
         actuator_snapshot_t snap;
         if (actuator_get_snapshot(ACTUATOR_RELAY, &snap) == ESP_OK && snap.has_confirmed_value) {
@@ -98,14 +93,10 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
             ESP_LOGW(TAG, "Relay command failed (no snapshot) -> Rolled back state to %s", s_relay_prev_state ? "ON" : "OFF");
         }
         s_relay_has_prev = false;
-        if (s_relay_fail_count >= 1) {
-            ESP_LOGW(TAG, "Relay command TIMEOUT -> Marking OFFLINE immediately");
-            device_registry_mark_type_offline(THREAD_DEV_RELAY);
-            gateway_state_set_single_node_online("relay", false);
-        }
+        if (status == ACTUATOR_TIMEOUT)
+            gateway_state_set_single_node_online("relay", thread_gateway_is_relay_online());
     } else if (device == ACTUATOR_DIMMER) {
         s_dimmer_cmd_in_flight_until_ms = 0;
-        s_dimmer_fail_count++;
         // Rollback lại giá trị đã xác nhận gần nhất (hoặc trạng thái trước lệnh lạc quan)
         actuator_snapshot_t snap;
         if (actuator_get_snapshot(ACTUATOR_DIMMER, &snap) == ESP_OK && snap.has_confirmed_value) {
@@ -117,11 +108,8 @@ static void on_thread_actuator_event(actuator_device_t device, actuator_status_t
                      s_dimmer_prev_on ? "ON" : "OFF", s_dimmer_prev_bri);
         }
         s_dimmer_has_prev = false;
-        if (s_dimmer_fail_count >= 1) {
-            ESP_LOGW(TAG, "Dimmer command TIMEOUT -> Marking OFFLINE immediately");
-            device_registry_mark_type_offline(THREAD_DEV_DIMMER);
-            gateway_state_set_single_node_online("dimmer", false);
-        }
+        if (status == ACTUATOR_TIMEOUT)
+            gateway_state_set_single_node_online("dimmer", thread_gateway_is_dimmer_online());
     }
 }
 
@@ -144,7 +132,6 @@ static void on_thread_report(const char *payload) {
 
         if (gateway_state_is_relay_registered()) {
             device_registry_record_activity("relay");
-            s_relay_fail_count = 0;
             gateway_state_set_single_node_online("relay", true);
 
             // Nếu vừa gửi lệnh điều khiển mà bản tin heartbeat cũ đang bay trên mạng mang giá trị đối nghịch:
@@ -163,7 +150,6 @@ static void on_thread_report(const char *payload) {
 
         if (gateway_state_is_dimmer_registered()) {
             device_registry_record_activity("dimmer");
-            s_dimmer_fail_count = 0;
             gateway_state_set_single_node_online("dimmer", true);
 
             // Nếu vừa kéo slider hoặc bật tắt đèn mà heartbeat cũ gửi giá trị khác:

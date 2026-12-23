@@ -144,6 +144,7 @@ static otUdpReceiver s_joiner_udp_receiver = {
 // Caller holds the OpenThread lock (or runs in its callback).
 static void log_joiner_path(otInstance *instance, const char *stage)
 {
+    if (LOG_LOCAL_LEVEL < ESP_LOG_INFO) return;
     otCommissioningDataset dataset = {0};
     otNetDataGetCommissioningDataset(instance, &dataset);
     bool joining_allowed = false;
@@ -175,6 +176,7 @@ static bool joiner_permission_visible(otInstance *instance)
 // Caller holds the OpenThread lock.
 static void log_pairing_leader_route(otInstance *instance, const char *stage)
 {
+    if (LOG_LOCAL_LEVEL < ESP_LOG_INFO) return;
     otLeaderData leader = {0};
     otRouterInfo route = {0};
     otError leader_err = otThreadGetLeaderData(instance, &leader);
