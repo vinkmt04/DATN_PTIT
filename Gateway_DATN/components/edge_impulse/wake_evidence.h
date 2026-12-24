@@ -360,15 +360,16 @@ struct WakeEvidence {
     // A run may grow by one VAD bin after the first good inference.
     // Such a view can nominate a candidate, never verify the suffix.
     constexpr bool reliable_anchor(const WakeWindow &a, const WakeEndpoint &end) const {
-        if (!end.settled || context == WakeContext::Conversation || end.active < early_min_frames)
+        if (!end.settled || end.active < early_min_frames)
             return false;
         const bool complete = covers_word(a.frame, end.span);
-        const bool clear = a.cherry >= early_mean && a.similar <= early_similarity;
+        const bool clear = a.cherry >= strong && a.similar <= sim_persist;
         const bool clean_end = end.faded && !negatives;
         if (complete && context == WakeContext::Quiet)
             return clear || (clean_end && a.cherry >= guarded_mean && a.similar <= sim_persist);
 
         if (!clear || !clean_end) return false;
+        if (context == WakeContext::Conversation) return complete;
         constexpr int sub = EI_WAKEWORD_SUBFRAME_SAMPLES;
         const int64_t tail = (int64_t)cluster_end * sub - (a.frame * stride + width);
         return complete || (tail > sub / 2 && tail <= sub + sub / 2);
@@ -445,10 +446,10 @@ struct WakeEvidence {
     constexpr void refresh_pairs(uint64_t now, const WakeEndpoint &endpoint) {
         best_pair = strong_pair = 0;
         const int64_t end = (int64_t)(endpoint.settled ? cluster_end : now) * EI_WAKEWORD_SUBFRAME_SAMPLES;
-        // In noisy rooms / YouTube background, WebRTC VAD hangover can extend cluster_end by
-        // 2-3 low-energy subframes after the word has already faded. Allow 3 subframes (187.5ms)
-        // when faded=1, while keeping the strict 1-subframe (62.5ms) bound if not faded.
-        const int settled_tol = endpoint.faded ? (3 * EI_WAKEWORD_SUBFRAME_SAMPLES)
+        // When settled && faded=1, account for both select_offset() centering margin (~60-120ms)
+        // and noisy-room/music VAD hangover (2-3 subframes = 125-187.5ms) -> 5 subframes (312.5ms).
+        // When not faded (continuous speech), keep the strict 1-subframe (62.5ms) bound.
+        const int settled_tol = endpoint.faded ? (5 * EI_WAKEWORD_SUBFRAME_SAMPLES)
                                                : EI_WAKEWORD_SUBFRAME_SAMPLES;
         const int tolerance = endpoint.settled ? settled_tol : EI_WAKEWORD_SLICE_SAMPLES + stride;
         const int required_span = endpoint.settled && endpoint.energy_span < min_word_span ? endpoint.span : 0;
@@ -479,7 +480,7 @@ struct WakeEvidence {
         for (int j = 1; j < view_count; ++j) {
             const auto &b = views[j];
             if (!covers_word(b.frame, span, true)) continue;
-            const bool clear_end = b.cherry >= early_mean && b.similar <= early_similarity;
+            const bool clear_end = b.cherry >= strong && b.similar <= sim_persist;
             const bool clean_pair = context == WakeContext::Quiet && end.faded && !negatives &&
                                     b.cherry >= guarded_mean && b.similar <= sim_persist &&
                                     covers_word(b.frame, span);
@@ -490,7 +491,7 @@ struct WakeEvidence {
                 if (gap < shift || gap >= min_shift || !reliable_anchor(a, end)) continue;
                 // Allow either view to be the stronger one only when both
                 // contain the whole word and the energy has returned to rest.
-                if (!clear_end && (a.cherry < early_mean || a.similar > early_similarity ||
+                if (!clear_end && (a.cherry < strong || a.similar > sim_persist ||
                                    !covers_word(a.frame, span))) continue;
                 // At least one view must satisfy the stricter onset bound.
                 if (!covers_word(a.frame, span) && !covers_word(b.frame, span)) continue;
@@ -578,7 +579,8 @@ struct WakeEvidence {
         if (complete > close_support) close_support = complete;
         if (end.faded && suffix_score > close_support) close_support = suffix_score;
         if (context == WakeContext::Conversation) {
-            if (!negatives && end.faded && (strong_pair || best_pair >= conversation_mean))
+            if (!negatives && end.faded &&
+                (strong_pair || best_pair >= conversation_mean || close_support >= strong))
                 decision = WakeDecision::Accepted;
         } else {
             const float required = negatives ? guarded_mean

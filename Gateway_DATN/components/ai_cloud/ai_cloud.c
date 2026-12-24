@@ -1196,7 +1196,7 @@ static void send_setup_frame(void) {
             "{\"setup\":{\"model\":\"models/gemini-4-live\",\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],\"speechConfig\":{\"languageCode\":\"vi-VN\"}},"
             "%s"
             "\"systemInstruction\":{\"parts\":[{\"text\":\"%s\"}]},"
-            "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":false,\"endOfSpeechSensitivity\":\"END_SENSITIVITY_LOW\",\"silenceDurationMs\":1200}},\"inputAudioTranscription\":{}}}",
+            "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":false,\"endOfSpeechSensitivity\":\"END_SENSITIVITY_LOW\",\"silenceDurationMs\":1600}},\"inputAudioTranscription\":{}}}",
             tools_json ? tools_json : "",
             prompt_buf
         );

@@ -25,7 +25,8 @@ static const char *TAG = "ai_edge";
 #define PREROLL_CHUNKS 8
 #define CMD_CAPTURE_CHUNKS (EI_COMMAND_BUFFER_SAMPLES / STREAM_CHUNK_SAMPLES)
 #define VOICE_START_MIN_CHUNKS           3      // 180ms liên tục; pre-roll vẫn giữ đầu câu
-#define STREAM_SILENCE_TARGET           20     // 20 * 60ms = 1200ms im lặng sau lời nói cuối
+#define STREAM_SILENCE_TARGET           26     // 26 * 60ms = 1560ms im lặng tối đa sau nhịp nghỉ
+#define STREAM_SILENCE_NORMAL           23     // 23 * 60ms = 1380ms im lặng chuẩn (đủ nhịp thở, không treo khi ồn)
 
 // =============================================================================
 // UNIFIED VOICE ENDPOINTER (Single Truth VAD State Machine)
@@ -72,16 +73,18 @@ static inline bool voice_endpointer_feed(voice_endpointer_t *ep, const int16_t *
         if (out_thresh) *out_thresh = start_thresh;
         is_speech = raw_webrtc && ((float)rms >= start_thresh);
     } else {
-        // A new burst after a pause needs stronger evidence than sustained speech.
+        // Dưới 480ms (nhịp thở ngắn): giữ ngưỡng thường để nối câu mượt.
+        // Từ >= 480ms (8 chunks): nâng ngưỡng resume_gate + yêu cầu 3 chunks liên tiếp (180ms)
+        // để tiếng ồn nền không thể reset bộ đếm im lặng kéo dài tới 15s.
         float resume_gate = fmaxf(voice_thresh, ep->noise_floor_ema * 1.75f + 38.0f);
-        is_speech = raw_webrtc && rms >= (ep->silence_counter >= 4 ? resume_gate : voice_thresh);
+        is_speech = raw_webrtc && rms >= (ep->silence_counter >= 8 ? resume_gate : voice_thresh);
     }
 
     if (is_speaking_turn) {
         ep->speech_streak = is_speech ? ep->speech_streak + 1 : 0;
-        if (ep->speech_streak >= (ep->silence_counter >= 4 ? 3 : 2)) {
+        if (ep->speech_streak >= (ep->silence_counter >= 8 ? 3 : 2)) {
             ep->silence_counter = 0;
-            ep->silence_target = 15;
+            ep->silence_target = STREAM_SILENCE_NORMAL;
             ep->speech_rms_ema = fmaxf(80.0f, ep->speech_rms_ema * 0.85f + rms * 0.15f);
         } else {
             // Unconfirmed bursts can extend the endpoint once, never restart it.
