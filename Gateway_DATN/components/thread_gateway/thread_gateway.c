@@ -92,7 +92,12 @@ static void rcp_recovery_cb(void)
     // while the worker sleeps. No OT API calls in the unlocked interval.
     if (s_in_mainloop) esp_openthread_task_switching_lock_release();
     size_t pending = 0;
-    while (uart_get_buffered_data_len(s_rcp_uart, &pending) == ESP_OK && !pending) {
+    // Giới hạn tối đa 2 giây chờ H2 tự gửi byte trước khi trả quyền cho Spinel driver gửi software reset,
+    // tránh treo chết vĩnh viễn khi H2 chỉ lỡ 1 khung UART và đang nằm im chờ S3.
+    for (int tries = 0; tries < 10; tries++) {
+        if (uart_get_buffered_data_len(s_rcp_uart, &pending) != ESP_OK || pending > 0) {
+            break;
+        }
         vTaskDelay(pdMS_TO_TICKS(200));
     }
     if (s_in_mainloop) esp_openthread_task_switching_lock_acquire(portMAX_DELAY);

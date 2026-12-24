@@ -265,9 +265,9 @@ struct WakeEvidence {
         }
         if (cluster_end != last) suffix_score = 0;
         cluster_end = last;
-        const bool slow = (best_pair >= noisy_mean ||
-                           (context != WakeContext::Conversation && (best_pair > 0 || peak >= early_mean))) &&
-                          !negatives;
+        // Never kill a strong candidate (view 1 >= 75% or valid pair) at 18 frames
+        // before view 2 / endpoint settlement can complete on the next 250ms slice.
+        const bool slow = (best_pair >= pair_mean || peak >= pair_mean);
         if (active >= (slow ? slow_limit : normal_limit))
             decision = WakeDecision::Rejected;
         return decision;
@@ -547,6 +547,14 @@ struct WakeEvidence {
                 if (end.settled || negatives >= block_after)
                     return decision = WakeDecision::Rejected;
             } else if (w.cherry >= partner_min && w.similar <= sim_view_max) {
+                // An early unsettled "Hey..." prefix often scores high on `similar` before
+                // "Cherry" is spoken. If a later full window cleanly matches "Hey Cherry"
+                // (>= 90%, similar <= 5%), clear that stale prefix negative so it cannot
+                // disable trim_tail, confirm_offset, or Conversation acceptance.
+                if (negatives == 1 && !end.settled && w.frame > last_negative &&
+                    w.cherry >= strong && w.similar <= early_similarity) {
+                    negatives = 0;
+                }
                 add_view(w);
             }
         }

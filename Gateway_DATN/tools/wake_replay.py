@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import struct
@@ -145,7 +146,7 @@ def export_cases(root):
         yield key+'_room', y+n*(60/max(1,np.std(n))), RATE+end if end else 0
 
 
-def encode(path, trials):
+def encode(path, trials, vad_settings):
     rows = []
     with path.open('wb') as f:
         for kind, x, end in trials:
@@ -158,7 +159,8 @@ def encode(path, trials):
             pcm = np.clip(np.pad(y,(0,-len(y)%SLICE)), -32768,32767).astype('<i2').reshape(-1,SLICE)
             # Separate WebRTC state for legacy and wake-assisted firmware.
             detectors = (webrtcvad.Vad(3), webrtcvad.Vad(3))
-            quiet = assist = 0
+            quiet = 0
+            assist = [0, 0]
             rows.append((kind,end,len(pcm)))
             f.write(struct.pack('<i',len(pcm)))
             for chunk in pcm:
@@ -166,11 +168,17 @@ def encode(path, trials):
                 for j, sub in enumerate(chunk.reshape(4,1000)):
                     samples = sub.astype(np.int32)
                     rms = int(np.sqrt(np.mean(samples ** 2)))
+                    # Replay uses a fixed floor of 15. Keep each revision's
+                    # arming delay and one-second assist window independent.
                     quiet = quiet + 1 if rms <= 24 else 0
-                    assist = 17 if quiet >= 8 else max(0, assist - 1)
-                    gain = max(3, min(6, 600 // rms)) if assist and rms >= 36 else 3
                     for lane, vad in enumerate(detectors):
-                        frames = np.clip(samples[:960] * (gain if lane else 3),
+                        delay, max_gain = vad_settings[lane]
+                        if delay and quiet >= delay:
+                            assist[lane] = 17
+                        elif assist[lane]:
+                            assist[lane] -= 1
+                        gain = max(3, min(max_gain, 600 // rms)) if assist[lane] and rms >= 36 else 3
+                        frames = np.clip(samples[:960] * gain,
                                          -32767,32767).astype('<i2').reshape(2,480)
                         flags = [vad.is_speech(a.tobytes(), RATE) for a in frames]
                         mask |= int(any(flags)) << (j + 4 * lane)
@@ -301,8 +309,15 @@ def stage(folder, ref):
             src = src.replace(needle, '++calls;\n    '+needle)
         (folder/name).write_text(src, encoding='utf8', newline='\n')
     header = (folder/'include/ei_wrapper.h').read_text(encoding='utf8')
-    shift = 4 if 'ei_wakeword_vad_gain(' in header else 0
+    shift = 0 if ref else 4
     (folder/'main.cpp').write_text(HARNESS.replace('VAD_SHIFT', str(shift)), newline='\n')
+    if 'ei_wakeword_vad_gain(' not in header:
+        return 0, 3
+    evidence = (folder/'wake_evidence.h').read_text(encoding='utf8')
+    cap = re.search(r'baseline\s*=\s*3,\s*maximum\s*=\s*(\d+)', evidence)
+    if not cap:
+        raise ValueError('Check VAD gain settings for this revision')
+    return (3 if 'arm_bins = quiet_frames' in evidence else 8), int(cap[1])
 
 
 def replay(work, linux):
@@ -343,10 +358,9 @@ def main():
     linux = ['wsl.exe','-d',args.distro,'--exec'] if os.name == 'nt' else []
     with tempfile.TemporaryDirectory(prefix='wake-replay-') as tmp:
         work = Path(tmp)
-        stage(work/'base',rev)
-        stage(work/'current',None)
+        vad_settings = (stage(work/'base',rev), stage(work/'current',None))
         (work/'Makefile').write_text(MAKE, newline='\n')
-        rows = encode(work/'audio', export_cases(args.export) if args.export else cases())
+        rows = encode(work/'audio', export_cases(args.export) if args.export else cases(), vad_settings)
         if not rows or not any(r[0] in ('wake','training/hey_cherry','testing/hey_cherry') for r in rows):
             raise ValueError('Missing wake recordings')
         print(f'Base {rev} vs working tree, {len(rows)} trials. Fixed ambient=15, WebRTC mode 3.')

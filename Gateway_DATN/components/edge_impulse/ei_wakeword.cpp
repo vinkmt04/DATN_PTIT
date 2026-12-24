@@ -258,7 +258,8 @@ bool ei_wakeword_process_slice(const int16_t *audio_chunk, size_t chunk_samples,
 
         const bool vad = (sub_webrtc_mask & (1U << sub)) != 0;
         const bool trim_tail = s_voice_run.count >= WakeEvidence::min_word_span &&
-                               (verify_tail || s_evidence.best_pair >= WakeEvidence::pair_mean) &&
+                               (verify_tail || s_evidence.best_pair >= WakeEvidence::pair_mean ||
+                                s_evidence.peak >= WakeEvidence::strong) &&
                                !s_evidence.negatives;
         const auto run = s_voice_run.feed(vad, sub_rms, ambient_rms, trim_tail);
         if (verify_tail && s_voice_run.trimmed >= WakeHistory::pause)

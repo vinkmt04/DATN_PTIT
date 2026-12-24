@@ -348,12 +348,12 @@ void mesh_controller_set_dimmer(bool on, uint8_t brightness) {
         if (brightness == 0) {
             brightness = st.dimmer_last_brightness > 0 ? st.dimmer_last_brightness : 80;
         }
-        s_dimmer_cmd_in_flight_until_ms = now_ms + 3600;
+        s_dimmer_cmd_in_flight_until_ms = now_ms + 5200;
         s_dimmer_target_bri = brightness;
         gateway_state_set_dimmer(true, brightness);
         thread_gateway_set_dimmer(brightness);
     } else {
-        s_dimmer_cmd_in_flight_until_ms = now_ms + 3600;
+        s_dimmer_cmd_in_flight_until_ms = now_ms + 5200;
         s_dimmer_target_bri = 0;
         gateway_state_set_dimmer(false, 0);
         thread_gateway_set_dimmer(0);
@@ -371,7 +371,7 @@ void mesh_controller_set_relay(bool on) {
     s_relay_has_prev = true;
 
     int64_t now_ms = esp_timer_get_time() / 1000;
-    s_relay_cmd_in_flight_until_ms = now_ms + 3600;
+    s_relay_cmd_in_flight_until_ms = now_ms + 5200;
     s_relay_target_state = on;
     gateway_state_set_relay(on);
     thread_gateway_set_relay(on);

@@ -39,7 +39,7 @@
 #define ACTUATOR_PAYLOAD_MAX    64
 #define ACTUATOR_EVT_QUEUE_LEN  12
 #define ACTUATOR_DEVICE_COUNT   2
-#define ACTUATOR_TIMEOUT_WAIT_MS 3500
+#define ACTUATOR_TIMEOUT_WAIT_MS 5000
 
 typedef struct {
     actuator_device_t device;
@@ -75,6 +75,7 @@ typedef struct {
     actuator_command_t active_cmd;
     uint32_t           active_seq_id;
     int64_t            sent_at_ms;
+    uint8_t            consecutive_timeouts;
 } actuator_slot_t;
 
 static QueueHandle_t       s_evt_queue = NULL;
@@ -231,12 +232,13 @@ static otError actuator_send_request_locked(otInstance *instance, const actuator
 
     uintptr_t ctx = ((uintptr_t)(cur_seq_id & 0xFFFFFFU) << 8) | ((uintptr_t)cmd->device & 0xFFU);
     // OpenThread yêu cầu mAckTimeout >= OT_COAP_MIN_ACK_TIMEOUT (1000 ms).
-    // Với mAckTimeout = 1000 ms và mMaxRetransmit = 1: vòng đời CoAP ~3.2s, khớp ACTUATOR_TIMEOUT_WAIT_MS (3.5s).
+    // Với mAckTimeout = 1000 ms và mMaxRetransmit = 2 (gửi tối đa 3 lần theo exponential backoff):
+    // đủ vượt qua đợt nhiễu Wi-Fi 2.4 GHz khi Gemini Live đang stream, khớp ACTUATOR_TIMEOUT_WAIT_MS (5.0s).
     otCoapTxParameters tx_params = {
         .mAckTimeout                 = 1000,
         .mAckRandomFactorNumerator   = 5,
         .mAckRandomFactorDenominator = 4,
-        .mMaxRetransmit              = 1,
+        .mMaxRetransmit              = 2,
     };
     otError err = otCoapSendRequestWithParameters(instance, msg, &message_info,
                                                   actuator_response_handler, (void *)ctx, &tx_params);
@@ -266,7 +268,7 @@ static void actuator_verify_and_update(const actuator_command_t *cmd,
 
     if (evt->type == ACTUATOR_EVT_TIMEOUT) {
         snap->status = ACTUATOR_TIMEOUT;
-        ESP_LOGW(TAG, "Actuator %s TIMEOUT after 3.5s", (cmd->device == ACTUATOR_RELAY) ? "relay" : "dimmer");
+        ESP_LOGW(TAG, "Actuator %s TIMEOUT after 5.0s", (cmd->device == ACTUATOR_RELAY) ? "relay" : "dimmer");
     } else if (evt->type == ACTUATOR_EVT_ERROR) {
         snap->status = ACTUATOR_ERROR;
         ESP_LOGE(TAG, "Actuator %s ERROR", (cmd->device == ACTUATOR_RELAY) ? "relay" : "dimmer");
@@ -318,13 +320,22 @@ static void actuator_verify_and_update(const actuator_command_t *cmd,
     }
 
     actuator_status_t final_status = snap->status;
-    const int64_t sent_at_ms = s_slots[actuator_dev_index(cmd->device)].sent_at_ms;
+    actuator_slot_t *slot = &s_slots[actuator_dev_index(cmd->device)];
+    const int64_t sent_at_ms = slot->sent_at_ms;
+    uint8_t timeout_streak = 0;
+    if (final_status == ACTUATOR_CONFIRMED) {
+        slot->consecutive_timeouts = 0;
+    } else if (final_status == ACTUATOR_TIMEOUT && !cmd->is_get) {
+        if (slot->consecutive_timeouts < 255) slot->consecutive_timeouts++;
+        timeout_streak = slot->consecutive_timeouts;
+    }
     xSemaphoreGive(s_snapshot_mutex);
 
     // A failed GET has no optimistic state to undo. Its snapshot is still
-    // available to the commissioner. Only a timed-out SET can expire presence.
+    // available to the commissioner. Expire presence only after 2 consecutive
+    // SET timeouts so a single Wi-Fi burst glitch never falsely marks a live node offline.
     if (cmd->is_get && final_status != ACTUATOR_CONFIRMED) return;
-    if (final_status == ACTUATOR_TIMEOUT && !suppress_callback_for_newer_set) {
+    if (final_status == ACTUATOR_TIMEOUT && !suppress_callback_for_newer_set && timeout_streak >= 2) {
         device_registry_expire_before(cmd->device == ACTUATOR_RELAY ? THREAD_DEV_RELAY : THREAD_DEV_DIMMER,
                                       sent_at_ms);
     }
